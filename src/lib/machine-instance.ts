@@ -110,18 +110,51 @@ export function machineInstanceId(surface: string, src?: MachineIdSources): stri
   return id;
 }
 
+/** The longest computer name the pod keeps (`INSTANCE_LABEL_MAX`, synap-backend `agent-connect.ts`). */
+export const COMPUTER_NAME_MAX = 64;
+
+/**
+ * THE computer-name normaliser: a hostname as one computer name, the same
+ * for every door that names this computer. Control characters and runs of
+ * whitespace become one space, and the `.local` a Mac puts on its hostname
+ * goes ("MacBook-Pro.local" and "MacBook-Pro" are one computer), capped at
+ * 64. The pod's `plainComputerName` (@synap-core/types/computers) is the same
+ * rule: trim, drop a trailing `.local`, any case (it compares lower-cased).
+ * Undefined when nothing is left. Pure.
+ *
+ * Two doors name this computer: the key mint (`instanceLabel`, below) and
+ * the enrolment (`buildDeviceRequestBody` `hostname`). The enrolment still
+ * SENDS the raw hostname, because a pod matches an enrolled computer on its
+ * exact raw hostname and changing it would stop an older pod from offering
+ * to reuse this computer (a second computer, the duplicate we are removing).
+ * The pod applies this same rule to both sides when it shows or matches a
+ * computer name (`computerNameKey`, backend lane feat/agents-move-to-computer),
+ * so the two always meet. Until 29 Nov the label dropped the WHOLE domain
+ * ("ip-10-0-0-1.ec2.internal" → "ip-10-0-0-1"), which the pod's rule never
+ * matches; it now keeps everything but `.local`.
+ */
+export function normalizeComputerName(raw: string | null | undefined): string | undefined {
+  const clean = (raw ?? "")
+    // eslint-disable-next-line no-control-regex -- stripping control characters is the point
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/\.local$/i, "")
+    .trim();
+  return clean.slice(0, COMPUTER_NAME_MAX).trim() || undefined;
+}
+
 /**
  * This computer's NAME for the person — sent as `instanceLabel` with every
  * agent-key mint, so a connection reads "Claude Code on devbox" on the
  * approval page and in `synap agents list`. Display only: the pod replaces by
  * `instanceId`, never by this. `SYNAP_COMPUTER_NAME` renames it; otherwise the
- * OS hostname without its domain ("MacBook-Pro.local" → "MacBook-Pro"). Pure.
+ * hostname through {@link normalizeComputerName}. Pure.
  */
 export function deriveInstanceLabel(hostname: string, override?: string | null): string | undefined {
   const named = override?.trim();
-  if (named) return named.slice(0, 64);
-  const short = hostname.trim().split(".")[0]?.trim();
-  return short ? short.slice(0, 64) : undefined;
+  if (named) return named.slice(0, COMPUTER_NAME_MAX);
+  return normalizeComputerName(hostname);
 }
 
 /** This computer's name (see {@link deriveInstanceLabel}). */

@@ -24,6 +24,7 @@ import { collectKeyInventory, keysToProbe, type ClientKeyFile, type KeyLocation,
 import { diagnoseKeys, type Diagnosis } from "./key-diagnosis.js";
 import { fetchKeyState, assertKeyWritable, type FetchLike, type KeyState } from "./key-state.js";
 import { machineInstanceId, thisComputerInstanceIds } from "./machine-instance.js";
+import { computerIdOf, hostOf, readKeyPrincipal, thisComputerOn, type AgentHost, type EnrolledComputer } from "./agent-binding.js";
 
 /** Per-key wait for `/auth/key-state` — an unknown key costs the pod ~12s of bcrypt. */
 export const KEY_STATE_TIMEOUT_MS = 30_000;
@@ -56,6 +57,39 @@ export interface KeyHealthDeps {
    * not the person's key, the env, or another agent's (`confirmSurfaceKey`).
    */
   surface?: string;
+  /** This computer's own key for the pod; default: the enrolled profile (`computerProfileFor`). null = not enrolled. */
+  computer?: EnrolledComputer | null;
+}
+
+/**
+ * Where the agent of each working key runs, for the surfaces that hold TWO
+ * or more working keys (one key is never in doubt, and each answer is one
+ * more call to the pod). Asked only on an enrolled computer: "here" needs
+ * this computer's id. A key the pod says nothing about is left out.
+ */
+async function hostsOfLiveKeys(
+  podUrl: string,
+  locations: KeyLocation[],
+  states: Map<string, KeyState>,
+  computer: EnrolledComputer | null,
+  deps: { fetch?: FetchLike; timeoutMs?: number }
+): Promise<Map<string, AgentHost>> {
+  const hosts = new Map<string, AgentHost>();
+  if (!computer) return hosts;
+  const bySurface = new Map<string, Set<string>>();
+  for (const l of locations) {
+    if (l.role !== "agent" || !l.surface || l.kind === "pending" || states.get(l.key)?.state !== "active") continue;
+    bySurface.set(l.surface, (bySurface.get(l.surface) ?? new Set()).add(l.key));
+  }
+  const doubtful = [...bySurface.values()].filter((ks) => ks.size > 1).flatMap((ks) => [...ks]);
+  if (!doubtful.length) return hosts;
+  const computerId = await computerIdOf(podUrl, computer, deps);
+  if (!computerId) return hosts;
+  for (const k of doubtful) {
+    const h = hostOf(await readKeyPrincipal(podUrl, k, deps), computerId);
+    if (h !== "unknown") hosts.set(k, h);
+  }
+  return hosts;
 }
 
 async function targetLabel(surface: string): Promise<string> {
@@ -93,6 +127,9 @@ export async function checkKeyHealth(podUrl: string, deps: KeyHealthDeps = {}): 
   const envKey = locations.find((l) => l.kind === "process-env")?.key;
   const idFor = deps.instanceIdFor ?? ((s: string) => machineInstanceId(s));
   const answers = [...states.values()];
+  const computer =
+    "computer" in deps ? (deps.computer ?? null) : thisComputerOn(podUrl, (await import("./pod.js")).listPodProfiles());
+  const hosts = await hostsOfLiveKeys(podUrl, locations, states, computer, { fetch: deps.fetch, timeoutMs: deps.timeoutMs });
   return {
     podUrl,
     locations,
@@ -107,6 +144,7 @@ export async function checkKeyHealth(podUrl: string, deps: KeyHealthDeps = {}): 
       instanceIdFor: idFor,
       instanceIdsForAgentType: (t) => thisComputerInstanceIds(t, idFor),
       labelOf: (s) => labels.get(s) ?? s,
+      hosts,
     }),
   };
 }

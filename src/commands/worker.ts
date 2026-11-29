@@ -67,6 +67,7 @@ import { hubGet, resolveHubConfig } from "../lib/hub-client.js";
 import { unknownAgentMessage } from "../lib/agents-config.js";
 import { resolveAgentUserId } from "../lib/credential-class.js";
 import { ensureComputerEnrolled } from "../lib/device-connect.js";
+import { checkAgentBinding } from "../lib/agent-binding.js";
 import { createDeviceReporter, type DeviceReporter } from "../lib/device-manifest.js";
 import { createMcpClient, McpReplyCappedError, type McpCallClient } from "../lib/mcp-call.js";
 import {
@@ -2068,6 +2069,28 @@ async function firstRunOrThrow(agent: string, unknown: string, opts: WorkerOptio
   printRoleAgentAdded(plan.job, plan.engine);
 }
 
+/**
+ * The worker's agent belongs on this computer: checked once, after enrolment
+ * (`agent-binding.ts`). A copied key throws, naming both computers; anything
+ * else is at most one line and the worker goes on.
+ */
+export async function bindAgentToThisComputer(
+  agent: string,
+  cfg: { podUrl: string; apiKey: string },
+  enrol: { computerKey: string; computerName?: string },
+  deps: { check?: typeof checkAgentBinding; say?: (line: string) => void } = {}
+): Promise<void> {
+  const outcome = await (deps.check ?? checkAgentBinding)({
+    podUrl: cfg.podUrl,
+    agent,
+    agentKey: cfg.apiKey,
+    computerKey: enrol.computerKey,
+    computerName: enrol.computerName,
+  });
+  if (outcome.kind === "elsewhere") throw new Error(outcome.message);
+  if (outcome.line) (deps.say ?? say)(outcome.line);
+}
+
 export async function workerCommand(opts: WorkerOptions): Promise<void> {
   const agent = opts.agent;
   // An unknown name would otherwise resolve to the next key in the ladder and
@@ -2082,6 +2105,9 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   // device flow would rewire this computer's other MCP clients. It stops with how to enrol.
   const enrol = await ensureComputerEnrolled(cfg.podUrl, `run \`synap worker --agent ${agent}\` again`, { interactive: false });
   if (!enrol.enrolled) throw new Error(enrol.message);
+  // …and its agent runs on THIS computer (founder, 29 Nov 2026): one on no computer is moved
+  // here; one whose key was copied from another computer does not run.
+  await bindAgentToThisComputer(agent, cfg, enrol);
   const intervalMs = parseInterval(opts.interval);
 
   const mcp: McpCallClient = createMcpClient({

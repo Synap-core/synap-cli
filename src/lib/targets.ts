@@ -1226,6 +1226,14 @@ export async function provisionAgentKey(
   const template = agentTemplateFor(agentType);
   const podBase = podUrl.replace(/\/$/, "");
   const pod = await import("./pod.js");
+  // Once this computer is enrolled on the pod, an AI program here is minted
+  // with the COMPUTER's key, whoever called: the pod reads the computer from
+  // the minting key, so the agent lands on this computer. A person's key
+  // makes an agent with no computer (26 Nov 2026: one such agent's key ended
+  // up in Claude Code's settings beside this computer's own agent).
+  const binding = await import("./agent-binding.js");
+  const computer = asPerson ? null : binding.enrolledComputerFor(podUrl, agentType, pod.listPodProfiles());
+  const mintingKey = computer?.computerKey ?? humanApiKey;
 
   // A request already filed from this computer is RESUMED, never filed again:
   // one approval, one key (2026-10-12: three orphaned requests in one evening).
@@ -1272,7 +1280,7 @@ export async function provisionAgentKey(
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${humanApiKey}`,
+        Authorization: `Bearer ${mintingKey}`,
       },
       // instanceLabel: this computer's name, so the connection reads
       // "Claude Code on <computer>" wherever the person decides about it.
@@ -1328,7 +1336,15 @@ export async function provisionAgentKey(
     const stored = pod.getSurfaceAgentKey(surface as import("./pod.js").SurfaceName);
     const candidate = stored?.hubApiKey ?? fallbackCandidate;
     const expectedAgentUserId = body.agentUserId ?? stored?.agentUserId;
-    if (candidate && expectedAgentUserId) {
+    // On an enrolled computer a key is reused only when its agent runs HERE:
+    // the same user id alone also matches an agent with no computer, or a key
+    // copied from another computer (26 Nov 2026). The pod not saying (older
+    // pod, unreachable) keeps today's rule.
+    const candidateHost =
+      candidate && computer
+        ? binding.hostOf(await binding.readKeyPrincipal(podUrl, candidate), await binding.computerIdOf(podUrl, computer))
+        : "unknown";
+    if (candidate && expectedAgentUserId && (candidateHost === "here" || candidateHost === "unknown")) {
       // auth/status returns the KEY's owner userId (the agent's, for agent keys).
       const verify = await fetch(`${podBase}/api/hub/auth/status`, {
         headers: { Authorization: `Bearer ${candidate}` },
