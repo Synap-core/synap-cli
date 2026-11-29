@@ -53,7 +53,7 @@ function podStub(opts: {
       if (!(auth in opts.principals)) return json({ error: "no" }, 401);
       return json({ id: "human-1", scopes: [], isAgent: true, principal: opts.principals[auth] });
     }
-    if (url.includes("/move-to-computer")) {
+    if (url.endsWith("/api/hub/computers/me/agents/move")) {
       const r = opts.move ? opts.move() : { status: 404, body: { error: "Not found" } };
       return json(r.body, r.status);
     }
@@ -89,7 +89,7 @@ describe("the worker binds its agent to this computer", () => {
     const fetch = podStub({ principals, move });
     return checkAgentBinding({ podUrl: POD, agent: "crm-worker", agentKey: "agent-key", computerKey: "computer-key", fetch });
   };
-  const moves = () => calls.filter((c) => c.url.includes("/move-to-computer"));
+  const moves = () => calls.filter((c) => c.url.endsWith("/computers/me/agents/move"));
 
   it("its agent runs here: nothing to say, nothing moved", async () => {
     const r = await run({ "agent-key": agentOn("agent-1", COMPUTER_ID), "computer-key": COMPUTER });
@@ -99,13 +99,17 @@ describe("the worker binds its agent to this computer", () => {
 
   it("no computer: asks the move door, with the COMPUTER's key, for its own agent id", async () => {
     const { MOVE_TO_COMPUTER_PATH } = await import("../src/lib/agent-binding.js");
-    const r = await run({ "agent-key": agentOn("agent-1", null), "computer-key": COMPUTER }, () => ({ status: 200, body: { status: "moved" } }));
+    const r = await run({ "agent-key": agentOn("agent-1", null), "computer-key": COMPUTER }, () => ({
+      status: 200,
+      body: { agent: { agentUserId: "agent-1", computer: { id: COMPUTER_ID, name: "mac" }, moved: true, fromComputerId: null, clippedKeys: 1 } },
+    }));
     expect(r.kind).toBe("moved");
     expect(r.line).toContain("now runs on mac");
     expect(moves()).toHaveLength(1);
-    expect(moves()[0]!.url).toBe(`${POD}${MOVE_TO_COMPUTER_PATH("agent-1")}`);
+    expect(moves()[0]!.url).toBe(`${POD}${MOVE_TO_COMPUTER_PATH}`);
     expect(moves()[0]!.method).toBe("POST");
     expect(moves()[0]!.auth).toBe("computer-key");
+    expect(moves()[0]!.body).toEqual({ agentUserId: "agent-1" });
   });
 
   it("no computer, and a pod without the move door (404): ONE line, and the worker goes on", async () => {
@@ -115,13 +119,21 @@ describe("the worker binds its agent to this computer", () => {
     expect(r.line).not.toContain("\n");
   });
 
-  it("no computer, and the pod files the move for approval: says so, goes on", async () => {
+  it("no computer, and this computer already has its own (409 TAKEN): names the duplicate, goes on", async () => {
     const r = await run({ "agent-key": agentOn("agent-1", null), "computer-key": COMPUTER }, () => ({
-      status: 202,
-      body: { status: "proposed", reviewUrl: "https://pod-admin.test/p/1" },
+      status: 409,
+      body: { code: "TAKEN", error: "taken", holder: { agentUserId: "agent-2", name: "Claude Code on mac" } },
     }));
     expect(r.kind).toBe("note");
-    expect(r.line).toContain("waits for your approval: https://pod-admin.test/p/1");
+    expect(r.line).toContain("mac already has its own (Claude Code on mac): this one is a duplicate");
+  });
+
+  it("the door's own 404 (NOT_FOUND, with a code) is a refusal, not a pod without the door", async () => {
+    const r = await run({ "agent-key": agentOn("agent-1", null), "computer-key": COMPUTER }, () => ({
+      status: 404,
+      body: { code: "NOT_FOUND", error: "No such agent" },
+    }));
+    expect(r.line).toContain("refused to move it to mac (HTTP 404 NOT_FOUND: No such agent)");
   });
 
   it("another computer (a copied key): refuses, naming BOTH computers and what to do", async () => {

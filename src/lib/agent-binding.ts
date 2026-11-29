@@ -139,21 +139,21 @@ export function hostOf(principal: KeyPrincipal | null | "unreachable", computerI
 // ─── the move door (backend lane feat/agents-move-to-computer) ───────────────
 
 /**
- * The pod door that puts an agent with no computer onto the CALLING computer.
- * Called with the computer's own key, so the pod reads the computer from the
- * key and never from the body; the person must own both. A pod without the
- * door answers 404: the worker says so once and goes on.
+ * The pod door that puts an agent with no computer onto the CALLING computer
+ * (synap-backend `rest/computer-agents.ts`): `POST /computers/me/agents/move`
+ * `{ agentUserId }` → 200 `{ agent: { moved, computer: { id, name } } }`.
+ * Called with the computer's own key: the pod reads the computer from the key
+ * and never from the body. Its refusals carry a `code` (`NOT_FOUND`,
+ * `ALREADY_ON_A_COMPUTER`, `TAKEN` + `holder`…); a 404 without one is a pod
+ * that has no such door yet: the worker says so once and goes on.
  */
-export const MOVE_TO_COMPUTER_PATH = (agentUserId: string) =>
-  `/api/hub/agents/${encodeURIComponent(agentUserId)}/move-to-computer`;
+export const MOVE_TO_COMPUTER_PATH = "/api/hub/computers/me/agents/move";
 
 export type MoveOutcome =
-  | { kind: "moved" }
-  /** The pod filed it for the person to approve. */
-  | { kind: "proposed"; reviewUrl?: string }
-  /** 404: this pod has no move door yet. */
+  | { kind: "moved"; computerName?: string }
+  /** 404 without a code: this pod has no move door yet. */
   | { kind: "unsupported" }
-  | { kind: "refused"; status: number; error?: string }
+  | { kind: "refused"; status: number; code?: string; error?: string; holder?: string | null }
   | { kind: "unreachable"; error: string };
 
 /** Ask the pod to put `agentUserId` on the computer whose key is `computerKey`. Never throws. */
@@ -166,24 +166,32 @@ export async function moveAgentToComputer(
   const f = deps.fetch ?? fetch;
   let res: Response;
   try {
-    res = await f(`${podUrl.replace(/\/+$/, "")}${MOVE_TO_COMPUTER_PATH(agentUserId)}`, {
+    res = await f(`${podUrl.replace(/\/+$/, "")}${MOVE_TO_COMPUTER_PATH}`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${computerKey}` },
-      body: JSON.stringify({}),
+      body: JSON.stringify({ agentUserId }),
       signal: AbortSignal.timeout(deps.timeoutMs ?? 30_000),
     });
   } catch (err) {
     return { kind: "unreachable", error: (err as Error).message };
   }
   // empty-ok: the HTTP status still decides (moved, unsupported, refused); an unreadable body only drops the pod's detail
-  const body = (await res.json().catch(() => null)) as
-    | { status?: string; code?: string; proposalId?: string; reviewUrl?: string; error?: string }
-    | null;
+  const body = (await res.json().catch(() => null)) as {
+    agent?: { computer?: { name?: string } };
+    code?: string;
+    error?: string;
+    holder?: { name?: string | null; agentUserId?: string };
+  } | null;
   // The door's own refusals carry a `code`; a bare 404 is a pod without the door.
-  if (res.status === 404 && !body?.code && !body?.status) return { kind: "unsupported" };
-  if (res.status === 202 || body?.status === "proposed") return { kind: "proposed", reviewUrl: body?.reviewUrl };
-  if (res.ok) return { kind: "moved" };
-  return { kind: "refused", status: res.status, ...(body?.error ? { error: body.error } : {}) };
+  if (res.status === 404 && !body?.code) return { kind: "unsupported" };
+  if (res.ok) return { kind: "moved", ...(body?.agent?.computer?.name ? { computerName: body.agent.computer.name } : {}) };
+  return {
+    kind: "refused",
+    status: res.status,
+    ...(body?.code ? { code: body.code } : {}),
+    ...(body?.error ? { error: body.error } : {}),
+    ...(body?.holder ? { holder: body.holder.name ?? body.holder.agentUserId ?? null } : {}),
+  };
 }
 
 // ─── the worker's check ──────────────────────────────────────────────────────
@@ -241,21 +249,22 @@ export async function checkAgentBinding(args: {
   const moved = await moveAgentToComputer(args.podUrl, args.computerKey, self.id, deps);
   switch (moved.kind) {
     case "moved":
-      return { kind: "moved", line: `${args.agent} ran on no computer; it now runs on ${here}` };
-    case "proposed":
-      return {
-        kind: "note",
-        line: `${args.agent} runs on no computer; moving it to ${here} waits for your approval${moved.reviewUrl ? `: ${moved.reviewUrl}` : ""}. Going on`,
-      };
+      return { kind: "moved", line: `${args.agent} ran on no computer; it now runs on ${moved.computerName ?? here}` };
     case "unsupported":
       return {
         kind: "note",
         line: `${args.agent} runs on no computer, and this pod cannot move it to ${here} yet (it needs an update); going on`,
       };
     case "refused":
+      // TAKEN: this computer already has its own agent of that engine, so this one is the duplicate.
+      if (moved.code === "TAKEN")
+        return {
+          kind: "note",
+          line: `${args.agent} runs on no computer, and ${here} already has its own${moved.holder ? ` (${moved.holder})` : ""}: this one is a duplicate. Run the worker as ${here}'s own agent; going on`,
+        };
       return {
         kind: "note",
-        line: `${args.agent} runs on no computer; the pod refused to move it to ${here} (HTTP ${moved.status}${moved.error ? `: ${moved.error}` : ""}); going on`,
+        line: `${args.agent} runs on no computer; the pod refused to move it to ${here} (HTTP ${moved.status}${moved.code ? ` ${moved.code}` : ""}${moved.error ? `: ${moved.error}` : ""}); going on`,
       };
     case "unreachable":
       return { kind: "note", line: `${args.agent} runs on no computer; could not ask the pod to move it to ${here} (${moved.error}); going on` };

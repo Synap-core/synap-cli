@@ -116,27 +116,32 @@ export const COMPUTER_NAME_MAX = 64;
 /**
  * THE computer-name normaliser: a hostname as one computer name, the same
  * for every door that names this computer. Control characters and runs of
- * whitespace become one space, the DNS domain goes ("MacBook-Pro.local" and
- * "MacBook-Pro" are one computer; "ip-10-0-0-1.ec2.internal" → "ip-10-0-0-1"),
- * capped at 64. Idempotent. Undefined when nothing is left. Pure.
+ * whitespace become one space, and the `.local` a Mac puts on its hostname
+ * goes ("MacBook-Pro.local" and "MacBook-Pro" are one computer), capped at
+ * 64. The pod's `plainComputerName` (@synap-core/types/computers) is the same
+ * rule: trim, drop a trailing `.local`, any case (it compares lower-cased).
+ * Undefined when nothing is left. Pure.
  *
  * Two doors name this computer: the key mint (`instanceLabel`, below) and
  * the enrolment (`buildDeviceRequestBody` `hostname`). The enrolment still
  * SENDS the raw hostname, because a pod matches an enrolled computer on its
  * exact raw hostname and changing it would stop an older pod from offering
  * to reuse this computer (a second computer, the duplicate we are removing).
- * The pod applies this same rule to both sides when it matches a key's
- * computer name to an enrolled computer (backend lane
- * feat/agents-move-to-computer), so the two always meet.
+ * The pod applies this same rule to both sides when it shows or matches a
+ * computer name (`computerNameKey`, backend lane feat/agents-move-to-computer),
+ * so the two always meet. Until 29 Nov the label dropped the WHOLE domain
+ * ("ip-10-0-0-1.ec2.internal" → "ip-10-0-0-1"), which the pod's rule never
+ * matches; it now keeps everything but `.local`.
  */
 export function normalizeComputerName(raw: string | null | undefined): string | undefined {
   const clean = (raw ?? "")
     // eslint-disable-next-line no-control-regex -- stripping control characters is the point
     .replace(/[\u0000-\u001f\u007f]/g, " ")
     .replace(/\s+/g, " ")
+    .trim()
+    .replace(/\.local$/i, "")
     .trim();
-  const short = clean.split(".")[0]?.trim() ?? "";
-  return short.slice(0, COMPUTER_NAME_MAX).trim() || undefined;
+  return clean.slice(0, COMPUTER_NAME_MAX).trim() || undefined;
 }
 
 /**
