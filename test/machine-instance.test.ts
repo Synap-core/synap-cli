@@ -8,7 +8,14 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { deriveInstanceId, deriveInstanceLabel, readMachineId, machineInstanceId, type MachineIdSources } from "../src/lib/machine-instance.js";
+import {
+  deriveInstanceId,
+  deriveInstanceLabel,
+  normalizeComputerName,
+  readMachineId,
+  machineInstanceId,
+  type MachineIdSources,
+} from "../src/lib/machine-instance.js";
 
 const src = (over: Partial<MachineIdSources>): MachineIdSources => ({
   platform: "linux",
@@ -81,5 +88,27 @@ describe("deriveInstanceLabel — the computer's NAME (display only)", () => {
   });
   it("an empty hostname sends no name (the pod shows it unlabelled)", () => {
     expect(deriveInstanceLabel("  ")).toBeUndefined();
+  });
+});
+
+describe("normalizeComputerName — ONE rule for every door that names this computer", () => {
+  it("the hostname enrolment sends and the keys' label normalise to the same name", () => {
+    // 26 Nov: the keys said "Antoines-MacBook-Pro", the enrolled computer "Antoines-MacBook-Pro.local".
+    for (const raw of ["Antoines-MacBook-Pro.local", "Antoines-MacBook-Pro", "ip-10-0-0-1.ec2.internal", "devbox"]) {
+      expect(normalizeComputerName(raw)).toBe(deriveInstanceLabel(raw));
+    }
+    expect(normalizeComputerName("Antoines-MacBook-Pro.local")).toBe(normalizeComputerName("Antoines-MacBook-Pro"));
+  });
+  it("is idempotent, so a name normalised twice (CLI then pod) is still the same name", () => {
+    for (const raw of ["MacBook-Pro.local", "  a\tb  .x", "x".repeat(80) + ".local"]) {
+      const once = normalizeComputerName(raw);
+      expect(normalizeComputerName(once)).toBe(once);
+    }
+  });
+  it("control characters and whitespace collapse; capped at 64; nothing left = no name", () => {
+    expect(normalizeComputerName(" build\u0007  box.lan ")).toBe("build box");
+    expect(normalizeComputerName("x".repeat(80))).toHaveLength(64);
+    expect(normalizeComputerName(" . ")).toBeUndefined();
+    expect(normalizeComputerName(null)).toBeUndefined();
   });
 });
