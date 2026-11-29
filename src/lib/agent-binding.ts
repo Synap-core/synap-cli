@@ -107,6 +107,7 @@ export async function readKeyPrincipal(
     return "unreachable";
   }
   if (!res.ok) return "unreachable";
+  // empty-ok: an unreadable body is reported as `null` = "the pod did not say", which every caller treats as unknown, never as "no computer"
   const body = (await res.json().catch(() => null)) as { principal?: Partial<KeyPrincipal> | null } | null;
   const p = body?.principal;
   if (!p || typeof p.id !== "string" || typeof p.kind !== "string") return null;
@@ -174,6 +175,7 @@ export async function moveAgentToComputer(
   } catch (err) {
     return { kind: "unreachable", error: (err as Error).message };
   }
+  // empty-ok: the HTTP status still decides (moved, unsupported, refused); an unreadable body only drops the pod's detail
   const body = (await res.json().catch(() => null)) as
     | { status?: string; code?: string; proposalId?: string; reviewUrl?: string; error?: string }
     | null;
