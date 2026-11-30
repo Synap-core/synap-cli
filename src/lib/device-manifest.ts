@@ -24,6 +24,7 @@
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import os from "node:os";
+import { READ_CONFINEMENTS, type ReadConfinement } from "./host/confine.js";
 
 export const DEVICE_MANIFEST_VERSION = 1 as const;
 /** The expensive probes (disks, GPUs) run at most this often. */
@@ -65,6 +66,14 @@ export interface DeviceManifest {
     disks?: DeviceDisk[];
   };
   capabilities?: string[];
+  /**
+   * How the host runner here confines a read-only recipe (host/confine.ts):
+   * `none` means it refuses read jobs. Sent by the host runner on each lease,
+   * so the pod can require confinement before it honours a read
+   * (backend#1442 follow-up). Not in the pod's v1 schema yet: an older pod
+   * drops an unknown top-level key, so the manifest stays valid.
+   */
+  readConfinement?: ReadConfinement;
 }
 
 /** The existing `agentMetadata` flags of this computer, as far as the runner knows them. */
@@ -335,6 +344,7 @@ export function validateDeviceManifest(m: unknown): string | null {
     if (x.capabilities.length > 64) return "capabilities: too many";
     for (const cap of x.capabilities) if (cap.length > 64 || !CAPABILITY_NAME.test(cap)) return `capabilities: ${cap}`;
   }
+  if (x.readConfinement !== undefined && !READ_CONFINEMENTS.includes(x.readConfinement)) return "readConfinement";
   return null;
 }
 
