@@ -91,6 +91,7 @@ export async function fetchPodDuties(podUrl: string, apiKey: string): Promise<Po
     const value = unwrap<{ duties?: PodDuty[] }>(body.result?.data);
     return Array.isArray(value?.duties) ? value.duties : null;
   } catch {
+    // empty-ok: `null` = "the pod named no list", which the caller treats as unknown: it sends the value as before and the pod decides (never "no duties")
     return null;
   }
 }
