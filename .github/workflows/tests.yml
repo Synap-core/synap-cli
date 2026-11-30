@@ -47,6 +47,19 @@ jobs:
         working-directory: synap-cli
         run: npx tsc --noEmit
 
+      # The read-only recipe sandbox (src/lib/host/confine.ts) is tested for
+      # real here: bwrap installed, and the runner image's AppArmor limit on
+      # unprivileged user namespaces lifted (this throwaway VM only).
+      # SYNAP_REQUIRE_SANDBOX=1 makes test/host-confine-read.test.ts FAIL,
+      # not skip, when the sandbox does not start.
+      - name: Install bubblewrap (the read-only recipe sandbox)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
       - name: Test
         working-directory: synap-cli
+        env:
+          SYNAP_REQUIRE_SANDBOX: "1"
         run: npx vitest run

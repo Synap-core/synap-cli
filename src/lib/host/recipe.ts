@@ -32,6 +32,12 @@ export interface Recipe {
   scripts?: Array<{ name: string; sha256: string; source: string }>;
   needs?: { filters?: string[]; encoders?: string[] };
   gotchas: string[];
+  /**
+   * What the recipe changes (backend#1442 `RECIPE_EFFECTS`): `read` changes
+   * nothing outside its run's folder and sends nothing anywhere. Absent means
+   * `write`. A read runs confined (confine.ts) or not at all.
+   */
+  effect?: "read" | "write";
 }
 
 export interface RecipeRunContext {

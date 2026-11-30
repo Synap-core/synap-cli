@@ -208,6 +208,13 @@ export interface FinishBody extends Partial<ToolCheck> {
   cleanedUp?: string[];
   /** A hosted verb's outputs, each uploaded first (`HostHub.upload`). */
   files?: HostJobFile[];
+  /**
+   * A READ verb job only (`spec.effect = "read"`): what confined its steps,
+   * or `none` when the runner refused it for want of a sandbox. Not in the
+   * pod's schema yet: an older pod drops it (`HostJobFinishBodySchema` strips
+   * unknown keys), so it is safe to send now.
+   */
+  readConfinement?: "sandbox-exec" | "bwrap" | "none";
 }
 
 /** 404 / 409: the pod no longer holds this lease for us. Stop, clean up, never report or finish. */
