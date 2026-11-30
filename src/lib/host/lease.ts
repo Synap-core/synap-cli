@@ -53,6 +53,9 @@ import { defaultContext, envWithPrerequisites, installTool, removeTool, verifyTo
 import { runRecipe, type RecipeRunDeps } from "./recipe-run.js";
 import {
   fitFinishBody,
+  HOST_LEASE_WAIT_SECONDS,
+  HOST_VERB_STDOUT_CAP,
+  capLogEnd,
   HostDoorClosedError,
   HostLeaseLostError,
   HostRequestRefusedError,
@@ -540,6 +543,10 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
             });
             steps.push(...r.steps);
             verbFiles = r.files;
+            // A READ recipe's answer is what it printed (Libraries P3: the pod
+            // waits up to 10 s for it and hands it to the agent that asked).
+            // A write recipe's answer is its files: its stdout is not sent.
+            if (job.spec?.effect === "read") contractOutput = readRecipeOutput(r.stdout);
             deps.log(`job ${job.id}: ${r.message}`);
           } catch (err) {
             const partial = err as Error & { steps?: FinishStep[]; files?: HostJobFile[] };
@@ -629,6 +636,14 @@ export interface ServeOptions {
   errorWaitMs: number;
   /** How long to wait after the pod said this computer may not lease (default 10 min). */
   closedWaitMs?: number;
+  /**
+   * How long the pod may hold an empty lease open for a job to arrive
+   * (default {@link HOST_LEASE_WAIT_SECONDS}; 0 = never). A pod that held it
+   * open is asked again at once: a job queued while it waited starts in about
+   * a second instead of at the next `idleMs` pass. A pod that answered at once
+   * (one that does not know the wait) is asked again after `idleMs`, as before.
+   */
+  leaseWaitSeconds?: number;
   once?: boolean;
   signal?: AbortSignal;
   sleep?: (ms: number) => Promise<void>;
@@ -641,8 +656,22 @@ export interface ServeOptions {
 }
 
 /** Lease and work jobs until the signal aborts (or one pass with `once`). */
+/**
+ * A read recipe's stdout as the finish's `output`: at most
+ * {@link HOST_VERB_STDOUT_CAP} UTF-8 bytes, its START kept (a JSON answer cut
+ * at the end is said so with `truncated`, never passed off as whole).
+ */
+export function readRecipeOutput(stdout: string): { stdout: string; truncated?: true } {
+  const kept = capLogEnd(stdout, "head", HOST_VERB_STDOUT_CAP);
+  return Buffer.byteLength(stdout, "utf8") > HOST_VERB_STDOUT_CAP ? { stdout: kept, truncated: true } : { stdout: kept };
+}
+
+/** The pause between two long polls the pod held open (never a spin). */
+const LONG_POLL_PAUSE_MS = 250;
+
 export async function serveHost(deps: RunnerDeps, opts: ServeOptions): Promise<void> {
   const sleep = opts.sleep ?? realSleep;
+  const waitSeconds = Math.max(0, Math.floor(opts.leaseWaitSeconds ?? HOST_LEASE_WAIT_SECONDS));
   let closedSaid: string | undefined;
   while (!opts.signal?.aborted) {
     const release = opts.lock ? opts.lock() : () => {};
@@ -652,8 +681,12 @@ export async function serveHost(deps: RunnerDeps, opts: ServeOptions): Promise<v
       continue;
     }
     let job: LeasedHostJob | null = null;
+    let heldOpen = false;
     try {
-      job = await deps.hub.lease();
+      const askedAt = Date.now();
+      job = waitSeconds > 0 ? await deps.hub.lease(undefined, { waitSeconds }) : await deps.hub.lease();
+      // Held open for a good part of the wait: the pod long-polls, so ask again now.
+      heldOpen = waitSeconds > 0 && Date.now() - askedAt >= Math.min(5_000, (waitSeconds * 1000) / 2);
       closedSaid = undefined;
       if (job) {
         deps.log(`leased job ${job.id} (${job.kind}, ${job.installation.capabilityKey})`);
@@ -678,7 +711,7 @@ export async function serveHost(deps: RunnerDeps, opts: ServeOptions): Promise<v
       release();
     }
     if (opts.once) return;
-    if (!job) await sleep(opts.idleMs);
+    if (!job) await sleep(heldOpen ? Math.min(opts.idleMs, LONG_POLL_PAUSE_MS) : opts.idleMs);
   }
 }
 

@@ -29,6 +29,18 @@ export type HostJobKind = (typeof HOST_JOB_KINDS)[number];
 export const HOST_LOG_CAP = 64 * 1024;
 /** The pod refuses a body past this size (413). Mirrors `HOST_BODY_MAX_BYTES`. */
 export const HOST_BODY_MAX_BYTES = 2 * 1024 * 1024;
+/**
+ * A read recipe's answer: what its last step printed, in UTF-8 bytes, sent as
+ * the finish's `output.stdout` (Libraries P3: a `library-search` recipe prints
+ * its rows; the pod waits for them). Mirrors `HOST_VERB_STDOUT_CAP`.
+ */
+export const HOST_VERB_STDOUT_CAP = 64 * 1024;
+/**
+ * How long the pod may hold an empty lease open for a job to arrive (seconds;
+ * the request's own timeout is 30 s). A pod that does not know `waitSeconds`
+ * answers at once, as before.
+ */
+export const HOST_LEASE_WAIT_SECONDS = 20;
 
 /**
  * The finish body's string and list limits, as `HostJobFinishBodySchema`
@@ -246,7 +258,12 @@ export function installationKind(job: Pick<LeasedHostJob, "installation">): Inst
 }
 
 export interface HostHub {
-  lease(capacity?: { cpus?: number; memoryMb?: number; diskGb?: number }): Promise<LeasedHostJob | null>;
+  /**
+   * The next job, or null. `waitSeconds`: the pod may hold the call open that
+   * long for a job to arrive (a long poll), so a job queued meanwhile starts at
+   * once instead of at the next pass.
+   */
+  lease(capacity?: { cpus?: number; memoryMb?: number; diskGb?: number }, opts?: { waitSeconds?: number }): Promise<LeasedHostJob | null>;
   heartbeat(job: LeasedHostJob, phase: "setup" | "running"): Promise<HeartbeatAnswer>;
   report(job: LeasedHostJob, body: Omit<ReportBody, "leaseId">): Promise<unknown>;
   finish(job: LeasedHostJob, body: Omit<FinishBody, "leaseId">): Promise<unknown>;
@@ -345,14 +362,20 @@ export function createHostHub(
   const jobPath = (job: LeasedHostJob, verb: string) => `/${encodeURIComponent(job.id)}/${verb}`;
 
   return {
-    async lease(capacity) {
+    async lease(capacity, opts) {
       // Every lease says what this computer is, so the pod knows its processor before an
       // install: a tool built for one processor is refused on another, before anyone approves.
       // `runner` is this process: a new one (the worker restarted, the CLI was updated, the
       // computer rebooted) is how the pod knows to check every tool here again (self-heal).
       // empty-ok: a manifest that cannot be built never blocks a lease; the lease goes without it
       const m = manifest ? await manifest().catch(() => undefined) : undefined;
-      const seen = { os: process.platform, arch: process.arch, runner: RUNNER_ID, ...(m ? { manifest: m } : {}) };
+      const seen = {
+        os: process.platform,
+        arch: process.arch,
+        runner: RUNNER_ID,
+        ...(m ? { manifest: m } : {}),
+        ...(opts?.waitSeconds ? { waitSeconds: opts.waitSeconds } : {}),
+      };
       const body = (await post("/lease", capacity ? { ...seen, capacity } : seen)) as { job?: LeasedHostJob | null };
       return body.job ?? null;
     },
