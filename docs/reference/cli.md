@@ -4,7 +4,7 @@
 
 Synap CLI — connect AI agents to your data pod
 
-247 commands. Hidden commands and hidden options are omitted here (5 hidden commands); `cli.json` lists them with `"hidden": true`.
+249 commands. Hidden commands and hidden options are omitted here (5 hidden commands); `cli.json` lists them with `"hidden": true`.
 
 Every command also accepts `-h, --help`.
 
@@ -154,6 +154,8 @@ Every command also accepts `-h, --help`.
 - [`synap agents`](#synap-agents) — Manage agent principals on your pod (one per program per computer; local keys are a cache)
   - [`synap agents list`](#synap-agents-list) — List your agents on this pod (one per program per computer). Use --local for ~/.synap cache only.
   - [`synap agents add`](#synap-agents-add) — Bring an agent into the pod: a program on this computer (claude-code, codex, hermes, … : one agent per computer), your own (--name → URL + key), or pick from this machine (no kind)
+  - [`synap agents duties`](#synap-agents-duties) — What an agent can be for on this pod: its duties (official and its own), each with one sentence
+    - [`synap agents duties add`](#synap-agents-duties-add) — Ask to add a duty to this pod: filed for your review with this computer's key, listed once approved
   - [`synap agents adopt`](#synap-agents-adopt) — Save the key this OS user already holds for an engine as the agent <job> (mints and revokes nothing)
   - [`synap agents create`](#synap-agents-create) — Deprecated — use `synap agents add` (same flags)
   - [`synap agents rotate-key`](#synap-agents-rotate-key) — Rotate the Hub Protocol API key for an agent (local cache only)
@@ -285,7 +287,8 @@ Full setup: connect to a Synap pod and install the skill
 | `--api-key <key>` | Hub Protocol API key (skip key generation) |  |
 | `-y, --yes` | Accept the defaults, no prompts (connects the agents found on this machine) |  |
 | `--agents <list>` | Agents to connect, comma-separated: claude-code,codex,cursor |  |
-| `--as <job>` | Give the agent this computer adds a job (e.g. --as "Agent sessions"); one engine |  |
+| `--as <duty>` | Give the agent this computer adds a duty of the pod's catalog, by slug or name (e.g. --as reviewer); one engine. List them: synap agents duties |  |
+| `--duty <duty>` | The same as --as |  |
 | `--json` | Print a JSON summary on stdout: {podUrl, connected, notApproved, failed, pairLink, exitCode} |  |
 
 ```text
@@ -2598,7 +2601,7 @@ synap agents [options] [command]
 
 Manage agent principals on your pod (one per program per computer; local keys are a cache)
 
-Subcommands: [`list`](#synap-agents-list), [`add`](#synap-agents-add), [`adopt`](#synap-agents-adopt), [`create`](#synap-agents-create), [`rotate-key`](#synap-agents-rotate-key), [`remove`](#synap-agents-remove), [`info`](#synap-agents-info)
+Subcommands: [`list`](#synap-agents-list), [`add`](#synap-agents-add), [`duties`](#synap-agents-duties), [`adopt`](#synap-agents-adopt), [`create`](#synap-agents-create), [`rotate-key`](#synap-agents-rotate-key), [`remove`](#synap-agents-remove), [`info`](#synap-agents-info)
 
 ## `synap agents list`
 
@@ -2634,7 +2637,37 @@ Bring an agent into the pod: a program on this computer (claude-code, codex, her
 | `--project <id>` | Focus on one project (composable with --workspace) |  |
 | `--api-key <key>` | Register a key you already hold, on this machine only (mints nothing) |  |
 | `--label <label>` | Human-readable description |  |
-| `--as <job>` | Give the agent a job (e.g. --as "CRM worker"): another agent than the engine's plain one, on this computer |  |
+| `--as <duty>` | Give the agent a duty of the pod's catalog, by slug or name (e.g. --as reviewer, --as "CRM keeper"): another agent than the engine's plain one, on this computer. List them: synap agents duties |  |
+| `--duty <duty>` | The same as --as |  |
+
+## `synap agents duties`
+
+```
+synap agents duties [options] [command]
+```
+
+What an agent can be for on this pod: its duties (official and its own), each with one sentence
+
+Subcommands: [`add`](#synap-agents-duties-add)
+
+## `synap agents duties add`
+
+```
+synap agents duties add [options] <name>
+```
+
+Ask to add a duty to this pod: filed for your review with this computer's key, listed once approved
+
+| Argument | Required | Description |
+|---|---|---|
+| `name` | yes |  |
+
+| Option | Description | Default |
+|---|---|---|
+| `--sentence <text>` | What it does, in one sentence (required) |  |
+| `--skills <list>` | Skills its agent loads, comma-separated slugs |  |
+| `--write-mode <mode>` | The write mode it suggests at approval: ask-first \| create-with-undo |  |
+| `--worker` | Meant to run headless (synap worker --agent <slug>) |  |
 
 ## `synap agents adopt`
 

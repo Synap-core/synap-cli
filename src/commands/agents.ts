@@ -411,8 +411,10 @@ export interface AgentsAddOpts {
   apiKey?: string;
   label?: string;
   pod?: string;
-  /** The agent's job (`--as "CRM worker"`): another agent than the engine's plain one. */
+  /** The agent's duty (`--as reviewer` / `--as "CRM keeper"`): another agent than the engine's plain one. */
   as?: string;
+  /** `--duty`, the same as `--as`. */
+  duty?: string;
 }
 
 /**
@@ -420,8 +422,9 @@ export interface AgentsAddOpts {
  * `lib/agent-door.ts` for the three ways in; this only dispatches.
  */
 export async function agentsAdd(kind: string | undefined, opts: AgentsAddOpts = {}): Promise<void> {
-  if (opts.as !== undefined) {
-    await agentsAddWithJob(kind, opts.as, opts);
+  const asked = opts.as ?? opts.duty;
+  if (asked !== undefined) {
+    await agentsAddWithJob(kind, asked, opts);
     return;
   }
   const plan = planAgentAdd(kind, opts);
@@ -506,7 +509,93 @@ async function agentsAddWithJob(engine: string | undefined, label: string, opts:
     process.exitCode = 1;
     return;
   }
-  printRoleAgentAdded(plan.job, engine);
+  printRoleAgentAdded(added.job, engine);
+}
+
+/**
+ * `synap agents duties`: what an agent can be FOR on this pod — the pod's
+ * duty catalog (official duties and the pod's own), each with its sentence.
+ * `--as` takes one of these, by slug or by name.
+ */
+export async function agentsDuties(): Promise<void> {
+  const { fetchPodDuties, dutyListLines } = await import("../lib/agent-duties.js");
+  const picked = await resolveAgentPod({});
+  if (!picked) return;
+  const enrol = await ensureComputerEnrolled(picked.podUrl, "run this again");
+  if (!enrol.enrolled) {
+    log.error(enrol.message);
+    process.exitCode = 1;
+    return;
+  }
+  const duties = await fetchPodDuties(picked.podUrl, enrol.computerKey);
+  if (!duties) {
+    log.error("This pod lists no duties (it is older than the duty catalog): update it, then run this again.");
+    process.exitCode = 1;
+    return;
+  }
+  log.heading("Duties on this pod");
+  for (const line of dutyListLines(duties)) console.log(`  ${line}`);
+  log.blank();
+  log.dim('Give one:  synap agents add claude-code --as <duty>   ·   add one:  synap agents duties add "<name>" --sentence "<what it does>"');
+}
+
+/**
+ * `synap agents duties add "<name>" --sentence "…"`: a pod-local duty. Asked
+ * with this computer's key, so it is FILED for the person's review (an agent
+ * never adds a duty itself); it is listed once they approve it.
+ */
+export async function agentsDutiesAdd(
+  name: string,
+  opts: { sentence?: string; skills?: string; writeMode?: string; worker?: boolean }
+): Promise<void> {
+  const sentence = opts.sentence?.trim();
+  if (!sentence) {
+    log.error(`Say what it does in one sentence: synap agents duties add "${name}" --sentence "<what it does>"`);
+    process.exitCode = 1;
+    return;
+  }
+  const writeMode = opts.writeMode?.trim() || null;
+  if (writeMode !== null && writeMode !== "ask-first" && writeMode !== "create-with-undo") {
+    log.error("--write-mode is ask-first or create-with-undo.");
+    process.exitCode = 1;
+    return;
+  }
+  const picked = await resolveAgentPod({});
+  if (!picked) return;
+  const enrol = await ensureComputerEnrolled(picked.podUrl, "run this again");
+  if (!enrol.enrolled) {
+    log.error(enrol.message);
+    process.exitCode = 1;
+    return;
+  }
+  try {
+    const res = await trpcMutation<
+      | { status: "added"; duty: { slug: string; label: string } }
+      | { status: "proposed" | "already_pending"; proposalId: string; slug: string }
+    >(picked.podUrl, enrol.computerKey, "agentUsers.addDuty", {
+      label: name.trim(),
+      sentence,
+      skills: (opts.skills ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+      writeMode,
+      worker: opts.worker === true,
+    });
+    if (res.status === "added") {
+      log.success(`Added the duty "${res.duty.label}" (${res.duty.slug}).`);
+    } else {
+      log.success(
+        res.status === "proposed"
+          ? `Filed for your review: the duty "${name.trim()}" (${res.slug}) is listed once you approve it.`
+          : `Already waiting for your review: the duty ${res.slug}.`
+      );
+      log.dim(`Review it:  synap open proposal ${res.proposalId}`);
+    }
+  } catch (err) {
+    log.error(err instanceof Error ? err.message : String(err));
+    process.exitCode = 1;
+  }
 }
 
 /**

@@ -52,7 +52,7 @@ export function parseAgentJob(label: string): { ok: true; job: AgentJob } | { ok
   const typed = label.trim();
   const role = agentRoleSlug(typed);
   if (!isAgentRoleSlug(role)) {
-    return { ok: false, error: `"${label}" is not a job: use a few words with letters or digits, e.g. --as "CRM worker".` };
+    return { ok: false, error: `"${label}" is not a duty: name one of the pod's duties by slug or name, e.g. --as reviewer (list them: synap agents duties).` };
   }
   if (typed === role) return { ok: true, job: { role } };
   return { ok: true, job: { role, roleLabel: typed.slice(0, AGENT_ROLE_LABEL_MAX) } };
@@ -75,8 +75,8 @@ export function initJobFor(
       ok: false,
       error:
         engines.length === 0
-          ? `--as gives an agent a job, but no agent is asked for: add --agents claude-code (or another engine).`
-          : `--as gives ONE agent a job: name it with --agents <engine> (asked for: ${engines.join(", ")}).`,
+          ? `--as gives an agent a duty, but no agent is asked for: add --agents claude-code (or another engine).`
+          : `--as gives ONE agent a duty: name it with --agents <engine> (asked for: ${engines.join(", ")}).`,
     };
   }
   return { ok: true, engine, job: parsed.job };
