@@ -48,7 +48,8 @@ program
   .addOption(new Option("--skip-is", "deprecated, ignored").hideHelp())
   .option("-y, --yes", "Accept the defaults, no prompts (connects the agents found on this machine)")
   .option("--agents <list>", "Agents to connect, comma-separated: claude-code,codex,cursor")
-  .option("--as <job>", "Give the agent this computer adds a job (e.g. --as \"Agent sessions\"); one engine")
+  .option("--as <duty>", "Give the agent this computer adds a duty of the pod's catalog, by slug or name (e.g. --as reviewer); one engine. List them: synap agents duties")
+  .option("--duty <duty>", "The same as --as")
   .option("--json", "Print a JSON summary on stdout: {podUrl, connected, notApproved, failed, pairLink, exitCode}")
   .addHelpText("after", INIT_EXIT_HELP)
   .action(async (opts) => {
@@ -2133,10 +2134,31 @@ agents
   .addOption(new Option("--with-mcp", "deprecated, ignored: Raycast always gets the pod's MCP server").hideHelp())
   .option("--api-key <key>", "Register a key you already hold, on this machine only (mints nothing)")
   .option("--label <label>", "Human-readable description")
-  .option("--as <job>", "Give the agent a job (e.g. --as \"CRM worker\"): another agent than the engine's plain one, on this computer")
+  .option("--as <duty>", "Give the agent a duty of the pod's catalog, by slug or name (e.g. --as reviewer, --as \"CRM keeper\"): another agent than the engine's plain one, on this computer. List them: synap agents duties")
+  .option("--duty <duty>", "The same as --as")
   .action(async (kind: string | undefined, opts) => {
     const { agentsAdd } = await import("./commands/agents.js");
     await agentsAdd(kind, opts);
+  });
+
+const duties = agents
+  .command("duties")
+  .description("What an agent can be for on this pod: its duties (official and its own), each with one sentence")
+  .action(async () => {
+    const { agentsDuties } = await import("./commands/agents.js");
+    await agentsDuties();
+  });
+
+duties
+  .command("add <name>")
+  .description("Ask to add a duty to this pod: filed for your review with this computer's key, listed once approved")
+  .requiredOption("--sentence <text>", "What it does, in one sentence")
+  .option("--skills <list>", "Skills its agent loads, comma-separated slugs")
+  .option("--write-mode <mode>", "The write mode it suggests at approval: ask-first | create-with-undo")
+  .option("--worker", "Meant to run headless (synap worker --agent <slug>)")
+  .action(async (name: string, opts: { sentence?: string; skills?: string; writeMode?: string; worker?: boolean }) => {
+    const { agentsDutiesAdd } = await import("./commands/agents.js");
+    await agentsDutiesAdd(name, opts);
   });
 
 agents
