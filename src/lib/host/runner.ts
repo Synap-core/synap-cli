@@ -10,10 +10,11 @@
 import os from "node:os";
 import path from "node:path";
 import { createDockerRuntime } from "./compose.js";
+import { thisComputerReadConfinement, type ConfinementProbe } from "./confine.js";
 import { readHostConfig } from "./config.js";
 import { serveHost, statfsFreeMb, takeHostLock, type RunnerDeps, type ServeOptions } from "./lease.js";
 import type { RunContext } from "./tool-run.js";
-import { createDeviceReporter, type DeviceReporter } from "../device-manifest.js";
+import { createDeviceReporter, type DeviceManifest, type DeviceReporter } from "../device-manifest.js";
 import { createHostHub } from "./wire.js";
 
 export const hostLockFile = (): string => path.join(os.homedir(), ".synap", "host", "runner.lock");
@@ -28,13 +29,30 @@ export interface HostRunnerOptions {
   toolContext?: () => RunContext;
   /** The process's device reporter, whose manifest rides each lease (its probe cache is shared with the process's own reports). */
   device?: Pick<DeviceReporter, "manifest">;
+  /** How this computer confines a read-only recipe (default: probed once per process). */
+  readConfinement?: () => Promise<ConfinementProbe>;
+}
+
+/**
+ * The manifest a lease carries: the device's, plus how this runner confines a
+ * read (`readConfinement`), so the pod knows which computers run reads in a
+ * sandbox and which refuse them.
+ */
+export async function leaseManifest(
+  device: Pick<DeviceReporter, "manifest">,
+  readConfinement: () => Promise<ConfinementProbe>
+): Promise<DeviceManifest | undefined> {
+  const [m, c] = await Promise.all([device.manifest({ hostsServices: true }), readConfinement()]);
+  return m ? { ...m, readConfinement: c.kind } : undefined;
 }
 
 export function createHostRunner(o: HostRunnerOptions): RunnerDeps {
   const device = o.device ?? createDeviceReporter({ reporter: "host" });
+  const readConfinement = o.readConfinement ?? thisComputerReadConfinement;
   return {
     // The pod files every lease under the reporter `host`: these are the host runner's own capabilities.
-    hub: createHostHub({ podUrl: o.podUrl, apiKey: o.computerKey }, fetch, () => device.manifest({ hostsServices: true })),
+    hub: createHostHub({ podUrl: o.podUrl, apiKey: o.computerKey }, fetch, () => leaseManifest(device, readConfinement)),
+    readConfinement,
     runtime: createDockerRuntime(),
     config: readHostConfig(o.hostConfig),
     log: o.log,

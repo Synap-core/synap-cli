@@ -8,7 +8,9 @@
  *     ─▶ each input file downloaded from the link the lease signed
  *     ─▶ each helper script written ONLY if its sha256 matches
  *     ─▶ `renderRecipe` (the one rule, ported in recipe.ts) ─▶ each step as an
- *        argv (never a shell), with the worker's PATH, in the job's folder
+ *        argv (never a shell), with the worker's PATH, in the job's folder;
+ *        a READ job's steps each inside the sandbox (confine.ts), or the job
+ *        is refused before anything is downloaded or run
  *     ─▶ each `output` param uploaded through the pod (minted for the person
  *        who asked) ─▶ the folder removed, whatever happened.
  *
@@ -23,6 +25,7 @@ import path from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { writeSecretFileNoFollow } from "../atomic-file.js";
+import { confineArgv, confinedEnv, trySandbox, type ConfinementProbe, type ConfineSpec } from "./confine.js";
 import { renderRecipe, findRecipe, type Recipe } from "./recipe.js";
 import { fillPlaceholders, redactSecrets, type PlaceholderValues } from "./tool.js";
 import { onPath, runProcess, toolsHome } from "./tool-run.js";
@@ -99,6 +102,22 @@ export interface RecipeRunDeps {
   /** Values never sent in a step's detail (the computer's own key, …). */
   secrets?: string[];
   log?: (line: string) => void;
+  /**
+   * How this computer confines a read (`probeReadConfinement`). A read job
+   * without one, or with `none`, is refused; a write job never reads it.
+   */
+  confinement?: ConfinementProbe;
+}
+
+/**
+ * A READ job: the pod marked it (`spec.effect = "read"`, backend#1442), or the
+ * recipe AS APPROVED here declares `effect: "read"`. Either one is enough to
+ * confine it: confining a read never changes what it may do.
+ */
+export function isReadJob(job: Pick<LeasedHostJob, "spec" | "installation">): boolean {
+  if (job.spec?.effect === "read") return true;
+  const found = findRecipe(job.installation.manifest ?? {}, job.spec?.recipe);
+  return !("error" in found) && found.effect === "read";
 }
 
 export interface RecipeRunResult {
@@ -151,11 +170,32 @@ export async function runRecipe(job: LeasedHostJob, deps: RecipeRunDeps): Promis
   if ("error" in found) return fail("recipe", found.error);
   const recipe: Recipe = found;
 
+  // A read runs inside the sandbox or not at all: refused before anything is downloaded.
+  const read = isReadJob(job);
+  const sandbox = read ? deps.confinement : undefined;
+  if (read && (!sandbox || sandbox.kind === "none")) {
+    return fail(
+      "confine",
+      `refused: ${recipe.name} is a read-only recipe, which runs only inside a sandbox, and this computer has none` +
+        `${sandbox?.detail ? ` (${sandbox.detail})` : ""}. It was not run.`
+    );
+  }
+
   const dir = path.join(deps.workRoot ?? path.join(toolsHome(), "work"), `job-${job.id}`);
   try {
     fs.rmSync(dir, { recursive: true, force: true });
-    for (const sub of ["in", "out", "scripts"]) fs.mkdirSync(path.join(dir, sub), { recursive: true });
+    for (const sub of ["in", "out", "scripts", ...(read ? ["tmp"] : [])]) fs.mkdirSync(path.join(dir, sub), { recursive: true });
     const values: Record<string, unknown> = { ...job.parameters };
+
+    // The sandbox must START for this very folder, or the job is refused (never run unconfined).
+    let confined: { kind: "sandbox-exec" | "bwrap"; spec: ConfineSpec } | undefined;
+    if (read && sandbox && sandbox.kind !== "none") {
+      const spec: ConfineSpec = { jobDir: fs.realpathSync(dir) };
+      const t = await trySandbox(sandbox.kind, spec, run, deps.env);
+      if (!t.ok) fail("confine", `refused: the ${sandbox.kind} sandbox did not start for this job, so ${recipe.name} was not run: ${t.detail}`);
+      confined = { kind: sandbox.kind, spec };
+      say(`read-only: each step runs under ${sandbox.kind} (no network, writes only in ${spec.jobDir})`);
+    }
 
     // Inputs: each file param becomes the local copy of the file the lease signed.
     const t0 = Date.now();
@@ -238,8 +278,10 @@ export async function runRecipe(job: LeasedHostJob, deps: RecipeRunDeps): Promis
       const name = `${i + 1}. ${path.basename(program)}`;
       say(`${name} ${st.args.length} argument(s)`);
       const s0 = Date.now();
-      const r = await run([program, ...st.args], {
-        env: { ...deps.env, [JOB_DIR_ENV]: dir },
+      const argv = confined ? confineArgv(confined.kind, [program, ...st.args], confined.spec) : [program, ...st.args];
+      const stepEnv = { ...deps.env, [JOB_DIR_ENV]: dir };
+      const r = await run(argv, {
+        env: confined ? confinedEnv(stepEnv, confined.spec) : stepEnv,
         cwd: dir,
         timeoutMs: deps.stepTimeoutMs ?? RECIPE_STEP_TIMEOUT_MS,
         signal: deps.signal,
