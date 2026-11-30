@@ -27,6 +27,7 @@ import { addAgent, type AgentProfile } from "./agents-config.js";
 import { parseAgentJob, type AgentJob } from "./agent-jobs.js";
 import { deviceAgentsFor } from "./device-connect.js";
 import { jobRefusal, podKnowsAgentSeats, type PodFeature } from "./pod-features.js";
+import { fetchPodDuties, resolveDutyJob, type PodDuty } from "./agent-duties.js";
 
 export interface RoleAgentPod {
   podUrl: string;
@@ -40,10 +41,12 @@ export interface RoleAgentDeps {
   provision?: typeof import("./targets.js").provisionAgentKey;
   save?: (name: string, profile: AgentProfile) => void;
   instanceId?: (surface: string) => string;
+  /** The pod's duty catalog (`fetchPodDuties`); null = a pod without one. */
+  duties?: (podUrl: string, apiKey: string) => Promise<PodDuty[] | null>;
 }
 
 export type RoleAgentOutcome =
-  | { ok: true; name: string; agentUserId: string; keyId?: string }
+  | { ok: true; name: string; agentUserId: string; keyId?: string; job: AgentJob }
   | { ok: false; error: string };
 
 const host = (podUrl: string): string => {
@@ -80,6 +83,16 @@ export async function addRoleAgent(
   const refusal = jobRefusal(feature, host(pod.podUrl));
   if (refusal) return { ok: false, error: refusal };
 
+  // A duty of the pod's catalog, never free text (30 Nov 2026): `--as` names
+  // it by slug or by name ("CRM keeper" is `crm-worker`), and the agent is
+  // saved under the duty's slug. A pod without a catalog decides itself.
+  const duties = await (deps.duties ?? fetchPodDuties)(pod.podUrl, pod.computerKey);
+  if (duties) {
+    const resolved = resolveDutyJob(job, duties);
+    if (!resolved.ok) return resolved;
+    job = resolved.job;
+  }
+
   const targets = await import("./targets.js");
   const provision = deps.provision ?? targets.provisionAgentKey;
   const instanceId = deps.instanceId ?? (await import("./machine-instance.js")).machineInstanceId;
@@ -111,7 +124,7 @@ export async function addRoleAgent(
     ...(scope.workspaceId ? { workspaceId: scope.workspaceId } : {}),
     createdAt: new Date().toISOString(),
   });
-  return { ok: true, name: job.role, agentUserId: minted.agentUserId, keyId: minted.keyId };
+  return { ok: true, name: job.role, agentUserId: minted.agentUserId, keyId: minted.keyId, job };
 }
 
 /** The lines printed once the agent is added. */
@@ -119,6 +132,7 @@ export function printRoleAgentAdded(job: AgentJob, engine: string): void {
   log.success(`${job.roleLabel ?? job.role} (${engine}) is on this computer.`);
   log.dim(`Run it:  synap worker --agent ${job.role}`);
   log.dim(`Or as it, once:  SYNAP_AGENT=${job.role} synap <command>`);
+  log.dim("Its duty is shown on the pod; a duty never renames the agent.");
 }
 
 /**

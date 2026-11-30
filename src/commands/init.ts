@@ -62,11 +62,15 @@ interface InitOptions {
   /** Set by init: no prompt may run (no terminal, or --yes). */
   unattended?: boolean;
   /**
-   * The job of the agent this pairing adds (`--as "Agent sessions"`, plan
-   * 31470fd5 D8): one engine (`initJobFor`), sent on the device request to a
-   * pod that knows jobs, refused before anything is sent to one that does not.
+   * The duty of the agent this pairing adds (`--as reviewer`, plan 31470fd5
+   * D8; duties, 30 Nov 2026): one engine (`initJobFor`), sent on the device
+   * request to a pod that knows jobs, refused before anything is sent to one
+   * that does not. The pod accepts only a duty it lists (slug or name) and
+   * refuses anything else with its list.
    */
   as?: string;
+  /** `--duty`, the same as `--as`. */
+  duty?: string;
 }
 
 const AGENT_CHOICES: readonly DetectableAgent[] = ["claude-code", "codex", "cursor"];
@@ -172,8 +176,9 @@ async function desktopFlow(opts: InitOptions, agents?: DetectableAgent[]): Promi
   // The agents asked for WITH the computer: --agents, else the ones found here.
   const wanted = agents ?? detectAgents().filter((r) => r.found).map((r) => r.target);
   let jobs: Partial<Record<string, AgentJob>> | undefined;
-  if (opts.as !== undefined) {
-    const planned = initJobFor(opts.as, wanted);
+  const askedDuty = opts.as ?? opts.duty;
+  if (askedDuty !== undefined) {
+    const planned = initJobFor(askedDuty, wanted);
     if (!planned.ok) throw new InitExit(INIT_EXIT.usage, planned.error);
     jobs = { [planned.engine]: planned.job };
   }
