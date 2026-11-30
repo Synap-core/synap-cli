@@ -970,6 +970,54 @@ describe("serveHost: one runner per computer, and a closed door said once", () =
     expect(waits).toEqual([777, 777, 777]);
   });
 
+  it("a long poll: the lease asks the pod to wait; held open, it asks again at once; answered at once, it waits idleMs", async () => {
+    const calls = newCalls();
+    const asked: Array<{ waitSeconds?: number } | undefined> = [];
+    let leases = 0;
+    let holdMs = 0;
+    const stop = new AbortController();
+    const hub = {
+      ...fakeHub(calls),
+      lease: async (_capacity?: unknown, opts?: { waitSeconds?: number }) => {
+        asked.push(opts);
+        leases++;
+        if (leases >= 2) stop.abort();
+        if (holdMs) await new Promise((r) => setTimeout(r, holdMs));
+        return null;
+      },
+    };
+    const waits: number[] = [];
+    const sleep = async (ms: number) => void waits.push(ms);
+    // A pod that held the empty lease open (600 ms of a 1 s wait): asked again after a short pause.
+    holdMs = 600;
+    await serveHost(deps(calls, fakeRuntime(calls), hub), { idleMs: 30_000, errorWaitMs: 1, leaseWaitSeconds: 1, signal: stop.signal, sleep });
+    expect(waits[0]).toBe(250);
+    // A pod that answered at once (it does not know the wait): the idle pass, as before.
+    holdMs = 0;
+    leases = 0;
+    waits.length = 0;
+    const stop2 = new AbortController();
+    const hub2 = { ...hub, lease: async (_c?: unknown, o?: { waitSeconds?: number }) => { asked.push(o); if (++leases >= 2) stop2.abort(); return null; } };
+    await serveHost(deps(calls, fakeRuntime(calls), hub2), { idleMs: 30_000, errorWaitMs: 1, leaseWaitSeconds: 20, signal: stop2.signal, sleep });
+    expect(waits[0]).toBe(30_000);
+    expect(asked.at(-1)).toEqual({ waitSeconds: 20 });
+    // leaseWaitSeconds 0: the lease asks for no wait at all.
+    const asked0: unknown[] = [];
+    const hub3 = { ...hub, lease: async (...args: unknown[]) => { asked0.push(args.length); return null; } };
+    await serveHost(deps(calls, fakeRuntime(calls), hub3), { idleMs: 1, errorWaitMs: 1, leaseWaitSeconds: 0, once: true });
+    expect(asked0).toEqual([0]);
+  });
+
+  it("the wire: a lease that may wait sends waitSeconds", async () => {
+    const seen: unknown[] = [];
+    const hub = createHostHub({ podUrl: "https://pod.example/", apiKey: "k1" }, async (_url, init) => {
+      seen.push(JSON.parse(String(init.body)));
+      return new Response(JSON.stringify({ job: null }), { status: 200 });
+    });
+    await hub.lease(undefined, { waitSeconds: 20 });
+    expect(seen[0]).toMatchObject({ waitSeconds: 20, runner: RUNNER_ID });
+  });
+
   it("while another process holds the computer's runner, this one leases nothing", async () => {
     const calls = newCalls();
     let leases = 0;

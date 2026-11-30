@@ -92,6 +92,12 @@ export interface RecipeRunResult {
   files: HostJobFile[];
   /** Plain words for the log. */
   message: string;
+  /**
+   * What the LAST step printed on stdout, the computer's secrets masked. The
+   * runner sends it back for a read recipe (`output.stdout`): a read's answer
+   * is what it prints (a `library-search` recipe prints its rows).
+   */
+  stdout: string;
 }
 
 const sha256 = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
@@ -187,6 +193,7 @@ export async function runRecipe(job: LeasedHostJob, deps: RecipeRunDeps): Promis
     }
 
     await deps.beforeSteps?.();
+    let lastStdout = "";
     for (const [i, st] of rendered.entries()) {
       deps.assertGoing?.();
       // A recipe says `python`; a Mac ships only `python3`.
@@ -206,6 +213,7 @@ export async function runRecipe(job: LeasedHostJob, deps: RecipeRunDeps): Promis
         fail(name, `${r.error ?? `exited ${r.exitCode}`}${said ? `: ${said}` : ""}`);
       }
       steps.push({ name, ok: true, durationMs: Date.now() - s0 });
+      lastStdout = r.stdout ?? "";
     }
 
     // Each output goes to the pod, as the work of whoever asked.
@@ -247,7 +255,13 @@ export async function runRecipe(job: LeasedHostJob, deps: RecipeRunDeps): Promis
       (e as RecipeFailure & { files: HostJobFile[] }).files = files;
       throw e;
     }
-    return { steps, files, message: `${recipe.name}: ${rendered.length} step(s), ${sent} file(s) returned` };
+    // The computer's own secrets are masked by value. Not the credential-shape
+    // masking of a step's detail (`redactSecrets`): it rewrites any
+    // `secret: …` it meets, which would corrupt a JSON answer (a sound titled
+    // "Secret: …"), and a read recipe prints data, not its environment.
+    let stdout = lastStdout;
+    for (const secret of deps.secrets ?? []) if (secret) stdout = stdout.split(secret).join("[redacted]");
+    return { steps, files, message: `${recipe.name}: ${rendered.length} step(s), ${sent} file(s) returned`, stdout };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

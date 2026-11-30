@@ -23,12 +23,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
-import { runJob, type RunnerDeps } from "../src/lib/host/lease.js";
+import { readRecipeOutput, runJob, type RunnerDeps } from "../src/lib/host/lease.js";
 import { defaultContext, runProcess } from "../src/lib/host/tool-run.js";
 import type { ContainerRuntime } from "../src/lib/host/compose.js";
-import type { FinishBody, HostHub, LeasedHostJob } from "../src/lib/host/wire.js";
+import { HOST_VERB_STDOUT_CAP, type FinishBody, type HostHub, type LeasedHostJob } from "../src/lib/host/wire.js";
 
 const COPY = 'cp "$1" "$2"\n';
+const ANSWER = `printf '{"rows":[{"key":"%s"}],"note":"SEKRET"}\\n' "$1"\n`;
 const sha = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
 
 const recipe = (over: Record<string, unknown> = {}) => ({
@@ -166,6 +167,41 @@ describe("a hosted verb on this computer", () => {
     expect(p.puts).toEqual([expect.objectContaining({ body: "hello", headers: expect.objectContaining({ "Content-Type": "video/mp4" }) })]);
     expect(p.finishes[0]!.files).toEqual([{ param: "out", name: "clip-loud.mp4", size: 5, uploadToken: "tok-1" }]);
     expect(fs.readdirSync(path.join(root, "work"))).toEqual([]);
+  });
+
+  it("a READ recipe's answer is what its last step printed: sent as output.stdout, masked; a write recipe's stdout is not sent", async () => {
+    const read = recipe({
+      name: "library-search",
+      params: { query: { type: "string", description: "Words.", required: true } },
+      steps: [{ program: "sh", args: ["{script:answer.sh}", "{query}"] }],
+      scripts: [{ name: "answer.sh", sha256: sha(ANSWER), source: ANSWER }],
+      effect: "read",
+    });
+    const manifest = { placement: { runsOn: ["computer"] }, install: {}, recipes: [read] };
+    const readJob = { ...job({ manifest, recipe: "library-search", parameters: { query: "door" } }), inputs: {} };
+    readJob.spec = { ...readJob.spec, effect: "read" };
+    const { pod: p, deps } = pod();
+    deps.secrets = ["SEKRET"];
+    const out = await runJob(readJob, deps);
+    expect(out?.status, JSON.stringify(out?.steps)).toBe("done");
+    const output = p.finishes[0]!.output as { stdout: string; truncated?: boolean };
+    expect(JSON.parse(output.stdout)).toEqual({ rows: [{ key: "door" }], note: "[redacted]" });
+    expect(output.truncated).toBeUndefined();
+
+    // The same recipe queued as a write (no `effect` on the job): nothing printed reaches the pod.
+    const writeJob = { ...readJob, spec: { ...readJob.spec } };
+    delete (writeJob.spec as Record<string, unknown>).effect;
+    const second = pod();
+    await runJob(writeJob, second.deps);
+    expect(second.pod.finishes[0]!.output).toBeUndefined();
+  });
+
+  it("a read recipe's stdout past the cap is cut at its start and says so", () => {
+    const big = "x".repeat(HOST_VERB_STDOUT_CAP + 10);
+    const out = readRecipeOutput(big);
+    expect(Buffer.byteLength(out.stdout, "utf8")).toBe(HOST_VERB_STDOUT_CAP);
+    expect(out.truncated).toBe(true);
+    expect(readRecipeOutput("{}")).toEqual({ stdout: "{}" });
   });
 
   it("a pinned program replaces the bare name", async () => {
