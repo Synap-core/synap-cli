@@ -545,8 +545,12 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
             verbFiles = r.files;
             // A READ recipe's answer is what it printed (Libraries P3: the pod
             // waits up to 10 s for it and hands it to the agent that asked).
-            // A write recipe's answer is its files: its stdout is not sent.
-            if (job.spec?.effect === "read") contractOutput = readRecipeOutput(r.stdout);
+            // A WRITE recipe that prints a JSON answer sends it too (a library's
+            // `library-add` prints the row it indexed, which the pod's
+            // `library.add` door confirms to the device: finding af2e24e1);
+            // one that prints nothing, or plain text, answers with its files.
+            const answer = recipeAnswer(job.spec?.effect, r.stdout);
+            if (answer) contractOutput = answer;
             deps.log(`job ${job.id}: ${r.message}`);
           } catch (err) {
             const partial = err as Error & { steps?: FinishStep[]; files?: HostJobFile[] };
@@ -664,6 +668,29 @@ export interface ServeOptions {
 export function readRecipeOutput(stdout: string): { stdout: string; truncated?: true } {
   const kept = capLogEnd(stdout, "head", HOST_VERB_STDOUT_CAP);
   return Buffer.byteLength(stdout, "utf8") > HOST_VERB_STDOUT_CAP ? { stdout: kept, truncated: true } : { stdout: kept };
+}
+
+/**
+ * What a recipe's finish sends as `output`: a read recipe's stdout always; a
+ * write recipe's only when it printed a JSON object or array (its answer),
+ * capped the same way. Anything else a write recipe prints (progress, a
+ * program's chatter) stays in the job's log: its answer is its files.
+ */
+export function recipeAnswer(effect: unknown, stdout: string): { stdout: string; truncated?: true } | undefined {
+  if (effect === "read") return readRecipeOutput(stdout);
+  return printsJsonAnswer(stdout) ? readRecipeOutput(stdout) : undefined;
+}
+
+function printsJsonAnswer(stdout: string): boolean {
+  const text = stdout.trim();
+  if (!text.startsWith("{") && !text.startsWith("[")) return false;
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    return typeof parsed === "object" && parsed !== null;
+  } catch {
+    // Not JSON: plain text a write recipe printed is not its answer.
+    return false;
+  }
 }
 
 /** The pause between two long polls the pod held open (never a spin). */

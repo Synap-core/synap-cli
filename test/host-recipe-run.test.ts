@@ -169,7 +169,7 @@ describe("a hosted verb on this computer", () => {
     expect(fs.readdirSync(path.join(root, "work"))).toEqual([]);
   });
 
-  it("a READ recipe's answer is what its last step printed: sent as output.stdout, masked; a write recipe's stdout is not sent", async () => {
+  it("a READ recipe's answer is what its last step printed: sent as output.stdout, masked; a write recipe's JSON answer is sent too", async () => {
     const read = recipe({
       name: "library-search",
       params: { query: { type: "string", description: "Words.", required: true } },
@@ -188,11 +188,31 @@ describe("a hosted verb on this computer", () => {
     expect(JSON.parse(output.stdout)).toEqual({ rows: [{ key: "door" }], note: "[redacted]" });
     expect(output.truncated).toBeUndefined();
 
-    // The same recipe queued as a write (no `effect` on the job): nothing printed reaches the pod.
+    // The same recipe queued as a write (no `effect` on the job): its printed
+    // JSON answer reaches the pod too (a library's `library-add` row, finding
+    // af2e24e1), masked the same way.
     const writeJob = { ...readJob, spec: { ...readJob.spec } };
     delete (writeJob.spec as Record<string, unknown>).effect;
     const second = pod();
+    second.deps.secrets = ["SEKRET"];
     await runJob(writeJob, second.deps);
+    const written = second.pod.finishes[0]!.output as { stdout: string };
+    expect(JSON.parse(written.stdout)).toEqual({ rows: [{ key: "door" }], note: "[redacted]" });
+  });
+
+  it("a write recipe that prints nothing, or plain text, sends no answer: its answer is its files", async () => {
+    // copy-through prints nothing.
+    const { pod: quiet, deps } = pod();
+    expect((await runJob(job(), deps))?.status).toBe("done");
+    expect(quiet.finishes[0]!.output).toBeUndefined();
+    expect(quiet.finishes[0]!.files).toHaveLength(1);
+
+    // A write recipe whose program chatters on stdout: not an answer.
+    const CHATTER = 'echo "copying $1"\ncp "$1" "$2"\n';
+    const chatty = recipe({ steps: [{ program: "sh", args: ["{script:copy.sh}", "{in}", "{out}"] }], scripts: [{ name: "copy.sh", sha256: sha(CHATTER), source: CHATTER }] });
+    const manifest = { placement: { runsOn: ["computer"] }, install: {}, recipes: [chatty] };
+    const second = pod();
+    expect((await runJob(job({ manifest }), second.deps))?.status).toBe("done");
     expect(second.pod.finishes[0]!.output).toBeUndefined();
   });
 
