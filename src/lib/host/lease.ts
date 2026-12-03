@@ -673,24 +673,52 @@ export function readRecipeOutput(stdout: string): { stdout: string; truncated?: 
 /**
  * What a recipe's finish sends as `output`: a read recipe's stdout always; a
  * write recipe's only when it printed a JSON object or array (its answer),
- * capped the same way. Anything else a write recipe prints (progress, a
- * program's chatter) stays in the job's log: its answer is its files.
+ * with its credential-looking values masked (`redactJsonAnswer`), capped the
+ * same way. Anything else a write recipe prints (progress, a program's
+ * chatter) stays in the job's log: its answer is its files.
  */
 export function recipeAnswer(effect: unknown, stdout: string): { stdout: string; truncated?: true } | undefined {
   if (effect === "read") return readRecipeOutput(stdout);
-  return printsJsonAnswer(stdout) ? readRecipeOutput(stdout) : undefined;
+  const answer = jsonAnswerOf(stdout);
+  return answer === undefined ? undefined : readRecipeOutput(JSON.stringify(redactJsonAnswer(answer)));
 }
 
-function printsJsonAnswer(stdout: string): boolean {
+function jsonAnswerOf(stdout: string): object | undefined {
   const text = stdout.trim();
-  if (!text.startsWith("{") && !text.startsWith("[")) return false;
+  if (!text.startsWith("{") && !text.startsWith("[")) return undefined;
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(text) as unknown;
-    return typeof parsed === "object" && parsed !== null;
+    parsed = JSON.parse(text);
   } catch {
     // Not JSON: plain text a write recipe printed is not its answer.
-    return false;
+    return undefined;
   }
+  return typeof parsed === "object" && parsed !== null ? parsed : undefined;
+}
+
+/** A key whose value is a credential (`token`, `apiKey`, `client_secret`, `password`, `authorization`). */
+const SECRET_KEY = /token|secret|passw(or)?d|api_?key|authorization|credential|private_?key/i;
+
+/**
+ * A write recipe may run a program that prints its own JSON (a CLI's
+ * `--output json`), and only the computer's KNOWN secrets are masked by value
+ * upstream (recipe-run.ts). So a write answer is masked by shape too, inside
+ * the parsed JSON (never by rewriting the text, which would corrupt it): the
+ * value of a credential-named key, and a bearer token or a provider key
+ * anywhere in a string. A title that merely says "Secret" is kept.
+ */
+export function redactJsonAnswer(value: unknown, key = ""): unknown {
+  if (Array.isArray(value)) return value.map((v) => redactJsonAnswer(v));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, redactJsonAnswer(v, k)]));
+  }
+  if (typeof value === "string") {
+    if (key && SECRET_KEY.test(key)) return "[redacted]";
+    return value
+      .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[redacted]")
+      .replace(/\b(sk|hf|ghp|gho|ghs|xox[bp])[-_][A-Za-z0-9_-]{12,}/g, "[redacted]");
+  }
+  return value;
 }
 
 /** The pause between two long polls the pod held open (never a spin). */

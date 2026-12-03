@@ -399,23 +399,45 @@ export function recordConfigSet(key: string, value: string): void {
 
 // ─── send ─────────────────────────────────────────────────────────────────────
 
-const LOCK_STALE_MS = 30 * 60_000;
-
-/** One sender at a time (the launchd agent and a manual `send`). */
-function takeLock(paths: RecorderPaths): (() => void) | null {
-  const lock = path.join(paths.root, "send.lock");
-  fs.mkdirSync(paths.root, { recursive: true });
+/**
+ * One sender at a time (the launchd agent and a manual `send`). A lock whose
+ * process is alive is never taken over, however long it has run (a big clip
+ * over a slow link); a dead holder's lock is replaced. Released only while
+ * it still names this process.
+ */
+export function takeLock(lock: string): (() => void) | null {
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  const mine = String(process.pid);
   try {
-    fs.writeFileSync(lock, String(process.pid), { flag: "wx" });
+    fs.writeFileSync(lock, mine, { flag: "wx" });
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-    const holder = Number(fs.readFileSync(lock, "utf8").trim());
-    const stale = !alive(holder) || Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS;
-    if (!stale) return null;
-    fs.rmSync(lock, { force: true });
-    fs.writeFileSync(lock, String(process.pid), { flag: "wx" });
+    if (alive(Number(fs.readFileSync(lock, "utf8").trim()))) return null;
+    // The holder is gone. Move its lock aside (one rename of it can win),
+    // check what was moved is really dead (another sender may have taken
+    // the lock meanwhile: give it back), then create ours exclusively.
+    const aside = `${lock}.${mine}`;
+    try {
+      fs.renameSync(lock, aside);
+    } catch (moveErr) {
+      if ((moveErr as NodeJS.ErrnoException).code === "ENOENT") return null; // someone else moved it first
+      throw moveErr;
+    }
+    if (alive(Number(fs.readFileSync(aside, "utf8").trim()))) {
+      fs.renameSync(aside, lock);
+      return null;
+    }
+    fs.rmSync(aside, { force: true });
+    try {
+      fs.writeFileSync(lock, mine, { flag: "wx" });
+    } catch (again) {
+      if ((again as NodeJS.ErrnoException).code === "EEXIST") return null;
+      throw again;
+    }
   }
-  return () => fs.rmSync(lock, { force: true });
+  return () => {
+    if (fs.existsSync(lock) && fs.readFileSync(lock, "utf8").trim() === mine) fs.rmSync(lock, { force: true });
+  };
 }
 
 export async function buildSendDeps(settings: RecorderSettings, paths: RecorderPaths): Promise<SendDeps> {
@@ -428,13 +450,13 @@ export async function buildSendDeps(settings: RecorderSettings, paths: RecorderP
     if (!dest.libraryId) throw new Error("No library is set: synap record config set destination.libraryId <id>");
     const libraryId = dest.libraryId;
     const add = (name: string, sidecar: unknown, sha256: string) =>
-      addToLibrary(cfg, libraryId, { path: `${name}.mp4`, meta: { ...(sidecar as object), sha256, sidecarPath: `${name}.json` } });
+      addToLibrary(cfg, libraryId, { path: `${name}.mp4`, meta: { ...(sidecar as object), sha256 } });
     deliverer = {
       copiesFirst: true,
       add: (clip, sha) => add(clip.name, clip.sidecar, sha),
       poll: (hostJobId) => pollLibraryAdd(cfg, libraryId, hostJobId),
-      // The approved proposal ran the add: asking again answers the row the
-      // library holds for this sha256 (the library keys clips by it).
+      // The approved proposal ran the add; the sender copied the clip again:
+      // adding the same bytes answers the row the library holds for them.
       afterApproval: (clip, sha) => add(clip.name, clip.sidecar, sha),
     };
     destination = `library:${libraryId}@${dest.sshHost}:${dest.path}`;
@@ -482,7 +504,7 @@ export async function recordSend(opts: Common & { retry?: boolean; quiet?: boole
       if (opts.json) console.log("[]");
       return;
     }
-    release = takeLock(paths);
+    release = takeLock(path.join(paths.root, "send.lock"));
     if (!release) {
       if (!opts.quiet) log.info("Another send is running.");
       return;

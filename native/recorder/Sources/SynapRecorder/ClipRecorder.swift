@@ -64,6 +64,8 @@ final class ClipRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private var resyncAfterPause = false
     private var frameSize = (width: 0, height: 0)
     private var reachedMax = false
+    /// Set on `queue` once finishing began: a late sample never reaches a finished writer.
+    private var finished = false
     let startedAt = Date()
 
     /// Called on the main queue once the clip is longer than `maxMinutes`.
@@ -141,7 +143,9 @@ final class ClipRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func finishWriting(device: String, completion: @escaping (ClipInfo?) -> Void) {
-        guard let writer, writer.status == .writing else {
+        finished = true
+        guard let writer, writer.status == .writing, lastVideoPTS.isValid else {
+            if writer?.status == .writing { writer?.cancelWriting() }
             if let writer, writer.status == .failed {
                 appendLog("clip \(name) failed: \(writer.error?.localizedDescription ?? "unknown error")")
             }
@@ -152,10 +156,13 @@ final class ClipRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         videoInput?.markAsFinished()
         audioInput?.markAsFinished()
         let duration = lastVideoPTS.isValid && sessionStart.isValid ? (lastVideoPTS - sessionStart) : .zero
-        writer.endSession(atSourceTime: lastVideoPTS.isValid ? lastVideoPTS : sessionStart)
+        writer.endSession(atSourceTime: lastVideoPTS)
         writer.finishWriting {
             let ok = writer.status == .completed
-            if !ok { appendLog("clip \(self.name) did not finish: \(writer.error?.localizedDescription ?? "unknown error")") }
+            if !ok {
+                appendLog("clip \(self.name) did not finish: \(writer.error?.localizedDescription ?? "unknown error")")
+                try? FileManager.default.removeItem(at: self.fileURL)
+            }
             let bytes = (try? FileManager.default.attributesOfItem(atPath: self.fileURL.path)[.size] as? Int) ?? 0
             let info = ClipInfo(
                 name: self.name, app: self.app, bundleId: self.bundleId,
@@ -173,7 +180,7 @@ final class ClipRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     // MARK: SCStreamOutput
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard sampleBuffer.isValid, !paused else { return }
+        guard sampleBuffer.isValid, !paused, !finished else { return }
         if type == .screen {
             handleVideo(sampleBuffer)
         } else if #available(macOS 15.0, *), type == .microphone {

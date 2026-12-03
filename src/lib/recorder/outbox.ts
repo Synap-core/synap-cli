@@ -7,15 +7,15 @@
  *
  * One clip's progress lives beside it in `<name>.send.json`:
  *
- *   pending ──copy (rsync to <host>:<path>/_incoming/)──▶ copied
+ *   pending ──copy the video (rsync to <host>:<path>/_incoming/)──▶ copied
  *   copied  ──library.add──▶ added (finalize) | running | proposed | refused
  *   running ──poll the host job──▶ the same answers
- *   proposed ──the person approved──▶ the door asked again ──▶ the same answers
+ *   proposed ──the person approved──▶ copied again, the door asked again ──▶ the same answers
  *            ──the person rejected──▶ refused
  *   any step that THROWS: the stage stays, attempts+1, retried after a backoff
  *
  * `refused` is never retried by itself (it says why in `synap record status`);
- * `synap record send --retry` puts it back to `copied`.
+ * `synap record send --retry` puts it back to `pending` (copied again).
  *
  * Every effect goes through `SendDeps`, so the machine is tested with the copy
  * and the door mocked (test/record-outbox.test.ts).
@@ -178,7 +178,8 @@ export async function sendClip(clip: Clip, deps: SendDeps, opts: { retryRefused?
 
   if (state.stage === "refused") {
     if (!opts.retryRefused) return { name: clip.name, result: "refused", reason: state.lastError ?? "refused" };
-    state = { ...state, stage: state.sha256 ? "copied" : "pending", lastError: undefined, nextAttemptAt: undefined, attempts: 0 };
+    // From the copy again: a refused add may have left nothing in _incoming.
+    state = { ...state, stage: "pending", lastError: undefined, nextAttemptAt: undefined, attempts: 0 };
   }
   if (state.nextAttemptAt && Date.parse(state.nextAttemptAt) > now.getTime()) {
     return { name: clip.name, result: "waiting", until: state.nextAttemptAt, ...(state.lastError ? { lastError: state.lastError } : {}) };
@@ -194,10 +195,7 @@ export async function sendClip(clip: Clip, deps: SendDeps, opts: { retryRefused?
     const sha = state.sha256!;
 
     if (state.stage === "pending") {
-      if (deps.deliverer.copiesFirst) {
-        if (!deps.remote) throw new Error("no library host is set (destination.sshHost / destination.path)");
-        await deps.copy([clip.video, clip.sidecarFile], deps.remote.host, deps.remote.incomingDir);
-      }
+      await copyToIncoming(clip, deps);
       save({ stage: "copied" });
     }
 
@@ -215,6 +213,10 @@ export async function sendClip(clip: Clip, deps: SendDeps, opts: { retryRefused?
         save({ stage: "refused", lastError: `the person declined proposal ${state.proposalId}` });
         return { name: clip.name, result: "refused", reason: state.lastError! };
       }
+      // The approved add moved the clip out of _incoming. Copy it again: the
+      // library keys clips by sha256, so adding the same bytes answers the
+      // row it already holds (screenlib `add` is idempotent on sha256).
+      await copyToIncoming(clip, deps);
       outcome = await deps.deliverer.afterApproval(clip, sha, state.proposalId!);
     }
     if (!outcome) throw new Error(`clip in an unknown stage "${state.stage}"`);
@@ -247,6 +249,17 @@ export async function sendClip(clip: Clip, deps: SendDeps, opts: { retryRefused?
     save({ attempts, nextAttemptAt, lastError: error });
     return { name: clip.name, result: "retry", error, nextAttemptAt };
   }
+}
+
+/**
+ * Copy the video into the library's `_incoming/`. Only the video: its facts
+ * travel as the add's `meta`, and the library writes its own info file next
+ * to the clip it files (a copied sidecar would stay behind in `_incoming/`).
+ */
+async function copyToIncoming(clip: Clip, deps: SendDeps): Promise<void> {
+  if (!deps.deliverer.copiesFirst) return;
+  if (!deps.remote) throw new Error("no library host is set (destination.sshHost / destination.path)");
+  await deps.copy([clip.video], deps.remote.host, deps.remote.incomingDir);
 }
 
 /**
@@ -316,7 +329,12 @@ function pruneOlderThan(dir: string, cutoff: Date): string[] {
     const sidecarFile = path.join(dir, `${name}.json`);
     let endedAt: number;
     if (fs.existsSync(sidecarFile)) {
-      const sidecar = JSON.parse(fs.readFileSync(sidecarFile, "utf8")) as Partial<ClipSidecar>;
+      let sidecar: Partial<ClipSidecar>;
+      try {
+        sidecar = JSON.parse(fs.readFileSync(sidecarFile, "utf8")) as Partial<ClipSidecar>;
+      } catch {
+        continue; // unreadable: kept, never deleted on a guess
+      }
       endedAt = Date.parse(String(sidecar.endedAt ?? ""));
       if (!Number.isFinite(endedAt)) continue;
     } else {

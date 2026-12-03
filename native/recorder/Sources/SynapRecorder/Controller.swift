@@ -31,6 +31,7 @@ final class Controller {
     private var titleTimer: Timer?
     private var settingsTimer: Timer?
     private var starting = false
+    private var quitting = false
     private var lastError: String?
     let device: String = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
 
@@ -41,6 +42,7 @@ final class Controller {
 
     func boot() {
         paths.ensure()
+        sweepUnfinished()
         reloadSettings(force: true)
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
@@ -49,7 +51,13 @@ final class Controller {
             self?.frontChanged(to: app)
         }
         settingsTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-            self?.reloadSettings(force: false)
+            guard let self, !self.quitting else { return }
+            self.reloadSettings(force: false)
+            // Screen Recording turned on in System Settings meanwhile.
+            if self.phase == .needsPermission, CGPreflightScreenCaptureAccess() {
+                self.phase = .idle
+                self.frontChanged(to: NSWorkspace.shared.frontmostApplication)
+            }
         }
         if !CGPreflightScreenCaptureAccess() {
             // Opens the system prompt once; the person turns the switch on in
@@ -88,8 +96,10 @@ final class Controller {
         }
     }
 
-    /// SIGTERM / Quit: finish the clip, then exit.
+    /// SIGTERM / Quit: finish the clip, then exit. No clip starts meanwhile.
     func shutdown(then exit: @escaping () -> Void) {
+        quitting = true
+        settingsTimer?.invalidate()
         idleTimer?.invalidate()
         titleTimer?.invalidate()
         guard clip != nil else {
@@ -130,7 +140,7 @@ final class Controller {
     // MARK: the front app
 
     private func frontChanged(to app: NSRunningApplication?) {
-        guard !userPaused else { return }
+        guard !userPaused, !quitting else { return }
         guard let app, app.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
         let rule = ruleFor(app, in: settings.apps)
         titleTimer?.invalidate()
@@ -208,7 +218,14 @@ final class Controller {
         let directory = paths.recording
         SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { content, error in
             DispatchQueue.main.async {
-                defer { self.starting = false }
+                self.starting = false
+                // Stale by now (the person moved on, a clip started, the app is quitting):
+                // decide again from what is in front.
+                guard !self.quitting, self.clip == nil else { return }
+                guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else {
+                    self.frontChanged(to: NSWorkspace.shared.frontmostApplication)
+                    return
+                }
                 guard let content else {
                     self.fail("cannot list the screen's windows: \(error?.localizedDescription ?? "no answer")")
                     return
@@ -223,8 +240,9 @@ final class Controller {
                     name: name, directory: directory, settings: self.settings,
                     app: appName, bundleId: app.bundleIdentifier ?? rule.bundleId, firstTitle: title
                 )
-                recorder.onReachedMax = { [weak self] in
-                    self?.closeClip(reason: "reached \(Int(self?.settings.maxMinutes ?? 0)) min") {
+                recorder.onReachedMax = { [weak self, weak recorder] in
+                    guard let self, let recorder, self.clip === recorder else { return }
+                    self.closeClip(reason: "reached \(Int(self.settings.maxMinutes)) min") { [weak self] in
                         self?.frontChanged(to: NSWorkspace.shared.frontmostApplication)
                     }
                 }
@@ -237,16 +255,27 @@ final class Controller {
                 self.clipPid = app.processIdentifier
                 self.phase = .recording
                 self.lastError = nil
-                recorder.start(filter: filter, display: display) { error in
-                    if let error {
-                        self.fail("cannot start recording \(appName): \(error.localizedDescription)")
-                        self.closeClip(reason: "start failed")
-                    }
+                recorder.start(filter: filter, display: display) { [weak self, weak recorder] error in
+                    guard let self, let error else { return }
+                    self.fail("cannot start recording \(appName): \(error.localizedDescription)")
+                    // Only this clip: a newer one may have started meanwhile.
+                    if let recorder, self.clip === recorder { self.closeClip(reason: "start failed") }
                 }
                 appendLog("recording \(appName) → \(name).mp4")
                 self.writeState()
                 self.onChange?()
             }
+        }
+    }
+
+    /// A clip left in recording/ by a crash or a kill has no index (moov):
+    /// it cannot be played or sent. Remove it, and say so in the log.
+    private func sweepUnfinished() {
+        let fm = FileManager.default
+        guard let leftovers = try? fm.contentsOfDirectory(at: paths.recording, includingPropertiesForKeys: nil) else { return }
+        for file in leftovers {
+            appendLog("removing an unfinished clip left by an earlier run: \(file.lastPathComponent)")
+            try? fm.removeItem(at: file)
         }
     }
 

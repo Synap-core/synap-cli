@@ -15,7 +15,9 @@ import {
   pickRecorderRelease,
   senderAgentPlist,
 } from "../src/lib/recorder/system.js";
-import { findLedgerLine, libraryPathOf, resolveBundleId } from "../src/commands/record.js";
+import { spawnSync } from "node:child_process";
+import { findLedgerLine, libraryPathOf, resolveBundleId, takeLock } from "../src/commands/record.js";
+import { parseSettings } from "../src/lib/recorder/settings.js";
 
 const asset = (name: string) => ({ name, browser_download_url: `https://github.com/x/releases/download/t/${name}` });
 
@@ -73,6 +75,11 @@ describe("what may reach a remote shell", () => {
     expect(() => assertRemote("devbox", "data")).toThrow(/path/);
   });
 
+  it("a host can never be read as an ssh option, even through user@", () => {
+    expect(() => assertRemote("-v@devbox", "/data")).toThrow(/host/);
+    expect(() => parseSettings({ destination: { kind: "library", sshHost: "-oProxyCommand=x@devbox" } })).toThrow(/sshHost/);
+  });
+
   it("an app name is turned into a bundle id only from letters, digits and spaces", async () => {
     await expect(resolveBundleId("com.apple.mail")).resolves.toEqual({ bundleId: "com.apple.mail" });
     await expect(resolveBundleId("default-browser")).resolves.toEqual({ bundleId: "default-browser" });
@@ -106,5 +113,39 @@ describe("promote finds a sent clip", () => {
     expect(libraryPathOf(findLedgerLine(ledger, "clip-a")?.row)).toBe("/data/screen-library/clips/2026/12/one.mp4");
     expect(libraryPathOf(findLedgerLine(ledger, "clip-b")?.row)).toBe("/data/screen-library/clips/2026/12/two.mp4");
     expect(libraryPathOf({})).toBeNull();
+  });
+});
+
+describe("one sender at a time", () => {
+  it("a live holder keeps its lock however old; a dead holder's lock is taken over; release removes only our own", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rec-lock-"));
+    const lock = path.join(dir, "send.lock");
+
+    // A live holder (this test's parent process): never taken over, even when old.
+    fs.writeFileSync(lock, String(process.ppid));
+    const old = new Date(Date.now() - 24 * 3_600_000);
+    fs.utimesSync(lock, old, old);
+    expect(takeLock(lock)).toBeNull();
+    expect(fs.readFileSync(lock, "utf8")).toBe(String(process.ppid));
+
+    // A dead holder: taken over.
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
+    fs.writeFileSync(lock, String(dead));
+    const release = takeLock(lock);
+    expect(release).not.toBeNull();
+    expect(fs.readFileSync(lock, "utf8")).toBe(String(process.pid));
+    expect(takeLock(lock)).toBeNull(); // we hold it now: a second take is refused
+    expect(fs.readdirSync(dir)).toEqual(["send.lock"]); // nothing left aside
+
+    // Someone else's lock in its place: our release leaves it alone.
+    fs.writeFileSync(lock, String(process.ppid));
+    release!();
+    expect(fs.readFileSync(lock, "utf8")).toBe(String(process.ppid));
+
+    // Ours: released.
+    fs.rmSync(lock);
+    const mine = takeLock(lock)!;
+    mine();
+    expect(fs.existsSync(lock)).toBe(false);
   });
 });

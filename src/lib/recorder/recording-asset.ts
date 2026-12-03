@@ -116,7 +116,7 @@ export async function afterRecordingApproval(
   const landed = Array.isArray(row.landed) ? (row.landed as Array<Record<string, unknown>>) : [];
   const asset = landed.find((l) => l.profileSlug === "content-asset" || l.kind === "content-asset");
   if (asset?.id) return { kind: "added", row: { assetId: String(asset.id), proposalId } };
-  const file = landed.find((l) => l.profileSlug === "file" || l.kind === "file") ?? landed.find((l) => typeof l.id === "string");
+  const file = landed.find((l) => l.profileSlug === "file" || l.kind === "file");
   if (file?.id) return createRecordingAsset(cfg, workspaceId, sidecar, String(file.id));
   throw new Error(`proposal ${proposalId} was approved, but the pod does not say what it made yet`);
 }

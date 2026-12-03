@@ -116,12 +116,12 @@ const ROW = { key: "a".repeat(64), title: "Mail: Inbox", location: { path: "devb
 const exists = (name: string, dir = outbox) => fs.existsSync(path.join(dir, `${name}.mp4`));
 
 describe("the sender", () => {
-  it("copies the clip and its info to _incoming, indexes it, then deletes the Mac's copy and writes the ledger", async () => {
+  it("copies the video to _incoming, indexes it, then deletes the Mac's copy and writes the ledger", async () => {
     writeClip(outbox, NAME);
     const { d, calls } = deps({ add: [{ kind: "added", row: ROW }] });
     const [r] = await sendPass(outbox, d);
     expect(r).toMatchObject({ name: NAME, result: "sent", row: ROW });
-    expect(calls.copy).toEqual([[`${NAME}.mp4`, `${NAME}.json`, "devbox:/data/screen-library/_incoming"]]);
+    expect(calls.copy).toEqual([[`${NAME}.mp4`, "devbox:/data/screen-library/_incoming"]]);
     expect(calls.add).toEqual([`${NAME}:${"a".repeat(64)}`]);
     expect(exists(NAME)).toBe(false);
     expect(fs.existsSync(path.join(outbox, `${NAME}.json`))).toBe(false);
@@ -199,7 +199,7 @@ describe("the sender", () => {
     expect(exists(NAME)).toBe(false);
   });
 
-  it("a proposal waits for the person; approved, the door is asked again and the clip goes once it answers a row", async () => {
+  it("a proposal waits for the person; approved, the clip is copied again, the door asked again, and the clip goes once it answers a row", async () => {
     writeClip(outbox, NAME);
     const { d, calls } = deps({
       add: [{ kind: "proposed", proposalId: "p-1", reviewUrl: "https://pod/open/p-1" }, { kind: "added", row: ROW }],
@@ -209,8 +209,11 @@ describe("the sender", () => {
     expect((await sendPass(outbox, d))[0]).toMatchObject({ result: "proposed", reviewUrl: "https://pod/open/p-1" });
     expect(exists(NAME)).toBe(true);
     expect(calls.approval).toEqual([]);
+    expect(calls.copy).toHaveLength(1);
     expect((await sendPass(outbox, d))[0].result).toBe("sent");
     expect(calls.approval).toEqual([NAME]);
+    // The approved add moved the first copy out of _incoming: the same bytes go again.
+    expect(calls.copy).toHaveLength(2);
     expect(exists(NAME)).toBe(false);
   });
 
@@ -222,9 +225,10 @@ describe("the sender", () => {
     expect((await sendPass(outbox, d))[0].result).toBe("refused");
     expect(exists(NAME)).toBe(true);
     expect(calls.add).toHaveLength(1);
-    // --retry: back to the door, without copying again.
-    expect((await sendPass(outbox, d, { retryRefused: true }))[0].result).toBe("sent");
+    // --retry: copied again, then the door.
     expect(calls.copy).toHaveLength(1);
+    expect((await sendPass(outbox, d, { retryRefused: true }))[0].result).toBe("sent");
+    expect(calls.copy).toHaveLength(2);
   });
 
   it("the library's refusal says why and keeps the clip", async () => {
@@ -305,6 +309,8 @@ describe("buffer mode", () => {
     fs.mkdirSync(buffer);
     fs.writeFileSync(path.join(buffer, "unreadable.mp4"), "v");
     fs.writeFileSync(path.join(buffer, "unreadable.json"), JSON.stringify({ endedAt: "not a date" }));
+    fs.writeFileSync(path.join(buffer, "broken.mp4"), "v");
+    fs.writeFileSync(path.join(buffer, "broken.json"), "{ not json");
     fs.writeFileSync(path.join(buffer, "lone.mp4"), "v");
     const longAgo = new Date(clock.getTime() - 2 * 3_600_000);
     fs.utimesSync(path.join(buffer, "lone.mp4"), longAgo, longAgo);
@@ -312,6 +318,7 @@ describe("buffer mode", () => {
     fs.utimesSync(path.join(buffer, "fresh.mp4"), clock, clock);
     expect(pruneBuffer(buffer, 30, clock)).toEqual(["lone"]);
     expect(exists("unreadable", buffer)).toBe(true);
+    expect(exists("broken", buffer)).toBe(true);
     expect(exists("fresh", buffer)).toBe(true);
   });
 

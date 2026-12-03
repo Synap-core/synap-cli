@@ -200,6 +200,28 @@ describe("a hosted verb on this computer", () => {
     expect(JSON.parse(written.stdout)).toEqual({ rows: [{ key: "door" }], note: "[redacted]" });
   });
 
+  it("a write recipe's JSON answer is masked by shape: credential keys, bearer tokens, provider keys; a title saying Secret is kept", async () => {
+    const LEAKY = `printf '%s\\n' '{"row":{"title":"Secret: launch plan","note":"auth Bearer abc.def-123"},"token":"t0k3n","nested":{"client_secret":"cs"},"cli":"ghp_abcdefghijklmnopqrstuv","added":true}'\n`;
+    const write = recipe({
+      name: "library-add",
+      params: {},
+      steps: [{ program: "sh", args: ["{script:add.sh}"] }],
+      scripts: [{ name: "add.sh", sha256: sha(LEAKY), source: LEAKY }],
+    });
+    const manifest = { placement: { runsOn: ["computer"] }, install: {}, recipes: [write] };
+    const writeJob = { ...job({ manifest, recipe: "library-add", parameters: {} }), inputs: {} };
+    const { pod: p, deps } = pod();
+    expect((await runJob(writeJob, deps))?.status, JSON.stringify(p.finishes[0]?.steps)).toBe("done");
+    const sent = JSON.parse((p.finishes[0]!.output as { stdout: string }).stdout);
+    expect(sent).toEqual({
+      row: { title: "Secret: launch plan", note: "auth Bearer [redacted]" },
+      token: "[redacted]",
+      nested: { client_secret: "[redacted]" },
+      cli: "[redacted]",
+      added: true,
+    });
+  });
+
   it("a write recipe that prints nothing, or plain text, sends no answer: its answer is its files", async () => {
     // copy-through prints nothing.
     const { pod: quiet, deps } = pod();

@@ -48,8 +48,8 @@ export const DEFAULT_APPS: AppRule[] = [
   { bundleId: DEFAULT_BROWSER, name: "Gmail", windowTitle: "Gmail" },
 ];
 
-/** A host name for ssh/rsync: letters, digits, dot, dash, underscore, an optional `user@`. */
-export const SSH_HOST_RE = /^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9._-]*$/;
+/** A host name for ssh/rsync: letters, digits, dot, dash, underscore, an optional `user@`; never a leading `-` (an option). */
+export const SSH_HOST_RE = /^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*$/;
 /** An absolute remote path with no shell metacharacters, spaces or `..`. */
 export const REMOTE_PATH_RE = /^\/(?:[A-Za-z0-9._-]+\/?)*$/;
 
