@@ -209,11 +209,10 @@ export async function isRecorderProcess(pid: number | undefined): Promise<boolea
 export const RECORDER_BUNDLE_ID = "live.synap.recorder";
 
 /**
- * The Apple Team ID that signs official recorder builds (Developer ID).
- * Empty until the founder's certificate is on the release workflow: then
- * install requires it (or `--team-id`).
+ * The Apple Team ID that signs official recorder builds (Developer ID
+ * Application: Antoine Servant). `--team-id` overrides it for a fork.
  */
-export const RECORDER_TEAM_ID = "";
+export const RECORDER_TEAM_ID = "8H6P3KBBGK";
 
 export interface SignatureFacts {
   identifier: string | null;

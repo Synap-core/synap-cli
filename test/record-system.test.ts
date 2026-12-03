@@ -175,7 +175,11 @@ describe("install checks the app it puts on the Mac", () => {
     expect(signatureRefusal(signatureFacts(ADHOC), {})).toMatch(/--allow-adhoc/);
     expect(signatureRefusal(signatureFacts(ADHOC), { allowAdhoc: true })).toBeNull();
     expect(signatureRefusal(signatureFacts(SIGNED), { expectedTeamId: "OTHER00000" })).toMatch(/not OTHER00000/);
-    expect(signatureRefusal(signatureFacts(SIGNED), {})).toMatch(/--team-id/);
+    expect(signatureRefusal(signatureFacts(SIGNED), {})).toMatch(/not 8H6P3KBBGK/);
     expect(signatureRefusal(signatureFacts(SIGNED), { expectedTeamId: "TEAM123456" })).toBeNull();
+  });
+
+  it("accepts an official build signed by the recorder's team with no --team-id", () => {
+    expect(signatureRefusal(signatureFacts(SIGNED.replaceAll("TEAM123456", "8H6P3KBBGK")), {})).toBeNull();
   });
 });
