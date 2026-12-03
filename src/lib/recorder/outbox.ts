@@ -1,0 +1,351 @@
+/**
+ * The recorder's outbox and its sender (`synap record send`, run every minute
+ * by a launchd agent): each finished clip (`<name>.mp4` + `<name>.json`,
+ * written by the menu-bar app) goes to its destination, and its local copy is
+ * deleted ONLY once the pod confirms the row (decision D7). A failed send is
+ * retried later and never deleted.
+ *
+ * One clip's progress lives beside it in `<name>.send.json`:
+ *
+ *   pending ──copy (rsync to <host>:<path>/_incoming/)──▶ copied
+ *   copied  ──library.add──▶ added (finalize) | running | proposed | refused
+ *   running ──poll the host job──▶ the same answers
+ *   proposed ──the person approved──▶ the door asked again ──▶ the same answers
+ *            ──the person rejected──▶ refused
+ *   any step that THROWS: the stage stays, attempts+1, retried after a backoff
+ *
+ * `refused` is never retried by itself (it says why in `synap record status`);
+ * `synap record send --retry` puts it back to `copied`.
+ *
+ * Every effect goes through `SendDeps`, so the machine is tested with the copy
+ * and the door mocked (test/record-outbox.test.ts).
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import type { AddOutcome } from "./library-door.js";
+
+/** A clip's name: what the app writes (`20261203T182011Z_claude_macbook-pro`). No dots, so never `..`. */
+export const CLIP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,200}$/;
+
+export function isSafeClipName(name: string): boolean {
+  return CLIP_NAME_RE.test(name);
+}
+
+/** The sidecar the app writes next to each clip (ClipRecorder.swift `ClipInfo`). */
+export interface ClipSidecar {
+  name: string;
+  app: string;
+  bundleId: string;
+  windowTitle: string;
+  windowTitles?: string[];
+  startedAt: string;
+  endedAt: string;
+  durationMs: number;
+  device: string;
+  width: number;
+  height: number;
+  fps: number;
+  codec: string;
+  bytes: number;
+  mode?: string;
+  recorder?: string;
+}
+
+export interface Clip {
+  name: string;
+  dir: string;
+  video: string;
+  sidecarFile: string;
+  sidecar: ClipSidecar;
+}
+
+export type SendStage = "pending" | "copied" | "running" | "proposed" | "refused";
+
+export interface SendState {
+  name: string;
+  stage: SendStage;
+  attempts: number;
+  nextAttemptAt?: string;
+  lastError?: string;
+  sha256?: string;
+  hostJobId?: string;
+  proposalId?: string;
+  reviewUrl?: string;
+  updatedAt: string;
+}
+
+export type ProposalOutcome = "approved" | "rejected" | "pending" | "unknown";
+
+/** Where a clip goes. `library`: copied over SSH first, then indexed by the door. */
+export interface Deliverer {
+  /** True: the bytes are copied to the library's `_incoming/` before `add`. */
+  copiesFirst: boolean;
+  add(clip: Clip, sha256: string): Promise<AddOutcome>;
+  poll(hostJobId: string): Promise<AddOutcome>;
+  /** The person approved the add's proposal: what does the pod say now? */
+  afterApproval(clip: Clip, sha256: string, proposalId: string): Promise<AddOutcome>;
+}
+
+export interface SendDeps {
+  now: () => Date;
+  sha256: (file: string) => Promise<string>;
+  /** Copy local files into `<host>:<remoteDir>/` (rsync over SSH). Throws on failure. */
+  copy: (files: string[], host: string, remoteDir: string) => Promise<void>;
+  deliverer: Deliverer;
+  proposalOutcome: (proposalId: string) => Promise<ProposalOutcome>;
+  /** Where the copy goes, for a `library` destination. */
+  remote?: { host: string; incomingDir: string };
+  /** Days to keep a sent clip in `sent/` (0: delete it once confirmed). */
+  keepLocalDays: number;
+  sentDir: string;
+  ledgerFile: string;
+  destination: string;
+}
+
+export type SendResult =
+  | { name: string; result: "sent"; row: Record<string, unknown> }
+  | { name: string; result: "waiting"; until: string; lastError?: string }
+  | { name: string; result: "retry"; error: string; nextAttemptAt: string }
+  | { name: string; result: "running"; hostJobId: string }
+  | { name: string; result: "proposed"; proposalId: string; reviewUrl?: string }
+  | { name: string; result: "refused"; reason: string }
+  | { name: string; result: "skipped"; reason: string };
+
+// ─── the clips on disk ────────────────────────────────────────────────────────
+
+const stateFile = (dir: string, name: string) => path.join(dir, `${name}.send.json`);
+
+/**
+ * The finished clips in a folder: a `<name>.json` with its `<name>.mp4`. A
+ * file whose name is not a safe clip name, or a sidecar that does not parse,
+ * is reported as skipped: never sent, never deleted.
+ */
+export function listClips(dir: string): { clips: Clip[]; skipped: SendResult[] } {
+  const clips: Clip[] = [];
+  const skipped: SendResult[] = [];
+  if (!fs.existsSync(dir)) return { clips, skipped };
+  for (const file of fs.readdirSync(dir).sort()) {
+    if (!file.endsWith(".json") || file.endsWith(".send.json")) continue;
+    const name = file.slice(0, -".json".length);
+    if (!isSafeClipName(name)) {
+      skipped.push({ name, result: "skipped", reason: "not a clip name the recorder writes (letters, digits, '_' and '-' only)" });
+      continue;
+    }
+    const video = path.join(dir, `${name}.mp4`);
+    if (!fs.existsSync(video)) continue; // the app moves the video first: a lone sidecar is not ours yet
+    let sidecar: ClipSidecar;
+    try {
+      sidecar = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")) as ClipSidecar;
+    } catch (err) {
+      skipped.push({ name, result: "skipped", reason: `its info file does not parse: ${(err as Error).message}` });
+      continue;
+    }
+    clips.push({ name, dir, video, sidecarFile: path.join(dir, file), sidecar });
+  }
+  return { clips, skipped };
+}
+
+export function readSendState(dir: string, name: string): SendState | null {
+  const file = stateFile(dir, name);
+  if (!fs.existsSync(file)) return null;
+  return JSON.parse(fs.readFileSync(file, "utf8")) as SendState;
+}
+
+function writeSendState(dir: string, state: SendState): void {
+  const file = stateFile(dir, state.name);
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n");
+  fs.renameSync(tmp, file);
+}
+
+/** Minutes to wait after the n-th failed attempt: 1, 2, 4 … capped at 60. */
+export function backoffMinutes(attempts: number): number {
+  return Math.min(60, 2 ** Math.max(0, attempts - 1));
+}
+
+// ─── one clip ─────────────────────────────────────────────────────────────────
+
+export async function sendClip(clip: Clip, deps: SendDeps, opts: { retryRefused?: boolean } = {}): Promise<SendResult> {
+  const now = deps.now();
+  const stamp = () => deps.now().toISOString();
+  let state: SendState = readSendState(clip.dir, clip.name) ?? {
+    name: clip.name,
+    stage: "pending",
+    attempts: 0,
+    updatedAt: stamp(),
+  };
+
+  if (state.stage === "refused") {
+    if (!opts.retryRefused) return { name: clip.name, result: "refused", reason: state.lastError ?? "refused" };
+    state = { ...state, stage: state.sha256 ? "copied" : "pending", lastError: undefined, nextAttemptAt: undefined, attempts: 0 };
+  }
+  if (state.nextAttemptAt && Date.parse(state.nextAttemptAt) > now.getTime()) {
+    return { name: clip.name, result: "waiting", until: state.nextAttemptAt, ...(state.lastError ? { lastError: state.lastError } : {}) };
+  }
+
+  const save = (next: Partial<SendState>) => {
+    state = { ...state, ...next, updatedAt: stamp() };
+    writeSendState(clip.dir, state);
+  };
+
+  try {
+    if (!state.sha256) save({ sha256: await deps.sha256(clip.video) });
+    const sha = state.sha256!;
+
+    if (state.stage === "pending") {
+      if (deps.deliverer.copiesFirst) {
+        if (!deps.remote) throw new Error("no library host is set (destination.sshHost / destination.path)");
+        await deps.copy([clip.video, clip.sidecarFile], deps.remote.host, deps.remote.incomingDir);
+      }
+      save({ stage: "copied" });
+    }
+
+    let outcome: AddOutcome | null = null;
+    if (state.stage === "copied") {
+      outcome = await deps.deliverer.add(clip, sha);
+    } else if (state.stage === "running") {
+      outcome = await deps.deliverer.poll(state.hostJobId!);
+    } else if (state.stage === "proposed") {
+      const decided = await deps.proposalOutcome(state.proposalId!);
+      if (decided === "pending" || decided === "unknown") {
+        return { name: clip.name, result: "proposed", proposalId: state.proposalId!, ...(state.reviewUrl ? { reviewUrl: state.reviewUrl } : {}) };
+      }
+      if (decided === "rejected") {
+        save({ stage: "refused", lastError: `the person declined proposal ${state.proposalId}` });
+        return { name: clip.name, result: "refused", reason: state.lastError! };
+      }
+      outcome = await deps.deliverer.afterApproval(clip, sha, state.proposalId!);
+    }
+    if (!outcome) throw new Error(`clip in an unknown stage "${state.stage}"`);
+
+    switch (outcome.kind) {
+      case "added":
+        finalize(clip, sha, outcome.row, deps);
+        return { name: clip.name, result: "sent", row: outcome.row };
+      case "running":
+        save({ stage: "running", hostJobId: outcome.hostJobId, attempts: 0, lastError: undefined, nextAttemptAt: undefined });
+        return { name: clip.name, result: "running", hostJobId: outcome.hostJobId };
+      case "proposed":
+        save({
+          stage: "proposed",
+          proposalId: outcome.proposalId,
+          ...(outcome.reviewUrl ? { reviewUrl: outcome.reviewUrl } : {}),
+          attempts: 0,
+          lastError: undefined,
+          nextAttemptAt: undefined,
+        });
+        return { name: clip.name, result: "proposed", proposalId: outcome.proposalId, ...(outcome.reviewUrl ? { reviewUrl: outcome.reviewUrl } : {}) };
+      default:
+        save({ stage: "refused", lastError: outcome.reason });
+        return { name: clip.name, result: "refused", reason: outcome.reason };
+    }
+  } catch (err) {
+    const attempts = state.attempts + 1;
+    const nextAttemptAt = new Date(now.getTime() + backoffMinutes(attempts) * 60_000).toISOString();
+    const error = (err as Error).message.slice(0, 500);
+    save({ attempts, nextAttemptAt, lastError: error });
+    return { name: clip.name, result: "retry", error, nextAttemptAt };
+  }
+}
+
+/**
+ * The pod confirmed the row: write the ledger line, then remove the local
+ * copy (or keep it in `sent/` for `keepLocalDays`). The ledger comes first so
+ * a crash between the two leaves a clip that is sent again (the library keys
+ * clips by sha256), never a clip deleted without a record.
+ */
+function finalize(clip: Clip, sha256: string, row: Record<string, unknown>, deps: SendDeps): void {
+  const line = {
+    name: clip.name,
+    sha256,
+    sentAt: deps.now().toISOString(),
+    destination: deps.destination,
+    row,
+    sidecar: clip.sidecar,
+  };
+  fs.mkdirSync(path.dirname(deps.ledgerFile), { recursive: true });
+  fs.appendFileSync(deps.ledgerFile, JSON.stringify(line) + "\n");
+  if (deps.keepLocalDays > 0) {
+    fs.mkdirSync(deps.sentDir, { recursive: true });
+    fs.renameSync(clip.video, path.join(deps.sentDir, `${clip.name}.mp4`));
+    fs.renameSync(clip.sidecarFile, path.join(deps.sentDir, `${clip.name}.json`));
+  } else {
+    fs.rmSync(clip.video, { force: true });
+    fs.rmSync(clip.sidecarFile, { force: true });
+  }
+  fs.rmSync(stateFile(clip.dir, clip.name), { force: true });
+}
+
+// ─── a pass over the outbox ───────────────────────────────────────────────────
+
+export async function sendPass(outbox: string, deps: SendDeps, opts: { retryRefused?: boolean } = {}): Promise<SendResult[]> {
+  const { clips, skipped } = listClips(outbox);
+  const results: SendResult[] = [...skipped];
+  for (const clip of clips) results.push(await sendClip(clip, deps, opts));
+  return results;
+}
+
+/** Clips in `sent/` older than `keepLocalDays` (by their end time) are deleted. */
+export function pruneSent(sentDir: string, keepLocalDays: number, now: Date): string[] {
+  if (keepLocalDays <= 0) return [];
+  return pruneOlderThan(sentDir, new Date(now.getTime() - keepLocalDays * 86_400_000));
+}
+
+// ─── buffer mode ──────────────────────────────────────────────────────────────
+
+/** Buffer mode keeps only the last `bufferMinutes`: older clips are deleted. */
+export function pruneBuffer(bufferDir: string, bufferMinutes: number, now: Date): string[] {
+  return pruneOlderThan(bufferDir, new Date(now.getTime() - bufferMinutes * 60_000));
+}
+
+/**
+ * Delete the clips that ENDED before `cutoff`. A video with no info file (the
+ * app moves the video, then its info) is judged by its file time, with five
+ * more minutes of grace. A sidecar that does not parse is kept: never delete
+ * what cannot be read.
+ */
+function pruneOlderThan(dir: string, cutoff: Date): string[] {
+  if (!fs.existsSync(dir)) return [];
+  const deleted: string[] = [];
+  for (const file of fs.readdirSync(dir)) {
+    if (!file.endsWith(".mp4")) continue;
+    const name = file.slice(0, -".mp4".length);
+    if (!isSafeClipName(name)) continue;
+    const video = path.join(dir, file);
+    const sidecarFile = path.join(dir, `${name}.json`);
+    let endedAt: number;
+    if (fs.existsSync(sidecarFile)) {
+      const sidecar = JSON.parse(fs.readFileSync(sidecarFile, "utf8")) as Partial<ClipSidecar>;
+      endedAt = Date.parse(String(sidecar.endedAt ?? ""));
+      if (!Number.isFinite(endedAt)) continue;
+    } else {
+      endedAt = fs.statSync(video).mtimeMs + 5 * 60_000;
+    }
+    if (endedAt < cutoff.getTime()) {
+      fs.rmSync(video, { force: true });
+      fs.rmSync(sidecarFile, { force: true });
+      deleted.push(name);
+    }
+  }
+  return deleted.sort();
+}
+
+/** The buffered clips that overlap the last `minutes` (they END inside the window). */
+export function selectForKeep(clips: Clip[], minutes: number, now: Date): Clip[] {
+  const from = now.getTime() - minutes * 60_000;
+  return clips.filter((c) => {
+    const ended = Date.parse(c.sidecar.endedAt);
+    return Number.isFinite(ended) && ended >= from;
+  });
+}
+
+/** Move kept clips from the buffer into the outbox (video first, then its info). */
+export function moveToOutbox(clips: Clip[], outbox: string): string[] {
+  fs.mkdirSync(outbox, { recursive: true });
+  for (const c of clips) {
+    fs.renameSync(c.video, path.join(outbox, `${c.name}.mp4`));
+    fs.renameSync(c.sidecarFile, path.join(outbox, `${c.name}.json`));
+  }
+  return clips.map((c) => c.name);
+}

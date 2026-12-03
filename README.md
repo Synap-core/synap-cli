@@ -81,6 +81,25 @@ synap session post <senderSessionId> --cause <messageId> --intent done "Keys are
 
 `--cause` names the message that woke you. The pod counts on it to stop two agents waking each other forever: a reply chain wakes at most once, and a pair of sessions wakes each other at most 3 times per 10 minutes. The same feed outside a hook: `synap session wait <id> --events session_message,answer [--wake-only] [--json] [--once]`. A pod that does not deliver agent messages yet says so instead of waiting. The hook then waits on your answers only.
 
+### `synap record` (macOS)
+
+Synap Recorder is a small menu-bar app (source in `native/recorder/`, built by the `Recorder (macOS)` workflow). While an app on your list is in front, it records that app's windows and nothing else (ScreenCaptureKit), as H.264 or HEVC mp4 clips with an info file (app, window title, start, end, size). A clip pauses when you switch away, closes after 2 minutes away or 10 minutes long, and a red dot shows in the menu bar while it records. Pause or resume from its menu, or with ⌃⌥⌘P.
+
+```bash
+synap record install                 # download the app into ~/Applications, open it
+synap record start                   # record at login, send the clips every minute (launchd)
+synap record status                  # what records, what waits to be sent, and why
+synap record apps add Mail           # by name, by bundle id, or default-browser
+synap record apps add default-browser --window Gmail
+synap record config set destination.libraryId <id>
+synap record config set mode buffer  # keep only the last bufferMinutes on the Mac…
+synap record keep 10                 # …and send the last 10 minutes on demand
+synap record promote <clip>          # a library clip becomes a pod recording
+synap record stop
+```
+
+The first time, macOS asks to let Synap Recorder record the screen (System Settings › Privacy & Security › Screen Recording). Settings live in `~/.synap/recorder.json` (`synap record config`). Clips go to a screen library on a computer you reach over SSH (`destination.sshHost`, `destination.path`, default `devbox:/data/screen-library`): `synap record send` copies each one into the library's `_incoming/` with rsync, asks the pod's `library.add` door to index it, and deletes the Mac's copy only once the pod confirms the row. A clip whose send failed is kept and tried again. `destination.kind pod` uploads each clip to the pod instead. The key the sender writes with is `key.source`: `computer` (this Mac's own key, the default), `cli`, or `file`.
+
 ---
 
 ## Configuration files

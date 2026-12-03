@@ -1,0 +1,110 @@
+/**
+ * `synap record` on the Mac, without touching it: which release `install`
+ * picks, the two launchd agents' plists, the remote checks before any
+ * rsync/ssh, and how `promote` finds a sent clip in the library.
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  APP_LABEL,
+  SENDER_LABEL,
+  appAgentPlist,
+  assertRemote,
+  pickRecorderRelease,
+  senderAgentPlist,
+} from "../src/lib/recorder/system.js";
+import { findLedgerLine, libraryPathOf, resolveBundleId } from "../src/commands/record.js";
+
+const asset = (name: string) => ({ name, browser_download_url: `https://github.com/x/releases/download/t/${name}` });
+
+describe("install picks the newest recorder release", () => {
+  it("skips the CLI's other releases, drafts, and releases without the zip", () => {
+    const picked = pickRecorderRelease([
+      { tag_name: "v1.14.0", assets: [asset("SynapRecorder.zip")] },
+      { tag_name: "recorder-v0.3.0", draft: true, assets: [asset("SynapRecorder.zip")] },
+      { tag_name: "recorder-v0.2.0", assets: [asset("notes.txt")] },
+      { tag_name: "recorder-v0.1.1", assets: [asset("SynapRecorder.zip"), asset("SynapRecorder.zip.sha256")] },
+      { tag_name: "recorder-v0.1.0", assets: [asset("SynapRecorder.zip")] },
+    ]);
+    expect(picked).toEqual({
+      tag: "recorder-v0.1.1",
+      zipUrl: "https://github.com/x/releases/download/t/SynapRecorder.zip",
+      shaUrl: "https://github.com/x/releases/download/t/SynapRecorder.zip.sha256",
+    });
+    expect(pickRecorderRelease([])).toBeNull();
+    expect(() => pickRecorderRelease({ message: "rate limited" })).toThrow(/list of releases/);
+  });
+});
+
+describe("the launchd agents", () => {
+  it("the app runs at login and is restarted only when it did not quit cleanly", () => {
+    const xml = appAgentPlist("/Users/me/Applications/SynapRecorder.app", "/Users/me/.synap/recorder/app.log");
+    expect(xml).toContain(`<string>${APP_LABEL}</string>`);
+    expect(xml).toContain("<string>/Users/me/Applications/SynapRecorder.app/Contents/MacOS/SynapRecorder</string>");
+    expect(xml).toMatch(/<key>KeepAlive<\/key>\s*<dict>\s*<key>SuccessfulExit<\/key>\s*<false\/>/);
+    expect(xml).toMatch(/<key>RunAtLoad<\/key>\s*<true\/>/);
+  });
+
+  it("the sender runs `record send --quiet` every minute with this node and this CLI, escaped", () => {
+    const xml = senderAgentPlist("/opt/node/bin/node", "/Users/me/<cli>&/index.js", "/tmp/s.log");
+    expect(xml).toContain(`<string>${SENDER_LABEL}</string>`);
+    expect(xml).toMatch(/<key>StartInterval<\/key>\s*<integer>60<\/integer>/);
+    expect(xml).toContain("<string>/Users/me/&lt;cli&gt;&amp;/index.js</string>");
+    const args = xml.split("<key>ProgramArguments</key>")[1]!.split("</array>")[0]!;
+    expect([...args.matchAll(/<string>(.*?)<\/string>/g)].map((m) => m[1])).toEqual([
+      "/opt/node/bin/node",
+      "/Users/me/&lt;cli&gt;&amp;/index.js",
+      "record",
+      "send",
+      "--quiet",
+    ]);
+  });
+});
+
+describe("what may reach a remote shell", () => {
+  it("refuses a host or a path a shell could misread", () => {
+    expect(() => assertRemote("devbox", "/data/screen-library/_incoming")).not.toThrow();
+    expect(() => assertRemote("me@devbox", "/data/x.mp4")).not.toThrow();
+    expect(() => assertRemote("-oProxyCommand=sh", "/data")).toThrow(/host/);
+    expect(() => assertRemote("devbox", "/data/$(id)")).toThrow(/path/);
+    expect(() => assertRemote("devbox", "/data/../etc")).toThrow(/path/);
+    expect(() => assertRemote("devbox", "data")).toThrow(/path/);
+  });
+
+  it("an app name is turned into a bundle id only from letters, digits and spaces", async () => {
+    await expect(resolveBundleId("com.apple.mail")).resolves.toEqual({ bundleId: "com.apple.mail" });
+    await expect(resolveBundleId("default-browser")).resolves.toEqual({ bundleId: "default-browser" });
+    if (process.platform === "darwin") {
+      await expect(resolveBundleId('Mail" & do shell script "id')).rejects.toThrow(/not an app name/);
+    } else {
+      await expect(resolveBundleId("Mail")).rejects.toThrow(/not a bundle id/);
+    }
+  });
+});
+
+describe("promote finds a sent clip", () => {
+  it("by name or sha256 prefix, and reads the library path from the row", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rec-ledger-"));
+    const ledger = path.join(dir, "sent.jsonl");
+    const sha1 = "1".repeat(64);
+    const sha2 = "2".repeat(64);
+    fs.writeFileSync(
+      ledger,
+      [
+        { name: "clip-a", sha256: sha1, row: { location: { path: "devbox:/data/screen-library/clips/2026/12/one.mp4" } } },
+        { name: "clip-b", sha256: sha2, row: { location: { path: "/data/screen-library/clips/2026/12/two.mp4" } } },
+      ]
+        .map((l) => JSON.stringify(l))
+        .join("\n") + "\n"
+    );
+    expect(findLedgerLine(ledger, "clip-a")?.sha256).toBe(sha1);
+    expect(findLedgerLine(ledger, "22222222")?.name).toBe("clip-b");
+    expect(findLedgerLine(ledger, "2222")).toBeNull(); // a prefix under 8 characters names nothing
+    expect(findLedgerLine(ledger, "nope")).toBeNull();
+    expect(libraryPathOf(findLedgerLine(ledger, "clip-a")?.row)).toBe("/data/screen-library/clips/2026/12/one.mp4");
+    expect(libraryPathOf(findLedgerLine(ledger, "clip-b")?.row)).toBe("/data/screen-library/clips/2026/12/two.mp4");
+    expect(libraryPathOf({})).toBeNull();
+  });
+});

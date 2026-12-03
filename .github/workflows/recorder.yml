@@ -1,0 +1,171 @@
+name: Recorder (macOS)
+
+# Builds Synap Recorder (native/recorder), the small menu-bar app that records
+# the windows of the apps the person chose (plan e9fd2134, decision 28c98429).
+# The founder's Mac runs no build (founder rule, 17 Nov 2026): this macOS
+# runner is the ONLY place the app is compiled. synap-cli is public, so the
+# runner is free.
+#
+# Signing, in order of preference:
+#   1. Developer ID Application certificate + notarization, when the secrets
+#      exist (MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD, APPLE_TEAM_ID,
+#      NOTARY_KEY_ID, NOTARY_ISSUER_ID, NOTARY_KEY_P8_BASE64). macOS keys the
+#      Screen Recording permission to the signing team + bundle id
+#      (live.synap.recorder), so the permission holds across updates, and
+#      Gatekeeper opens the app without a warning.
+#   2. Ad-hoc (`codesign -s -`) otherwise, so the workflow is green before the
+#      secrets exist. macOS then asks for Screen Recording again after each
+#      new build (the ad-hoc signature changes with every binary).
+#
+# Release: a push to main whose native/recorder/VERSION has no release yet
+# publishes the zipped app as the GitHub release `recorder-v<VERSION>`
+# (`--latest=false`: the CLI's own releases are npm versions, never a GitHub
+# release). `synap record install` downloads the newest `recorder-v*` release.
+
+on:
+  pull_request:
+    paths:
+      - "native/recorder/**"
+      - ".github/workflows/recorder.yml"
+  push:
+    branches: [main]
+    paths:
+      - "native/recorder/**"
+      - ".github/workflows/recorder.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: recorder-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: macos-latest
+    permissions:
+      contents: write # the release step on main only
+    env:
+      # Secrets cannot be read in a step's `if:`; their presence is read here.
+      HAS_CERT: ${{ secrets.MACOS_CERT_P12_BASE64 != '' && secrets.MACOS_CERT_PASSWORD != '' && secrets.APPLE_TEAM_ID != '' }}
+      HAS_NOTARY: ${{ secrets.NOTARY_KEY_ID != '' && secrets.NOTARY_ISSUER_ID != '' && secrets.NOTARY_KEY_P8_BASE64 != '' }}
+    defaults:
+      run:
+        working-directory: native/recorder
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      - name: Build (release, arm64 + x86_64)
+        run: swift build -c release --arch arm64 --arch x86_64
+
+      - name: Bundle SynapRecorder.app
+        run: scripts/bundle.sh
+
+      # ── 1. Developer ID (when its secrets exist) ─────────────────────────────
+      - name: Import the Developer ID Application certificate
+        if: env.HAS_CERT == 'true'
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/cert.p12"
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | grep "Developer ID Application" | grep "($APPLE_TEAM_ID)" | head -1 | awk '{print $2}')"
+          if [ -z "$IDENTITY" ]; then
+            echo "::error::No 'Developer ID Application' identity for team $APPLE_TEAM_ID in MACOS_CERT_P12_BASE64"
+            exit 1
+          fi
+          echo "SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
+      - name: Sign with Developer ID (hardened runtime)
+        if: env.HAS_CERT == 'true'
+        run: |
+          codesign --force --timestamp --options runtime \
+            --entitlements Resources/SynapRecorder.entitlements \
+            --sign "$SIGN_IDENTITY" build/SynapRecorder.app
+
+      - name: Notarize and staple
+        if: env.HAS_CERT == 'true' && env.HAS_NOTARY == 'true'
+        env:
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+        run: |
+          KEY="$RUNNER_TEMP/AuthKey_$NOTARY_KEY_ID.p8"
+          echo "$NOTARY_KEY_P8_BASE64" | base64 --decode > "$KEY"
+          ditto -c -k --keepParent build/SynapRecorder.app "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
+            --key "$KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" \
+            --wait --timeout 30m --output-format json | tee "$RUNNER_TEMP/notary.json"
+          rm -f "$KEY"
+          STATUS="$(plutil -extract status raw -o - "$RUNNER_TEMP/notary.json" 2>/dev/null || python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"])' "$RUNNER_TEMP/notary.json")"
+          if [ "$STATUS" != "Accepted" ]; then
+            echo "::error::Notarization status: $STATUS (read the log: xcrun notarytool log <id>)"
+            exit 1
+          fi
+          xcrun stapler staple build/SynapRecorder.app
+          xcrun stapler validate build/SynapRecorder.app
+
+      # ── 2. Ad-hoc (no certificate yet) ───────────────────────────────────────
+      - name: Sign ad-hoc (no Developer ID secrets on this repo)
+        if: env.HAS_CERT != 'true'
+        run: |
+          echo "::warning::Ad-hoc signature: macOS will ask for Screen Recording again after each new build. Add the Developer ID secrets to sign and notarize."
+          codesign --force --sign - --entitlements Resources/SynapRecorder.entitlements build/SynapRecorder.app
+
+      - name: Verify the signature
+        run: |
+          codesign --verify --deep --strict --verbose=2 build/SynapRecorder.app
+          codesign -dv --verbose=2 build/SynapRecorder.app 2>&1 | grep -E "Identifier|Authority|TeamIdentifier|Signature|Runtime" || true
+          if [ "$HAS_CERT" = "true" ] && [ "$HAS_NOTARY" = "true" ]; then
+            spctl --assess --type execute --verbose=2 build/SynapRecorder.app
+          fi
+          test "$(defaults read "$PWD/build/SynapRecorder.app/Contents/Info" CFBundleIdentifier)" = "live.synap.recorder"
+
+      - name: Zip
+        run: |
+          ditto -c -k --keepParent build/SynapRecorder.app build/SynapRecorder.zip
+          shasum -a 256 build/SynapRecorder.zip | tee build/SynapRecorder.zip.sha256
+          ls -l build/SynapRecorder.zip
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SynapRecorder
+          path: |
+            native/recorder/build/SynapRecorder.zip
+            native/recorder/build/SynapRecorder.zip.sha256
+          if-no-files-found: error
+
+      - name: Release recorder-v<VERSION> (main, new version only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          TAG="recorder-v$VERSION"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "$TAG already released: bump native/recorder/VERSION to publish a new build."
+            exit 0
+          fi
+          SIGNED="ad-hoc signed (macOS asks for Screen Recording again after an update)"
+          if [ "$HAS_CERT" = "true" ] && [ "$HAS_NOTARY" = "true" ]; then SIGNED="Developer ID signed and notarized"; fi
+          gh release create "$TAG" build/SynapRecorder.zip build/SynapRecorder.zip.sha256 \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
+            --title "Synap Recorder $VERSION" \
+            --notes "Synap Recorder $VERSION ($SIGNED), built from $GITHUB_SHA. Install: \`synap record install\`."
