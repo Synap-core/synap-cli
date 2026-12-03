@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import CoreMedia
 import Foundation
+import RecorderCore
 import ScreenCaptureKit
 
 /// What a finished clip says about itself: the sidecar `<name>.json` written
@@ -73,6 +74,11 @@ final class ClipRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     /// Called on the main queue when the stream stopped by itself (an app
     /// quit, the permission was taken away).
     var onStreamStopped: ((Error) -> Void)?
+    /// Called on the main queue when the file can no longer be written (a full disk).
+    var onWriterFailed: ((String) -> Void)?
+    /// The display this clip records (a window moved to another one: a new clip).
+    private(set) var displayID: CGDirectDisplayID = 0
+    private var reportedFailure = false
 
     init(name: String, directory: URL, settings: RecorderSettings, app: String, bundleId: String, firstTitle: String?) {
         self.name = name
@@ -92,6 +98,7 @@ final class ClipRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     // MARK: start / pause / resume / switch content
 
     func start(filter: SCContentFilter, display: SCDisplay, completion: @escaping (Error?) -> Void) {
+        displayID = display.displayID
         let config = Self.configuration(for: display, settings: settings)
         let stream = SCStream(filter: filter, configuration: config, delegate: self)
         do {
@@ -111,10 +118,16 @@ final class ClipRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    /// The same clip, other windows (the browser's Gmail window was replaced).
-    func update(filter: SCContentFilter) {
-        stream?.updateContentFilter(filter) { error in
+    /// The same clip, other windows (a Gmail window opened, or one left Gmail).
+    /// `completion(true)` on the main queue once the stream shows only them.
+    func update(filter: SCContentFilter, completion: @escaping (Bool) -> Void) {
+        guard let stream else {
+            completion(false)
+            return
+        }
+        stream.updateContentFilter(filter) { error in
             if let error { appendLog("updateContentFilter failed: \(error.localizedDescription)") }
+            DispatchQueue.main.async { completion(error == nil) }
         }
     }
 
@@ -228,6 +241,10 @@ final class ClipRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
         if lastVideoPTS.isValid, newPTS <= lastVideoPTS { return }
         if input.append(adjusted) {
             lastVideoPTS = newPTS
+        } else if writer?.status == .failed, !reportedFailure {
+            reportedFailure = true
+            let why = writer?.error?.localizedDescription ?? "the file could not be written"
+            DispatchQueue.main.async { self.onWriterFailed?(why) }
         }
         if !reachedMax, CMTimeGetSeconds(lastVideoPTS - sessionStart) >= settings.maxMinutes * 60 {
             reachedMax = true
@@ -244,8 +261,13 @@ final class ClipRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func makeWriter(width: Int, height: Int) throws {
-        try? FileManager.default.removeItem(at: fileURL)
+        // Names are unique (ms + a random part): an existing file is never overwritten.
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            throw RecorderError.writer("\(fileURL.lastPathComponent) exists already")
+        }
         let writer = try AVAssetWriter(outputURL: fileURL, fileType: .mp4)
+        // Fragments every 10 s: a crash leaves a file playable up to the last one.
+        writer.movieFragmentInterval = CMTime(seconds: 10, preferredTimescale: 600)
         let hevc = settings.codec == "hevc"
         // Screen content compresses well: ~0.05 bit per pixel per frame for
         // H.264 (1080p at 30 fps is about 3 Mbit/s, 1.4 GB an hour), less
@@ -316,7 +338,7 @@ final class ClipRecorder: NSObject, SCStreamOutput, SCStreamDelegate {
             let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
             if number?.uint32Value == displayID { return Double(screen.backingScaleFactor) }
         }
-        return 2
+        return 1
     }
 }
 

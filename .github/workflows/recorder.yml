@@ -9,7 +9,10 @@ name: Recorder (macOS)
 # Signing, in order of preference:
 #   1. Developer ID Application certificate + notarization, when the secrets
 #      exist (MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD, APPLE_TEAM_ID,
-#      NOTARY_KEY_ID, NOTARY_ISSUER_ID, NOTARY_KEY_P8_BASE64). macOS keys the
+#      NOTARY_KEY_ID, NOTARY_ISSUER_ID, NOTARY_KEY_P8_BASE64). They live in the
+#      protected environment `recorder-release` (deployment branches: main
+#      only), so only a build of main can read them: a pull request's build is
+#      always ad-hoc and never sees the certificate. macOS keys the
 #      Screen Recording permission to the signing team + bundle id
 #      (live.synap.recorder), so the permission holds across updates, and
 #      Gatekeeper opens the app without a warning.
@@ -44,6 +47,9 @@ concurrency:
 jobs:
   build:
     runs-on: macos-latest
+    # The signing secrets are environment secrets of `recorder-release`,
+    # limited to main: a pull request runs with no environment and no secret.
+    environment: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'recorder-release' || '' }}
     permissions:
       contents: write # the release step on main only
     env:
@@ -61,6 +67,39 @@ jobs:
           sw_vers
           xcodebuild -version
           swift --version
+
+      # The privacy-critical rules (which app, which windows, settings that
+      # fail closed): Tests/RecorderCoreTests.
+      - name: Test (swift test)
+        run: swift test
+
+      # The tests above must SEE a broken rule: each mutation is applied to a
+      # copy, checked to have landed, and must turn `swift test` red.
+      - name: Negative controls (a loosened rule must fail the tests)
+        run: |
+          set -u
+          mutate() { # name, old text, new text
+            rm -rf "$RUNNER_TEMP/neg" && mkdir -p "$RUNNER_TEMP/neg"
+            cp -R Package.swift Sources Tests "$RUNNER_TEMP/neg/"
+            python3 - "$RUNNER_TEMP/neg/Sources/RecorderCore/Core.swift" "$2" "$3" <<'PY'
+          import sys
+          path, old, new = sys.argv[1:4]
+          src = open(path).read()
+          if src.count(old) != 1:
+              sys.exit(f"mutation did not apply: {old!r} found {src.count(old)}x")
+          open(path, "w").write(src.replace(old, new))
+          PY
+            if (cd "$RUNNER_TEMP/neg" && swift test > "$RUNNER_TEMP/neg.log" 2>&1); then
+              echo "::error::negative control '$1' stayed GREEN: the tests did not see it"
+              exit 1
+            fi
+            echo "negative control '$1': red (good)"
+            grep -E "error: -\[|XCTAssert|failed" "$RUNNER_TEMP/neg.log" | head -3
+          }
+          mutate "title rule by substring" 'return separators.contains { t.hasSuffix($0 + wanted) }' 'return t.contains(wanted)'
+          mutate "broken settings read as the defaults" 'return .failure(SettingsError("the settings file is not a JSON object"))' 'return .success(s)'
+          mutate "panels selected as windows" '$0.pid == pid && $0.layer == 0 && titleMatches(' '$0.pid == pid && titleMatches('
+          mutate "the browser name stripped at any separator" 'let last = separators.compactMap' 'let last = separators.prefix(1).compactMap'
 
       - name: Build (release, arm64 + x86_64)
         run: swift build -c release --arch arm64 --arch x86_64

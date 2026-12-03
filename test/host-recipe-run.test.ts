@@ -169,7 +169,7 @@ describe("a hosted verb on this computer", () => {
     expect(fs.readdirSync(path.join(root, "work"))).toEqual([]);
   });
 
-  it("a READ recipe's answer is what its last step printed: sent as output.stdout, masked; a write recipe's JSON answer is sent too", async () => {
+  it("a READ recipe's answer is what its last step printed: sent as output.stdout, masked; a write recipe's only when it declares answer json", async () => {
     const read = recipe({
       name: "library-search",
       params: { query: { type: "string", description: "Words.", required: true } },
@@ -188,25 +188,56 @@ describe("a hosted verb on this computer", () => {
     expect(JSON.parse(output.stdout)).toEqual({ rows: [{ key: "door" }], note: "[redacted]" });
     expect(output.truncated).toBeUndefined();
 
-    // The same recipe queued as a write (no `effect` on the job): its printed
-    // JSON answer reaches the pod too (a library's `library-add` row, finding
-    // af2e24e1), masked the same way.
+    // The same recipe queued as a write (no `effect`) that does NOT declare a
+    // JSON answer: what it printed stays on the computer.
     const writeJob = { ...readJob, spec: { ...readJob.spec } };
     delete (writeJob.spec as Record<string, unknown>).effect;
     const second = pod();
-    second.deps.secrets = ["SEKRET"];
     await runJob(writeJob, second.deps);
-    const written = second.pod.finishes[0]!.output as { stdout: string };
-    expect(JSON.parse(written.stdout)).toEqual({ rows: [{ key: "door" }], note: "[redacted]" });
+    expect(second.pod.finishes[0]!.output).toBeUndefined();
+
+    // Declared on the APPROVED recipe (`answer: "json"`): its printed answer
+    // reaches the pod (a library's `library-add` row, finding af2e24e1),
+    // masked the same way.
+    const declared = { ...read, effect: undefined, answer: "json" };
+    const optIn = { ...writeJob, installation: { ...writeJob.installation, manifest: { ...manifest, recipes: [declared] } } };
+    const third = pod();
+    third.deps.secrets = ["SEKRET"];
+    await runJob(optIn, third.deps);
+    expect(JSON.parse((third.pod.finishes[0]!.output as { stdout: string }).stdout)).toEqual({ rows: [{ key: "door" }], note: "[redacted]" });
+
+    // Or forwarded by the pod on the job's spec, the way `effect` travels.
+    const fourth = pod();
+    await runJob({ ...writeJob, spec: { ...writeJob.spec, answer: "json" } }, fourth.deps);
+    expect(fourth.pod.finishes[0]!.output).toBeDefined();
   });
 
-  it("a write recipe's JSON answer is masked by shape: credential keys, bearer tokens, provider keys; a title saying Secret is kept", async () => {
-    const LEAKY = `printf '%s\\n' '{"row":{"title":"Secret: launch plan","note":"auth Bearer abc.def-123"},"token":"t0k3n","nested":{"client_secret":"cs"},"cli":"ghp_abcdefghijklmnopqrstuv","added":true}'\n`;
+  it("a write recipe's JSON answer is masked by shape: whole subtrees under credential keys, credential values; a row's key and a title saying Secret are kept", async () => {
+    const answer = {
+      row: { key: "a".repeat(64), title: "Secret: launch plan", note: "auth Bearer abc.def-123", author: "Antoine" },
+      token: "t0k3n",
+      tokens: ["a", "b"],
+      credentials: { pass: "x" },
+      auth: { value: "x" },
+      nested: { client_secret: "cs", list: [{ apiKey: "k1" }, { sessionId: "s" }, { cookie: "c" }] },
+      values: [
+        "ghp_abcdefghijklmnopqrstuv",
+        "github_pat_11ABCDEFGHIJKLMNOPQRSTUV",
+        "glpat-abcdefghijklmnopqrst",
+        "npm_abcdefghijklmnopqrstuvwxyz0123456789",
+        "xoxe-1234567890-abcdef",
+        "AKIAABCDEFGHIJKLMNOP",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop",
+      ],
+      added: true,
+    };
+    const LEAKY = `cat <<'JSON'\n${JSON.stringify(answer)}\nJSON\n`;
     const write = recipe({
       name: "library-add",
       params: {},
       steps: [{ program: "sh", args: ["{script:add.sh}"] }],
       scripts: [{ name: "add.sh", sha256: sha(LEAKY), source: LEAKY }],
+      answer: "json",
     });
     const manifest = { placement: { runsOn: ["computer"] }, install: {}, recipes: [write] };
     const writeJob = { ...job({ manifest, recipe: "library-add", parameters: {} }), inputs: {} };
@@ -214,10 +245,13 @@ describe("a hosted verb on this computer", () => {
     expect((await runJob(writeJob, deps))?.status, JSON.stringify(p.finishes[0]?.steps)).toBe("done");
     const sent = JSON.parse((p.finishes[0]!.output as { stdout: string }).stdout);
     expect(sent).toEqual({
-      row: { title: "Secret: launch plan", note: "auth Bearer [redacted]" },
+      row: { key: "a".repeat(64), title: "Secret: launch plan", note: "auth Bearer [redacted]", author: "Antoine" },
       token: "[redacted]",
-      nested: { client_secret: "[redacted]" },
-      cli: "[redacted]",
+      tokens: "[redacted]",
+      credentials: "[redacted]",
+      auth: "[redacted]",
+      nested: { client_secret: "[redacted]", list: [{ apiKey: "[redacted]" }, { sessionId: "[redacted]" }, { cookie: "[redacted]" }] },
+      values: Array(7).fill("[redacted]"),
       added: true,
     });
   });
@@ -231,7 +265,8 @@ describe("a hosted verb on this computer", () => {
 
     // A write recipe whose program chatters on stdout: not an answer.
     const CHATTER = 'echo "copying $1"\ncp "$1" "$2"\n';
-    const chatty = recipe({ steps: [{ program: "sh", args: ["{script:copy.sh}", "{in}", "{out}"] }], scripts: [{ name: "copy.sh", sha256: sha(CHATTER), source: CHATTER }] });
+    // Even with `answer: "json"` declared, plain text is not an answer.
+    const chatty = recipe({ answer: "json", steps: [{ program: "sh", args: ["{script:copy.sh}", "{in}", "{out}"] }], scripts: [{ name: "copy.sh", sha256: sha(CHATTER), source: CHATTER }] });
     const manifest = { placement: { runsOn: ["computer"] }, install: {}, recipes: [chatty] };
     const second = pod();
     expect((await runJob(job({ manifest }), second.deps))?.status).toBe("done");

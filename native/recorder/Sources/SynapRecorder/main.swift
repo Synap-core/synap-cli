@@ -35,7 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let mark: String
         switch phase {
         case .recording: mark = "●"
-        case .needsPermission: mark = "⚠︎"
+        case .needsPermission, .settingsError, .diskFull: mark = "⚠︎"
         default: mark = "○"
         }
         let color: NSColor = phase == .recording ? .systemRed : .labelColor
@@ -46,6 +46,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let menu = NSMenu()
         menu.addItem(withTitle: statusLine(), action: nil, keyEquivalent: "").isEnabled = false
+        if let problem = controller.problem, controller.phase != .recording {
+            menu.addItem(withTitle: problem, action: nil, keyEquivalent: "").isEnabled = false
+        }
         menu.addItem(.separator())
         let pause = NSMenuItem(
             title: controller.isUserPaused ? "Resume recording" : "Pause recording (⌃⌥⌘P)",
@@ -74,7 +77,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .paused: return "Paused: \(controller.currentApp ?? "") is not in front"
         case .off: return "Paused by you"
         case .needsPermission: return "Needs Screen Recording permission"
-        case .idle: return "Waiting for an app on your list"
+        case .settingsError: return "Recording nothing: the settings file is not valid"
+        case .diskFull: return "Recording nothing: too little room"
+        case .screenLocked: return "Screen locked"
+        case .idle: return controller.problem == nil ? "Waiting for an app on your list" : "Recording nothing"
         }
     }
 
@@ -122,6 +128,19 @@ final class Hotkey {
             return nil
         }
     }
+}
+
+// Files are this user's only (clips, info files, state, logs).
+umask(0o077)
+RecorderPaths.current.ensure()
+
+// One recorder at a time: a second copy (opened by hand while launchd runs
+// one) quits before it touches anything. The lock lives as long as this
+// process; the kernel releases it if the process dies.
+let lockFD = open(RecorderPaths.current.lock.path, O_CREAT | O_RDWR, 0o600)
+if lockFD < 0 || flock(lockFD, LOCK_EX | LOCK_NB) != 0 {
+    appendLog("another Synap Recorder is running: this copy quits")
+    exit(0)
 }
 
 let application = NSApplication.shared

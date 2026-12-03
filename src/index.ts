@@ -841,10 +841,13 @@ const record = program
   .description("Record the windows of the apps you chose while one is in front (Synap Recorder, macOS), and send the clips to your screen library")
   .addHelpText("after", `
 Examples:
-  synap record install                 # download the app, then allow Screen Recording
+  synap record install                 # download the app, check its signature, allow Screen Recording
   synap record start                   # record at login, send every minute
+  synap record apps defaults           # Claude, Synap, Mail, Gmail windows
   synap record apps add Mail
   synap record apps add default-browser --window Gmail
+  synap record config set destination.sshHost <host>
+  synap record config set destination.path /data/screen-library
   synap record config set destination.libraryId <id>
   synap record status
   `);
@@ -853,6 +856,10 @@ record
   .command("install")
   .description("Download Synap Recorder into ~/Applications and open it (macOS asks to allow Screen Recording)")
   .option("--from <zip|url>", "Install this SynapRecorder.zip (e.g. the Recorder workflow's artifact) instead of the newest release")
+  .option("--sha256 <hex>", "The zip's sha256, required with --from")
+  .option("--team-id <id>", "The Apple Team ID a Developer ID build must be signed by")
+  .option("--allow-adhoc", "Install a build with no Developer ID signature (macOS asks for Screen Recording again after each update)")
+  .option("--default-apps", "Record the suggested apps without asking")
   .option("--no-open", "Do not open the app after installing")
   .action(async (opts) => {
     const { recordInstall } = await import("./commands/record.js");
@@ -907,6 +914,14 @@ recordApps
   });
 
 recordApps
+  .command("defaults")
+  .description("Record the suggested apps: Claude, the Synap browser, Mail, and Gmail windows of the default browser")
+  .action(async () => {
+    const { recordAppsDefaults } = await import("./commands/record.js");
+    recordAppsDefaults();
+  });
+
+recordApps
   .command("remove <app>")
   .description("Stop recording an app (bundle id or name)")
   .option("--window <title>", "Only the rule with this window title")
@@ -927,7 +942,7 @@ const recordConfigCmd = record
 
 recordConfigCmd
   .command("set <key> <value>")
-  .description("Change one setting by its dotted key (mode buffer, segment.idleSeconds 60, video.codec hevc, destination.libraryId <id>)")
+  .description("Change one setting by its dotted key (mode buffer, segment.awaySeconds 60, video.codec hevc, destination.libraryId <id>)")
   .action(async (key: string, value: string) => {
     const { recordConfigSet } = await import("./commands/record.js");
     recordConfigSet(key, value);

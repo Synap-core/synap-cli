@@ -70,6 +70,12 @@ export interface SendState {
   lastError?: string;
   sha256?: string;
   hostJobId?: string;
+  /**
+   * Which add this is: a new round after a host job that failed, or a
+   * `--retry`, so the door's idempotency key asks for a NEW run instead of
+   * answering the old one again.
+   */
+  round?: number;
   proposalId?: string;
   reviewUrl?: string;
   updatedAt: string;
@@ -81,7 +87,7 @@ export type ProposalOutcome = "approved" | "rejected" | "pending" | "unknown";
 export interface Deliverer {
   /** True: the bytes are copied to the library's `_incoming/` before `add`. */
   copiesFirst: boolean;
-  add(clip: Clip, sha256: string): Promise<AddOutcome>;
+  add(clip: Clip, sha256: string, round: number): Promise<AddOutcome>;
   poll(hostJobId: string): Promise<AddOutcome>;
   /** The person approved the add's proposal: what does the pod say now? */
   afterApproval(clip: Clip, sha256: string, proposalId: string): Promise<AddOutcome>;
@@ -155,8 +161,20 @@ export function readSendState(dir: string, name: string): SendState | null {
 function writeSendState(dir: string, state: SendState): void {
   const file = stateFile(dir, state.name);
   const tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n");
+  fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
   fs.renameSync(tmp, file);
+}
+
+/**
+ * The sha256 a library row names: screenlib puts it in `values.sha256` (and
+ * uses it as the row's `key`). Null when the row names none.
+ */
+export function rowSha(row: Record<string, unknown>): string | null {
+  const values = row.values && typeof row.values === "object" ? (row.values as Record<string, unknown>) : {};
+  for (const v of [values.sha256, row.sha256, row.key]) {
+    if (typeof v === "string" && /^[a-f0-9]{64}$/.test(v)) return v;
+  }
+  return null;
 }
 
 /** Minutes to wait after the n-th failed attempt: 1, 2, 4 … capped at 60. */
@@ -179,7 +197,7 @@ export async function sendClip(clip: Clip, deps: SendDeps, opts: { retryRefused?
   if (state.stage === "refused") {
     if (!opts.retryRefused) return { name: clip.name, result: "refused", reason: state.lastError ?? "refused" };
     // From the copy again: a refused add may have left nothing in _incoming.
-    state = { ...state, stage: "pending", lastError: undefined, nextAttemptAt: undefined, attempts: 0 };
+    state = { ...state, stage: "pending", round: (state.round ?? 0) + 1, lastError: undefined, nextAttemptAt: undefined, attempts: 0 };
   }
   if (state.nextAttemptAt && Date.parse(state.nextAttemptAt) > now.getTime()) {
     return { name: clip.name, result: "waiting", until: state.nextAttemptAt, ...(state.lastError ? { lastError: state.lastError } : {}) };
@@ -201,7 +219,7 @@ export async function sendClip(clip: Clip, deps: SendDeps, opts: { retryRefused?
 
     let outcome: AddOutcome | null = null;
     if (state.stage === "copied") {
-      outcome = await deps.deliverer.add(clip, sha);
+      outcome = await deps.deliverer.add(clip, sha, state.round ?? 0);
     } else if (state.stage === "running") {
       outcome = await deps.deliverer.poll(state.hostJobId!);
     } else if (state.stage === "proposed") {
@@ -222,9 +240,19 @@ export async function sendClip(clip: Clip, deps: SendDeps, opts: { retryRefused?
     if (!outcome) throw new Error(`clip in an unknown stage "${state.stage}"`);
 
     switch (outcome.kind) {
-      case "added":
+      case "added": {
+        // D7: the Mac's copy goes only when the row is THIS clip's bytes.
+        const confirmed = rowSha(outcome.row);
+        if (confirmed !== sha) {
+          throw new Error(
+            confirmed
+              ? `the library answered a row for other bytes (${confirmed.slice(0, 12)}…, this clip is ${sha.slice(0, 12)}…)`
+              : "the library's row does not say its sha256: the clip is kept"
+          );
+        }
         finalize(clip, sha, outcome.row, deps);
         return { name: clip.name, result: "sent", row: outcome.row };
+      }
       case "running":
         save({ stage: "running", hostJobId: outcome.hostJobId, attempts: 0, lastError: undefined, nextAttemptAt: undefined });
         return { name: clip.name, result: "running", hostJobId: outcome.hostJobId };
@@ -246,6 +274,12 @@ export async function sendClip(clip: Clip, deps: SendDeps, opts: { retryRefused?
     const attempts = state.attempts + 1;
     const nextAttemptAt = new Date(now.getTime() + backoffMinutes(attempts) * 60_000).toISOString();
     const error = (err as Error).message.slice(0, 500);
+    if (state.stage === "running") {
+      // The host job failed (or could not be read): the next try is a NEW add,
+      // copied again, never the same failed job polled forever.
+      save({ stage: "pending", round: (state.round ?? 0) + 1, hostJobId: undefined, attempts, nextAttemptAt, lastError: error });
+      return { name: clip.name, result: "retry", error, nextAttemptAt };
+    }
     save({ attempts, nextAttemptAt, lastError: error });
     return { name: clip.name, result: "retry", error, nextAttemptAt };
   }
@@ -277,10 +311,10 @@ function finalize(clip: Clip, sha256: string, row: Record<string, unknown>, deps
     row,
     sidecar: clip.sidecar,
   };
-  fs.mkdirSync(path.dirname(deps.ledgerFile), { recursive: true });
-  fs.appendFileSync(deps.ledgerFile, JSON.stringify(line) + "\n");
+  fs.mkdirSync(path.dirname(deps.ledgerFile), { recursive: true, mode: 0o700 });
+  fs.appendFileSync(deps.ledgerFile, JSON.stringify(line) + "\n", { mode: 0o600 });
   if (deps.keepLocalDays > 0) {
-    fs.mkdirSync(deps.sentDir, { recursive: true });
+    fs.mkdirSync(deps.sentDir, { recursive: true, mode: 0o700 });
     fs.renameSync(clip.video, path.join(deps.sentDir, `${clip.name}.mp4`));
     fs.renameSync(clip.sidecarFile, path.join(deps.sentDir, `${clip.name}.json`));
   } else {
@@ -297,6 +331,27 @@ export async function sendPass(outbox: string, deps: SendDeps, opts: { retryRefu
   const results: SendResult[] = [...skipped];
   for (const clip of clips) results.push(await sendClip(clip, deps, opts));
   return results;
+}
+
+/**
+ * Clips the library refused, or whose proposal still waits, are deleted once
+ * they ended more than `days` ago (`status` lists them before). A clip still
+ * being retried (a network failure) is not: it has not been refused.
+ */
+export function expireUnsent(outbox: string, days: number, now: Date): string[] {
+  const cutoff = now.getTime() - days * 86_400_000;
+  const expired: string[] = [];
+  for (const clip of listClips(outbox).clips) {
+    const state = readSendState(clip.dir, clip.name);
+    if (!state || (state.stage !== "refused" && state.stage !== "proposed")) continue;
+    const ended = Date.parse(clip.sidecar.endedAt);
+    if (!Number.isFinite(ended) || ended >= cutoff) continue;
+    fs.rmSync(clip.video, { force: true });
+    fs.rmSync(clip.sidecarFile, { force: true });
+    fs.rmSync(stateFile(clip.dir, clip.name), { force: true });
+    expired.push(clip.name);
+  }
+  return expired;
 }
 
 /** Clips in `sent/` older than `keepLocalDays` (by their end time) are deleted. */

@@ -83,22 +83,27 @@ synap session post <senderSessionId> --cause <messageId> --intent done "Keys are
 
 ### `synap record` (macOS)
 
-Synap Recorder is a small menu-bar app (source in `native/recorder/`, built by the `Recorder (macOS)` workflow). While an app on your list is in front, it records that app's windows and nothing else (ScreenCaptureKit), as H.264 or HEVC mp4 clips with an info file (app, window title, start, end, size). A clip pauses when you switch away, closes after 2 minutes away or 10 minutes long, and a red dot shows in the menu bar while it records. Pause or resume from its menu, or with ⌃⌥⌘P.
+Synap Recorder is a small menu-bar app (source in `native/recorder/`, built by the `Recorder (macOS)` workflow). While an app on your list is in front, it records that app's windows and nothing else (ScreenCaptureKit), as H.264 or HEVC mp4 clips with an info file (app, window title, start, end, size). A clip pauses when you switch to an app that is not on your list, closes after 2 minutes away from the list, rolls every 10 minutes, and closes when the screen locks or sleeps. A red dot shows in the menu bar while it records. Pause or resume from its menu, or with ⌃⌥⌘P.
 
 ```bash
-synap record install                 # download the app into ~/Applications, open it
-synap record start                   # record at login, send the clips every minute (launchd)
-synap record status                  # what records, what waits to be sent, and why
+synap record install                 # download the app, check its signature and checksum, open it
+synap record apps defaults           # Claude, the Synap browser, Mail, Gmail windows of the default browser
 synap record apps add Mail           # by name, by bundle id, or default-browser
 synap record apps add default-browser --window Gmail
+synap record config set destination.sshHost <host>
+synap record config set destination.path /data/screen-library
 synap record config set destination.libraryId <id>
+synap record start                   # record at login, send the clips every minute (launchd)
+synap record status                  # what records, what waits to be sent, and why
 synap record config set mode buffer  # keep only the last bufferMinutes on the Mac…
 synap record keep 10                 # …and send the last 10 minutes on demand
 synap record promote <clip>          # a library clip becomes a pod recording
 synap record stop
 ```
 
-The first time, macOS asks to let Synap Recorder record the screen (System Settings › Privacy & Security › Screen Recording). Settings live in `~/.synap/recorder.json` (`synap record config`). Clips go to a screen library on a computer you reach over SSH (`destination.sshHost`, `destination.path`, default `devbox:/data/screen-library`): `synap record send` copies each one into the library's `_incoming/` with rsync, asks the pod's `library.add` door to index it, and deletes the Mac's copy only once the pod confirms the row. A clip whose send failed is kept and tried again. `destination.kind pod` uploads each clip to the pod instead. The key the sender writes with is `key.source`: `computer` (this Mac's own key, the default), `cli`, or `file`.
+Nothing is recorded until you add apps or confirm the suggested ones, and nothing is sent until the library's host, path and id are set. A settings file that is not valid makes the app record nothing and say so in its menu. A window-title rule matches a window whose title ENDS with the text after a separator (Gmail's `Inbox (3) - me@gmail.com - Gmail`), not a page that only mentions it; the app re-checks the windows every half second and drops frames as soon as a recorded window stops matching.
+
+The first time, macOS asks to let Synap Recorder record the screen (System Settings › Privacy & Security › Screen Recording). `install` accepts only a build signed as `live.synap.recorder` whose zip matches its checksum (`--from <zip> --sha256 <hex>` for a build from elsewhere); an ad-hoc build needs `--allow-adhoc`. Settings live in `~/.synap/recorder.json` (`synap record config`). `synap record send` copies each clip into the library's `_incoming/` with rsync over SSH, asks the pod's `library.add` door to index it, and deletes the Mac's copy only once the pod confirms a row for the same sha256. A clip whose send failed is kept and tried again; one refused or never approved is deleted after `expireUnsentDays` (14). The recorder stops when the clips waiting on the Mac reach `limits.maxOutboxGB` or the disk has under `limits.minFreeGB`. `destination.kind pod` uploads each clip to the pod instead. The sender writes to the one pod in `podUrl`, with the key `key.source` names: `computer` (this Mac's own key, the default), `cli`, or `file`.
 
 ---
 

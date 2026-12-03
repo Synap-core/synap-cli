@@ -13,7 +13,10 @@ import {
   appAgentPlist,
   assertRemote,
   pickRecorderRelease,
+  plistCliEntry,
   senderAgentPlist,
+  signatureFacts,
+  signatureRefusal,
 } from "../src/lib/recorder/system.js";
 import { spawnSync } from "node:child_process";
 import { findLedgerLine, libraryPathOf, resolveBundleId, takeLock } from "../src/commands/record.js";
@@ -47,6 +50,14 @@ describe("the launchd agents", () => {
     expect(xml).toContain("<string>/Users/me/Applications/SynapRecorder.app/Contents/MacOS/SynapRecorder</string>");
     expect(xml).toMatch(/<key>KeepAlive<\/key>\s*<dict>\s*<key>SuccessfulExit<\/key>\s*<false\/>/);
     expect(xml).toMatch(/<key>RunAtLoad<\/key>\s*<true\/>/);
+    expect(xml).toMatch(/<key>Umask<\/key>\s*<integer>63<\/integer>/);
+  });
+
+  it("status reads back which CLI the sender runs", () => {
+    const xml = senderAgentPlist("/opt/node/bin/node", "/usr/local/lib/node_modules/@synap-core/cli/dist/index.js", "/tmp/s.log");
+    expect(plistCliEntry(xml)).toBe("/usr/local/lib/node_modules/@synap-core/cli/dist/index.js");
+    expect(xml).toMatch(/<key>Umask<\/key>\s*<integer>63<\/integer>/);
+    expect(plistCliEntry("<plist/>")).toBeNull();
   });
 
   it("the sender runs `record send --quiet` every minute with this node and this CLI, escaped", () => {
@@ -147,5 +158,24 @@ describe("one sender at a time", () => {
     const mine = takeLock(lock)!;
     mine();
     expect(fs.existsSync(lock)).toBe(false);
+  });
+});
+
+describe("install checks the app it puts on the Mac", () => {
+  const ADHOC = "Executable=/x/SynapRecorder\nIdentifier=live.synap.recorder\nFormat=app bundle\nCodeDirectory v=20400 size=1 flags=0x20002(adhoc,linker-signed) hashes=1\nSignature=adhoc\nTeamIdentifier=not set\n";
+  const SIGNED = "Identifier=live.synap.recorder\nAuthority=Developer ID Application: Someone (TEAM123456)\nTeamIdentifier=TEAM123456\nRuntime Version=26.0.0\n";
+
+  it("reads codesign's facts", () => {
+    expect(signatureFacts(ADHOC)).toEqual({ identifier: "live.synap.recorder", teamId: null, adhoc: true });
+    expect(signatureFacts(SIGNED)).toEqual({ identifier: "live.synap.recorder", teamId: "TEAM123456", adhoc: false });
+  });
+
+  it("refuses another app, an ad-hoc build without --allow-adhoc, and a Developer ID build from another or unknown team", () => {
+    expect(signatureRefusal(signatureFacts(SIGNED.replace("live.synap.recorder", "com.evil.app")), { expectedTeamId: "TEAM123456" })).toMatch(/com\.evil\.app/);
+    expect(signatureRefusal(signatureFacts(ADHOC), {})).toMatch(/--allow-adhoc/);
+    expect(signatureRefusal(signatureFacts(ADHOC), { allowAdhoc: true })).toBeNull();
+    expect(signatureRefusal(signatureFacts(SIGNED), { expectedTeamId: "OTHER00000" })).toMatch(/not OTHER00000/);
+    expect(signatureRefusal(signatureFacts(SIGNED), {})).toMatch(/--team-id/);
+    expect(signatureRefusal(signatureFacts(SIGNED), { expectedTeamId: "TEAM123456" })).toBeNull();
   });
 });

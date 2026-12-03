@@ -15,8 +15,11 @@ let package = Package(
     name: "SynapRecorder",
     platforms: [.macOS(.v13)],
     targets: [
+        // The privacy-critical rules, pure: `swift test` proves them.
+        .target(name: "RecorderCore", path: "Sources/RecorderCore"),
         .executableTarget(
             name: "SynapRecorder",
+            dependencies: ["RecorderCore"],
             path: "Sources/SynapRecorder",
             linkerSettings: [
                 .linkedFramework("AppKit"),
@@ -26,5 +29,6 @@ let package = Package(
                 .linkedFramework("ScreenCaptureKit"),
             ]
         ),
+        .testTarget(name: "RecorderCoreTests", dependencies: ["RecorderCore"], path: "Tests/RecorderCoreTests"),
     ]
 )

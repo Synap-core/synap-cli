@@ -6,12 +6,26 @@
  *
  * - `mode`: `all` records every clip and sends it; `buffer` keeps only the
  *   last `bufferMinutes` on the Mac and sends what `synap record keep` saves.
- * - `apps`: what is recorded, while it is in front. `bundleId`
- *   "default-browser" is the browser macOS opens links with; `windowTitle`
- *   narrows an app to its windows whose title contains that text ("Gmail").
+ * - `apps`: what is recorded, while it is in front. EMPTY until the person
+ *   adds apps (`synap record apps add`) or confirms the suggested ones
+ *   (`synap record apps defaults`, offered by `install`): nothing is recorded
+ *   by default. `bundleId` "default-browser" is the browser macOS opens links
+ *   with. `windowTitle` narrows an app to its windows whose title ENDS with
+ *   that text after a separator (" - Gmail", " – Gmail", " — Gmail", "| Gmail",
+ *   or exactly "Gmail"), ignoring the browser's own name some browsers add at
+ *   the end: Gmail's "Inbox (3) - me@gmail.com - Gmail" matches, a page that
+ *   only mentions Gmail does not.
+ * - `segment.awaySeconds`: a clip closes after this long away from the apps
+ *   of the list (switched to another app); `maxMinutes` rolls it on the wall
+ *   clock.
  * - `destination`: the screen library on a computer reached over SSH (bytes
- *   never pass through the pod), or the pod itself.
+ *   never pass through the pod), or the pod itself. Host, path and library
+ *   are empty until set (`synap record config set`): no machine is assumed.
+ * - `podUrl`: the ONE pod the sender writes to (set by `install` from the
+ *   active pod); a key for another pod is refused.
  * - `key`: which key the sender writes to the pod with (`resolveRecorderKey`).
+ * - `limits`: the recorder stops (and says so in its menu) when the clips
+ *   waiting on this Mac reach `maxOutboxGB` or the disk has under `minFreeGB`.
  */
 
 import fs from "node:fs";
@@ -34,7 +48,8 @@ const appRule = z
 export type AppRule = z.infer<typeof appRule>;
 
 /**
- * Default apps. Bundle ids verified on 3 Dec 2026: `live.synap.browser`
+ * The SUGGESTED apps (`synap record apps defaults`), never recorded until the
+ * person confirms them. Bundle ids verified on 3 Dec 2026: `live.synap.browser`
  * (browser/electron-builder.yml `appId`, and /Applications/Synap.app),
  * `com.apple.mail` (/System/Applications/Mail.app). NOT verified:
  * `com.anthropic.claudefordesktop` (Claude's desktop app; not installed on the
@@ -50,8 +65,15 @@ export const DEFAULT_APPS: AppRule[] = [
 
 /** A host name for ssh/rsync: letters, digits, dot, dash, underscore, an optional `user@`; never a leading `-` (an option). */
 export const SSH_HOST_RE = /^(?:[A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*$/;
-/** An absolute remote path with no shell metacharacters, spaces or `..`. */
-export const REMOTE_PATH_RE = /^\/(?:[A-Za-z0-9._-]+\/?)*$/;
+/**
+ * An absolute remote path with no shell metacharacters, spaces or `..`. Each
+ * segment is followed by exactly one `/`, so a long invalid path fails in
+ * linear time (no nested quantifier to backtrack through).
+ */
+export const REMOTE_PATH_RE = /^\/([A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]*$/;
+
+/** Empty (not set yet) or a valid value: the sender refuses to run until it is set. */
+const unsetOr = (schema: z.ZodString) => z.union([z.literal(""), schema]);
 
 const remotePath = z
   .string()
@@ -62,10 +84,10 @@ const destination = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("library"),
-      /** The pod entity wearing the `library` role (the Screen library). Empty until L3 creates it. */
+      /** The pod entity wearing the `library` role (the Screen library). */
       libraryId: z.string().default(""),
-      sshHost: z.string().regex(SSH_HOST_RE, "a host name (or user@host) for ssh").default("devbox"),
-      path: remotePath.default("/data/screen-library"),
+      sshHost: unsetOr(z.string().regex(SSH_HOST_RE, "a host name (or user@host) for ssh")).default(""),
+      path: z.union([z.literal(""), remotePath]).default(""),
     })
     .strict(),
   z
@@ -94,10 +116,11 @@ export const recorderSettingsSchema = z
   .object({
     mode: z.enum(["all", "buffer"]).default("all"),
     bufferMinutes: z.number().positive().max(24 * 60).default(30),
-    apps: z.array(appRule).max(50).default(DEFAULT_APPS),
+    apps: z.array(appRule).max(50).default([]),
     segment: z
       .object({
-        idleSeconds: z.number().min(0).max(3600).default(120),
+        /** Away from the apps of the list this long: the clip closes. */
+        awaySeconds: z.number().min(0).max(3600).default(120),
         maxMinutes: z.number().positive().max(120).default(10),
       })
       .strict()
@@ -111,10 +134,26 @@ export const recorderSettingsSchema = z
       .strict()
       .default({}),
     audio: z.object({ mic: z.boolean().default(false) }).strict().default({}),
-    destination: destination.default({ kind: "library", libraryId: "", sshHost: "devbox", path: "/data/screen-library" }),
+    destination: destination.default({ kind: "library", libraryId: "", sshHost: "", path: "" }),
+    /** The one pod the sender writes to (`install` sets it from the active pod). */
+    podUrl: z.union([z.literal(""), z.string().url()]).default(""),
     key: key.default({ source: "computer" }),
+    limits: z
+      .object({
+        maxOutboxGB: z.number().positive().max(10_000).default(20),
+        minFreeGB: z.number().min(0).max(10_000).default(5),
+      })
+      .strict()
+      .default({}),
     /** Days a sent clip's local copy stays (0 = deleted once the library confirms it, decision D7). */
     keepLocalDays: z.number().min(0).max(365).default(0),
+    /**
+     * Days a clip the library refused, or whose proposal still waits, stays on
+     * this Mac before it is deleted (`status` warns first). Not
+     * `keepLocalDays`: that one is 0 by default (a SENT clip goes at once),
+     * which would delete an unsent clip on its first refusal.
+     */
+    expireUnsentDays: z.number().positive().max(365).default(14),
     /** The space `synap record promote` files a recording in (Content OS on the founder's pod). */
     promoteWorkspaceId: z.string().default(""),
   })
@@ -149,6 +188,7 @@ export interface RecorderPaths {
   outbox: string;
   buffer: string;
   sent: string;
+  unfinished: string;
   state: string;
   log: string;
   ledger: string;
@@ -165,11 +205,20 @@ export function recorderPaths(home: string = os.homedir()): RecorderPaths {
     outbox: path.join(root, "outbox"),
     buffer: path.join(root, "buffer"),
     sent: path.join(root, "sent"),
+    unfinished: path.join(root, "unfinished"),
     state: path.join(root, "state.json"),
     log: path.join(root, "recorder.log"),
     ledger: path.join(root, "sent.jsonl"),
     appDir: path.join(home, "Applications"),
   };
+}
+
+/** ~/.synap/recorder and its folders, readable by this user only (0700). */
+export function ensureRecorderDirs(paths: RecorderPaths): void {
+  for (const dir of [paths.root, paths.recording, paths.outbox, paths.buffer, paths.sent, paths.unfinished]) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(dir, 0o700);
+  }
 }
 
 /** The settings on disk, validated; the defaults when the file does not exist. A broken file throws. */
@@ -193,12 +242,12 @@ export function ensureSettings(paths: RecorderPaths = recorderPaths()): Recorder
 
 /**
  * Set one setting by its dotted key (`synap record config set
- * segment.idleSeconds 60`). The value is read as JSON when it parses (60,
+ * segment.awaySeconds 60`). The value is read as JSON when it parses (60,
  * true, "hevc"), else as a string. The whole result is validated.
  */
 export function setSetting(settings: RecorderSettings, dotted: string, rawValue: string): RecorderSettings {
   const keys = dotted.split(".").filter(Boolean);
-  if (keys.length === 0) throw new Error("name a setting, e.g. segment.idleSeconds");
+  if (keys.length === 0) throw new Error("name a setting, e.g. segment.awaySeconds");
   if (keys.some((k) => k === "__proto__" || k === "constructor" || k === "prototype")) {
     throw new Error(`not a setting: ${dotted}`);
   }

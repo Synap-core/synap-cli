@@ -16,7 +16,7 @@
 
 import fs from "node:fs";
 import { resolveHubConfig, type HubConfig } from "../hub-client.js";
-import { getActivePodConfig, listPodProfiles } from "../pod.js";
+import { listPodProfiles } from "../pod.js";
 import { thisComputerOn } from "../agent-binding.js";
 import { enrolCommand } from "../device-connect.js";
 import type { RecorderSettings } from "./settings.js";
@@ -27,13 +27,24 @@ export interface RecorderKey {
   describe: string;
 }
 
+const norm = (u: string) => u.trim().replace(/\/+$/, "").toLowerCase();
+
+/**
+ * The key for the ONE pod the settings name (`podUrl`): a key resolved for
+ * any other pod is refused, so a shell pointed at another pod never receives
+ * this Mac's clips.
+ */
 export async function resolveRecorderKey(settings: RecorderSettings): Promise<RecorderKey> {
+  const podUrl = settings.podUrl;
+  if (!podUrl) throw new Error("No pod is set for the recorder: run `synap record install`, or `synap record config set podUrl <url>`.");
   const source = settings.key.source;
   if (source === "cli") {
-    return { cfg: await resolveHubConfig(), describe: "the CLI's key in this shell" };
+    const cfg = await resolveHubConfig();
+    if (norm(cfg.podUrl) !== norm(podUrl)) {
+      throw new Error(`The CLI's key is for ${cfg.podUrl}, not the recorder's pod ${podUrl}: nothing sent.`);
+    }
+    return { cfg, describe: "the CLI's key in this shell" };
   }
-  const podUrl = process.env.SYNAP_POD_URL ?? getActivePodConfig()?.podUrl;
-  if (!podUrl) throw new Error("No pod is configured on this Mac: run `synap init` first.");
   if (source === "file") {
     const file = settings.key.file!;
     const stat = fs.statSync(file);

@@ -4,7 +4,7 @@
 
 Synap CLI — connect AI agents to your data pod
 
-263 commands. Hidden commands and hidden options are omitted here (5 hidden commands); `cli.json` lists them with `"hidden": true`.
+264 commands. Hidden commands and hidden options are omitted here (5 hidden commands); `cli.json` lists them with `"hidden": true`.
 
 Every command also accepts `-h, --help`.
 
@@ -65,9 +65,10 @@ Every command also accepts `-h, --help`.
   - [`synap record apps`](#synap-record-apps) — The apps recorded while in front
     - [`synap record apps list`](#synap-record-apps-list) — List the recorded apps
     - [`synap record apps add`](#synap-record-apps-add) — Record an app, by bundle id, by name (Mail), or default-browser
+    - [`synap record apps defaults`](#synap-record-apps-defaults) — Record the suggested apps: Claude, the Synap browser, Mail, and Gmail windows of the default browser
     - [`synap record apps remove`](#synap-record-apps-remove) — Stop recording an app (bundle id or name)
   - [`synap record config`](#synap-record-config) — Print the recorder's settings (~/.synap/recorder.json)
-    - [`synap record config set`](#synap-record-config-set) — Change one setting by its dotted key (mode buffer, segment.idleSeconds 60, video.codec hevc, destination.libraryId <id>)
+    - [`synap record config set`](#synap-record-config-set) — Change one setting by its dotted key (mode buffer, segment.awaySeconds 60, video.codec hevc, destination.libraryId <id>)
   - [`synap record keep`](#synap-record-keep) — Buffer mode: keep and send the clips of the last N minutes
   - [`synap record send`](#synap-record-send) — One pass over the outbox: copy each clip to the library and index it; the Mac's copy is deleted only once the pod confirms
   - [`synap record promote`](#synap-record-promote) — Upload a library clip to the pod as a recording (content-asset, kind recording) and mark it promoted
@@ -1068,10 +1069,13 @@ Subcommands: [`install`](#synap-record-install), [`start`](#synap-record-start),
 
 ```text
 Examples:
-  synap record install                 # download the app, then allow Screen Recording
+  synap record install                 # download the app, check its signature, allow Screen Recording
   synap record start                   # record at login, send every minute
+  synap record apps defaults           # Claude, Synap, Mail, Gmail windows
   synap record apps add Mail
   synap record apps add default-browser --window Gmail
+  synap record config set destination.sshHost <host>
+  synap record config set destination.path /data/screen-library
   synap record config set destination.libraryId <id>
   synap record status
 ```
@@ -1087,6 +1091,10 @@ Download Synap Recorder into ~/Applications and open it (macOS asks to allow Scr
 | Option | Description | Default |
 |---|---|---|
 | `--from <zip\|url>` | Install this SynapRecorder.zip (e.g. the Recorder workflow's artifact) instead of the newest release |  |
+| `--sha256 <hex>` | The zip's sha256, required with --from |  |
+| `--team-id <id>` | The Apple Team ID a Developer ID build must be signed by |  |
+| `--allow-adhoc` | Install a build with no Developer ID signature (macOS asks for Screen Recording again after each update) |  |
+| `--default-apps` | Record the suggested apps without asking |  |
 | `--no-open` | Do not open the app after installing |  |
 
 ## `synap record start`
@@ -1129,7 +1137,7 @@ synap record apps [options] [command]
 
 The apps recorded while in front
 
-Subcommands: [`list`](#synap-record-apps-list), [`add`](#synap-record-apps-add), [`remove`](#synap-record-apps-remove)
+Subcommands: [`list`](#synap-record-apps-list), [`add`](#synap-record-apps-add), [`defaults`](#synap-record-apps-defaults), [`remove`](#synap-record-apps-remove)
 
 ## `synap record apps list`
 
@@ -1159,6 +1167,14 @@ Record an app, by bundle id, by name (Mail), or default-browser
 |---|---|---|
 | `--window <title>` | Only its windows whose title contains this text (e.g. Gmail) |  |
 | `--name <name>` | The name shown for it |  |
+
+## `synap record apps defaults`
+
+```
+synap record apps defaults [options]
+```
+
+Record the suggested apps: Claude, the Synap browser, Mail, and Gmail windows of the default browser
 
 ## `synap record apps remove`
 
@@ -1197,7 +1213,7 @@ Subcommands: [`set`](#synap-record-config-set)
 synap record config set [options] <key> <value>
 ```
 
-Change one setting by its dotted key (mode buffer, segment.idleSeconds 60, video.codec hevc, destination.libraryId <id>)
+Change one setting by its dotted key (mode buffer, segment.awaySeconds 60, video.codec hevc, destination.libraryId <id>)
 
 | Argument | Required | Description |
 |---|---|---|

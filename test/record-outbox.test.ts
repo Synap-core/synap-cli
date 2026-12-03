@@ -19,6 +19,7 @@ import path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   backoffMinutes,
+  expireUnsent,
   isSafeClipName,
   listClips,
   moveToOutbox,
@@ -68,15 +69,16 @@ function writeClip(dir: string, name: string, endedAt?: string): void {
 }
 
 function deps(answers: { add?: Array<AddOutcome | Error>; poll?: AddOutcome[]; proposal?: ProposalOutcome[]; copy?: Array<Error | null> } = {}) {
-  const calls = { copy: [] as string[][], add: [] as string[], poll: [] as string[], approval: [] as string[] };
+  const calls = { copy: [] as string[][], add: [] as string[], rounds: [] as number[], poll: [] as string[], approval: [] as string[] };
   const next = <T>(list: T[] | undefined, what: string): T => {
     if (!list || list.length === 0) throw new Error(`unexpected ${what}`);
     return list.shift()!;
   };
   const deliverer: Deliverer = {
     copiesFirst: true,
-    add: async (clip, sha) => {
+    add: async (clip, sha, round) => {
       calls.add.push(`${clip.name}:${sha}`);
+      calls.rounds.push(round);
       const a = next(answers.add, "add");
       if (a instanceof Error) throw a;
       return a;
@@ -112,7 +114,12 @@ function deps(answers: { add?: Array<AddOutcome | Error>; poll?: AddOutcome[]; p
 }
 
 const NAME = "20261203T175000Z_mail_macbook";
-const ROW = { key: "a".repeat(64), title: "Mail: Inbox", location: { path: "devbox:/data/screen-library/clips/2026/12/a.mp4" } };
+const ROW = {
+  key: "a".repeat(64),
+  title: "Mail: Inbox",
+  values: { sha256: "a".repeat(64) },
+  location: { path: "devbox:/data/screen-library/clips/2026/12/a.mp4" },
+};
 const exists = (name: string, dir = outbox) => fs.existsSync(path.join(dir, `${name}.mp4`));
 
 describe("the sender", () => {
@@ -188,7 +195,7 @@ describe("the sender", () => {
 
   it("a host job still running is polled on the next pass, and the clip is kept until it answers a row", async () => {
     writeClip(outbox, NAME);
-    const { d, calls } = deps({ add: [{ kind: "running", hostJobId: "job-1" }], poll: [{ kind: "running", hostJobId: "job-1" }, { kind: "added", row: ROW }] });
+    const { d, calls } = deps({ add: [{ kind: "running", hostJobId: "job-1" }], poll: [{ kind: "running", hostJobId: "job-1" }, { kind: "added", row: ROW, duplicate: true }] });
     expect((await sendPass(outbox, d))[0]).toMatchObject({ result: "running", hostJobId: "job-1" });
     expect(exists(NAME)).toBe(true);
     expect((await sendPass(outbox, d))[0].result).toBe("running");
@@ -197,6 +204,22 @@ describe("the sender", () => {
     expect(calls.poll).toEqual(["job-1", "job-1"]);
     expect(calls.add).toHaveLength(1);
     expect(exists(NAME)).toBe(false);
+  });
+
+  it("a host job that fails is not polled forever: the next try is a NEW add round, copied again", async () => {
+    writeClip(outbox, NAME);
+    const { d, calls } = deps({ add: [{ kind: "running", hostJobId: "job-1" }, { kind: "added", row: ROW }] });
+    d.deliverer.poll = async () => {
+      throw new Error("the recipe failed (provider)");
+    };
+    expect((await sendPass(outbox, d))[0].result).toBe("running");
+    expect((await sendPass(outbox, d))[0]).toMatchObject({ result: "retry", error: expect.stringMatching(/recipe failed/) });
+    expect(readSendState(outbox, NAME)).toMatchObject({ stage: "pending", round: 1 });
+    expect(exists(NAME)).toBe(true);
+    clock = new Date(clock.getTime() + 61_000);
+    expect((await sendPass(outbox, d))[0].result).toBe("sent");
+    expect(calls.rounds).toEqual([0, 1]);
+    expect(calls.copy).toHaveLength(2);
   });
 
   it("a proposal waits for the person; approved, the clip is copied again, the door asked again, and the clip goes once it answers a row", async () => {
@@ -236,6 +259,26 @@ describe("the sender", () => {
     const { d } = deps({ add: [classifyAddAnswer({ added: false, reason: "the computer is off" })] });
     expect((await sendPass(outbox, d))[0]).toMatchObject({ result: "refused", reason: "the computer is off" });
     expect(exists(NAME)).toBe(true);
+  });
+
+  it("D7: a row for other bytes, or a row with no sha256, keeps the clip; a duplicate answer for THESE bytes sends it", async () => {
+    writeClip(outbox, NAME);
+    const other = { ...ROW, key: "b".repeat(64), values: { sha256: "b".repeat(64) } };
+    const { d } = deps({
+      add: [
+        { kind: "added", row: other },
+        { kind: "added", row: { title: "no sha" } },
+        classifyAddAnswer({ added: false, row: ROW }),
+      ],
+    });
+    expect((await sendPass(outbox, d))[0]).toMatchObject({ result: "retry", error: expect.stringMatching(/other bytes/) });
+    expect(exists(NAME)).toBe(true);
+    clock = new Date(clock.getTime() + 61_000);
+    expect((await sendPass(outbox, d))[0]).toMatchObject({ result: "retry", error: expect.stringMatching(/does not say its sha256/) });
+    expect(exists(NAME)).toBe(true);
+    clock = new Date(clock.getTime() + 121_000);
+    expect((await sendPass(outbox, d))[0].result).toBe("sent");
+    expect(exists(NAME)).toBe(false);
   });
 
   it("one clip's failure does not stop the next", async () => {
@@ -278,6 +321,7 @@ describe("the door's answers", () => {
     expect(classifyAddAnswer({ added: false, hostJobId: "j" })).toEqual({ kind: "running", hostJobId: "j" });
     expect(classifyAddAnswer({ hostJobId: "j" })).toEqual({ kind: "running", hostJobId: "j" });
     expect(classifyAddAnswer({ added: false, reason: "no" })).toEqual({ kind: "refused", reason: "no" });
+    expect(classifyAddAnswer({ added: false, row: ROW })).toEqual({ kind: "added", row: ROW, duplicate: true });
     expect(classifyAddAnswer({ status: "proposed", proposalId: "p", reviewUrl: "u" })).toEqual({ kind: "proposed", proposalId: "p", reviewUrl: "u" });
     expect(() => classifyAddAnswer({ added: true })).toThrow(/without the row/);
     expect(() => classifyAddAnswer({ status: "proposed" })).toThrow(/proposalId/);
@@ -287,6 +331,42 @@ describe("the door's answers", () => {
 
   it("backs off 1, 2, 4 … minutes, capped at an hour", () => {
     expect([1, 2, 3, 4, 7, 20].map(backoffMinutes)).toEqual([1, 2, 4, 8, 60, 60]);
+  });
+});
+
+describe("unsent clips expire", () => {
+  it("a refused or never-approved clip is deleted N days after it ended; one still retrying, or recent, is kept", async () => {
+    writeClip(outbox, "20261101T100000Z_old_refused", "2026-11-01T10:10:00.000Z");
+    writeClip(outbox, "20261101T110000Z_old_proposed", "2026-11-01T11:10:00.000Z");
+    writeClip(outbox, "20261101T120000Z_old_retrying", "2026-11-01T12:10:00.000Z");
+    writeClip(outbox, "20261202T100000Z_new_refused", "2026-12-02T10:10:00.000Z");
+    const { d } = deps({
+      add: [
+        { kind: "refused", reason: "no" },
+        { kind: "proposed", proposalId: "p" },
+        new Error("HTTP 502"),
+        { kind: "refused", reason: "no" },
+      ],
+    });
+    await sendPass(outbox, d);
+    expect(expireUnsent(outbox, 14, clock).sort()).toEqual(["20261101T100000Z_old_refused", "20261101T110000Z_old_proposed"]);
+    expect(exists("20261101T100000Z_old_refused")).toBe(false);
+    expect(fs.existsSync(path.join(outbox, "20261101T100000Z_old_refused.send.json"))).toBe(false);
+    expect(exists("20261101T120000Z_old_retrying")).toBe(true);
+    expect(exists("20261202T100000Z_new_refused")).toBe(true);
+  });
+});
+
+describe("files stay private", () => {
+  it("the send state and the ledger are readable by this user only", async () => {
+    writeClip(outbox, NAME);
+    const { d } = deps({ add: [new Error("HTTP 502")] });
+    await sendPass(outbox, d);
+    expect((fs.statSync(path.join(outbox, `${NAME}.send.json`)).mode & 0o777).toString(8)).toBe("600");
+    clock = new Date(clock.getTime() + 61_000);
+    const second = deps({ add: [{ kind: "added", row: ROW }] });
+    await sendPass(outbox, second.d);
+    expect((fs.statSync(path.join(root, "sent.jsonl")).mode & 0o777).toString(8)).toBe("600");
   });
 });
 

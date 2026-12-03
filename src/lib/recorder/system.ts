@@ -83,6 +83,8 @@ export function appAgentPlist(appPath: string, logFile: string): string {
     RunAtLoad: true,
     KeepAlive: { SuccessfulExit: false },
     ProcessType: "Interactive",
+    // 077: the app's clips, sidecars and logs are this user's only.
+    Umask: 63,
     StandardOutPath: logFile,
     StandardErrorPath: logFile,
   });
@@ -97,6 +99,7 @@ export function senderAgentPlist(node: string, cliEntry: string, logFile: string
     RunAtLoad: true,
     ProcessType: "Background",
     LowPriorityIO: true,
+    Umask: 63,
     EnvironmentVariables: { PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" },
     StandardOutPath: logFile,
     StandardErrorPath: logFile,
@@ -159,6 +162,104 @@ export async function agentLoaded(label: string): Promise<boolean> {
     if (/Could not find service|not find/i.test((err as Error).message)) return false;
     throw err;
   }
+}
+
+/** The CLI entry a sender plist names (its second program argument), or null. */
+export function plistCliEntry(xmlText: string): string | null {
+  const args = xmlText.split("<key>ProgramArguments</key>")[1]?.split("</array>")[0];
+  if (!args) return null;
+  const strings = [...args.matchAll(/<string>(.*?)<\/string>/g)].map((m) =>
+    m[1]!.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")
+  );
+  return strings[1] ?? null;
+}
+
+/**
+ * The CLI the launchd sender should run: the GLOBAL `synap` (what
+ * `npm i -g` updates), never an npx cache or a checkout that may vanish.
+ * Null when no global `synap` is on PATH.
+ */
+export async function globalCliEntry(): Promise<string | null> {
+  try {
+    const { stdout } = await run("/usr/bin/which", ["synap"], { timeoutMs: 5_000 });
+    const found = stdout.trim();
+    return found ? fs.realpathSync(found) : null;
+  } catch (err) {
+    // `which` exits 1 when nothing is found: that is the one "no global synap" answer.
+    if (/which failed/.test((err as Error).message)) return null;
+    throw err;
+  }
+}
+
+/** True when `pid` is a running Synap Recorder (never signal a pid reused by another program). */
+export async function isRecorderProcess(pid: number | undefined): Promise<boolean> {
+  if (!pid || pid <= 1) return false;
+  try {
+    const { stdout } = await run("/bin/ps", ["-p", String(pid), "-o", "comm="], { timeoutMs: 5_000 });
+    return stdout.trim().endsWith("/SynapRecorder") || stdout.trim() === "SynapRecorder";
+  } catch (err) {
+    // ps exits 1 when the pid does not exist.
+    if (/ps failed/.test((err as Error).message)) return false;
+    throw err;
+  }
+}
+
+// ─── the app's signature ──────────────────────────────────────────────────────
+
+export const RECORDER_BUNDLE_ID = "live.synap.recorder";
+
+/**
+ * The Apple Team ID that signs official recorder builds (Developer ID).
+ * Empty until the founder's certificate is on the release workflow: then
+ * install requires it (or `--team-id`).
+ */
+export const RECORDER_TEAM_ID = "";
+
+export interface SignatureFacts {
+  identifier: string | null;
+  teamId: string | null;
+  adhoc: boolean;
+}
+
+/** Read `codesign -dv --verbose=2` output (it prints to stderr). */
+export function signatureFacts(codesignOutput: string): SignatureFacts {
+  const field = (k: string) => new RegExp(`^${k}=(.*)$`, "m").exec(codesignOutput)?.[1]?.trim() ?? null;
+  const team = field("TeamIdentifier");
+  return {
+    identifier: field("Identifier"),
+    teamId: team && team !== "not set" ? team : null,
+    adhoc: field("Signature") === "adhoc" || /flags=0x[0-9a-f]*\(adhoc/.test(codesignOutput),
+  };
+}
+
+/**
+ * Whether install may put this app on the Mac: the recorder's bundle id; an
+ * ad-hoc build only with `--allow-adhoc`; a Developer ID build only from the
+ * expected team. Returns the refusal, or null.
+ */
+export function signatureRefusal(
+  facts: SignatureFacts,
+  opts: { expectedTeamId?: string; allowAdhoc?: boolean }
+): string | null {
+  if (facts.identifier !== RECORDER_BUNDLE_ID) {
+    return `the app is signed as ${facts.identifier ?? "nothing"}, not ${RECORDER_BUNDLE_ID}`;
+  }
+  if (facts.adhoc || !facts.teamId) {
+    return opts.allowAdhoc
+      ? null
+      : "the app has no Developer ID signature (ad-hoc): pass --allow-adhoc to install it anyway (macOS will ask for Screen Recording again after each update)";
+  }
+  const expected = opts.expectedTeamId || RECORDER_TEAM_ID;
+  if (!expected) return `the app is signed by team ${facts.teamId}, and this CLI does not know the recorder's team yet: pass --team-id <id>`;
+  if (facts.teamId !== expected) return `the app is signed by team ${facts.teamId}, not ${expected}`;
+  return null;
+}
+
+/** codesign's own check of the whole bundle, then its facts. Throws when the signature is broken. */
+export async function verifyAppSignature(appPath: string): Promise<SignatureFacts> {
+  await run("codesign", ["--verify", "--deep", "--strict", appPath], { timeoutMs: 60_000 });
+  const { stdout, stderr } = await run("codesign", ["-dv", "--verbose=2", appPath], { timeoutMs: 60_000 });
+  return signatureFacts(`${stderr}\n${stdout}`);
 }
 
 // ─── the app's release ────────────────────────────────────────────────────────

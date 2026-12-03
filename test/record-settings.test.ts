@@ -10,6 +10,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   DEFAULT_APPS,
+  REMOTE_PATH_RE,
   addApp,
   defaultSettings,
   ensureSettings,
@@ -24,29 +25,33 @@ import {
 const tmpHome = () => fs.mkdtempSync(path.join(os.tmpdir(), "rec-settings-"));
 
 describe("recorder settings", () => {
-  it("an empty file gets the founder's defaults", () => {
+  it("an empty file records nothing and assumes no machine: the founder's choices are defaults, the apps and the library are his to set", () => {
     const s = defaultSettings();
     expect(s.mode).toBe("all");
-    expect(s.segment).toEqual({ idleSeconds: 120, maxMinutes: 10 });
+    expect(s.apps).toEqual([]);
+    expect(s.segment).toEqual({ awaySeconds: 120, maxMinutes: 10 });
     expect(s.video).toEqual({ fps: 30, maxHeight: 1080, codec: "h264" });
     expect(s.audio.mic).toBe(false);
-    expect(s.destination).toEqual({ kind: "library", libraryId: "", sshHost: "devbox", path: "/data/screen-library" });
+    expect(s.destination).toEqual({ kind: "library", libraryId: "", sshHost: "", path: "" });
+    expect(s.podUrl).toBe("");
     expect(s.key).toEqual({ source: "computer" });
+    expect(s.limits).toEqual({ maxOutboxGB: 20, minFreeGB: 5 });
     expect(s.keepLocalDays).toBe(0);
-    expect(s.apps.map((a) => a.bundleId)).toEqual([
+    expect(s.expireUnsentDays).toBe(14);
+    expect(DEFAULT_APPS.map((a) => a.bundleId)).toEqual([
       "com.anthropic.claudefordesktop",
       "live.synap.browser",
       "com.apple.mail",
       "default-browser",
     ]);
-    expect(s.apps.find((a) => a.bundleId === "default-browser")?.windowTitle).toBe("Gmail");
+    expect(DEFAULT_APPS.find((a) => a.bundleId === "default-browser")?.windowTitle).toBe("Gmail");
   });
 
   it("a partial file keeps what it says and fills the rest", () => {
-    const s = parseSettings({ mode: "buffer", bufferMinutes: 15, segment: { idleSeconds: 30 }, video: { codec: "hevc" } });
+    const s = parseSettings({ mode: "buffer", bufferMinutes: 15, segment: { awaySeconds: 30 }, video: { codec: "hevc" }, apps: DEFAULT_APPS });
     expect(s.mode).toBe("buffer");
     expect(s.bufferMinutes).toBe(15);
-    expect(s.segment).toEqual({ idleSeconds: 30, maxMinutes: 10 });
+    expect(s.segment).toEqual({ awaySeconds: 30, maxMinutes: 10 });
     expect(s.video).toEqual({ fps: 30, maxHeight: 1080, codec: "hevc" });
     expect(s.apps).toEqual(DEFAULT_APPS);
   });
@@ -72,6 +77,19 @@ describe("recorder settings", () => {
       sshHost: "me@devbox",
     });
     expect(parseSettings({ destination: { kind: "pod", workspaceId: "ws-1" } }).destination).toEqual({ kind: "pod", workspaceId: "ws-1" });
+    expect(() => parseSettings({ podUrl: "not a url" })).toThrow(/podUrl/);
+  });
+
+  it("a long invalid remote path is refused in linear time (no backtracking)", () => {
+    const evil = "/" + "a/".repeat(5000) + "a$";
+    const started = Date.now();
+    expect(REMOTE_PATH_RE.test(evil)).toBe(false);
+    // 28 letters then a bad character: the old nested quantifier tried ~2^28 splits.
+    expect(REMOTE_PATH_RE.test("/" + "a".repeat(28) + "!")).toBe(false);
+    expect(Date.now() - started).toBeLessThan(200);
+    expect(REMOTE_PATH_RE.test("/data/screen-library")).toBe(true);
+    expect(REMOTE_PATH_RE.test("/data/screen-library/_incoming/")).toBe(true);
+    expect(REMOTE_PATH_RE.test("/")).toBe(true);
   });
 
   it("a key read from a file must name the file", () => {
@@ -81,7 +99,7 @@ describe("recorder settings", () => {
 
   it("config set changes one dotted key, typed, and validates the whole", () => {
     const s = defaultSettings();
-    expect(setSetting(s, "segment.idleSeconds", "60").segment.idleSeconds).toBe(60);
+    expect(setSetting(s, "segment.awaySeconds", "60").segment.awaySeconds).toBe(60);
     expect(setSetting(s, "audio.mic", "true").audio.mic).toBe(true);
     expect(setSetting(s, "video.codec", "hevc").video.codec).toBe("hevc");
     expect(setSetting(s, "destination.libraryId", "lib-1").destination).toMatchObject({ libraryId: "lib-1" });
@@ -92,7 +110,7 @@ describe("recorder settings", () => {
   });
 
   it("apps add replaces the same rule, apps remove says what it removed", () => {
-    let s = defaultSettings();
+    let s = parseSettings({ apps: DEFAULT_APPS });
     s = addApp(s, { bundleId: "com.apple.Notes", name: "Notes" });
     s = addApp(s, { bundleId: "com.apple.Notes", name: "Notes again" });
     expect(s.apps.filter((a) => a.bundleId === "com.apple.Notes")).toEqual([{ bundleId: "com.apple.Notes", name: "Notes again" }]);
