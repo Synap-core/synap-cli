@@ -24,6 +24,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { AddOutcome } from "./library-door.js";
+import { writeFileAtomic } from "../atomic-file.js";
 
 /** A clip's name: what the app writes (`20261203T182011Z_claude_macbook-pro`). No dots, so never `..`. */
 export const CLIP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,200}$/;
@@ -159,10 +160,8 @@ export function readSendState(dir: string, name: string): SendState | null {
 }
 
 function writeSendState(dir: string, state: SendState): void {
-  const file = stateFile(dir, state.name);
-  const tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
-  fs.renameSync(tmp, file);
+  // Atomic (temp file, fsync, rename) and 0600 whatever the file was before.
+  writeFileAtomic(stateFile(dir, state.name), JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
 }
 
 /**
@@ -313,6 +312,7 @@ function finalize(clip: Clip, sha256: string, row: Record<string, unknown>, deps
   };
   fs.mkdirSync(path.dirname(deps.ledgerFile), { recursive: true, mode: 0o700 });
   fs.appendFileSync(deps.ledgerFile, JSON.stringify(line) + "\n", { mode: 0o600 });
+  fs.chmodSync(deps.ledgerFile, 0o600); // the mode above applies only when the file is created
   if (deps.keepLocalDays > 0) {
     fs.mkdirSync(deps.sentDir, { recursive: true, mode: 0o700 });
     fs.renameSync(clip.video, path.join(deps.sentDir, `${clip.name}.mp4`));
