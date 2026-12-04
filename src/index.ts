@@ -835,6 +835,151 @@ Examples:
     await uploadFile(path, opts);
   });
 
+// ─── synap record — Synap Recorder (menu-bar app + sender) ────────────────────
+const record = program
+  .command("record")
+  .description("Record the windows of the apps you chose while one is in front (Synap Recorder, macOS), and send the clips to your screen library")
+  .addHelpText("after", `
+Examples:
+  synap record install                 # download the app, check its signature, allow Screen Recording
+  synap record start                   # record at login, send every minute
+  synap record apps defaults           # Claude, Synap, Mail, Gmail windows
+  synap record apps add Mail
+  synap record apps add default-browser --window Gmail
+  synap record config set destination.sshHost <host>
+  synap record config set destination.path /data/screen-library
+  synap record config set destination.libraryId <id>
+  synap record status
+  `);
+
+record
+  .command("install")
+  .description("Download Synap Recorder into ~/Applications and open it (macOS asks to allow Screen Recording)")
+  .option("--from <zip|url>", "Install this SynapRecorder.zip (e.g. the Recorder workflow's artifact) instead of the newest release")
+  .option("--sha256 <hex>", "The zip's sha256, required with --from")
+  .option("--team-id <id>", "The Apple Team ID a Developer ID build must be signed by")
+  .option("--allow-adhoc", "Install a build with no Developer ID signature (macOS asks for Screen Recording again after each update)")
+  .option("--default-apps", "Record the suggested apps without asking")
+  .option("--no-open", "Do not open the app after installing")
+  .action(async (opts) => {
+    const { recordInstall } = await import("./commands/record.js");
+    await recordInstall(opts);
+  });
+
+record
+  .command("start")
+  .description("Start the recorder at login and the sender every minute (launchd)")
+  .action(async () => {
+    const { recordStart } = await import("./commands/record.js");
+    await recordStart();
+  });
+
+record
+  .command("stop")
+  .description("Stop the recorder (its open clip is finished); the sender keeps emptying the outbox")
+  .option("--all", "Stop the sender too")
+  .action(async (opts) => {
+    const { recordStop } = await import("./commands/record.js");
+    await recordStop(opts);
+  });
+
+record
+  .command("status")
+  .description("What records now, what waits to be sent and why")
+  .option("--json", "Output as JSON")
+  .action(async (opts) => {
+    const { recordStatus } = await import("./commands/record.js");
+    await recordStatus(opts);
+  });
+
+const recordApps = record.command("apps").description("The apps recorded while in front");
+
+recordApps
+  .command("list")
+  .description("List the recorded apps")
+  .option("--json", "Output as JSON")
+  .action(async (opts) => {
+    const { recordAppsList } = await import("./commands/record.js");
+    recordAppsList(opts);
+  });
+
+recordApps
+  .command("add <app>")
+  .description("Record an app, by bundle id, by name (Mail), or default-browser")
+  .option("--window <title>", "Only its windows whose title contains this text (e.g. Gmail)")
+  .option("--name <name>", "The name shown for it")
+  .action(async (app: string, opts) => {
+    const { recordAppsAdd } = await import("./commands/record.js");
+    await recordAppsAdd(app, opts);
+  });
+
+recordApps
+  .command("defaults")
+  .description("Record the suggested apps: Claude, the Synap browser, Mail, and Gmail windows of the default browser")
+  .action(async () => {
+    const { recordAppsDefaults } = await import("./commands/record.js");
+    recordAppsDefaults();
+  });
+
+recordApps
+  .command("remove <app>")
+  .description("Stop recording an app (bundle id or name)")
+  .option("--window <title>", "Only the rule with this window title")
+  .action(async (app: string, opts) => {
+    const { recordAppsRemove } = await import("./commands/record.js");
+    recordAppsRemove(app, opts);
+  });
+
+const recordConfigCmd = record
+  .command("config")
+  .description("Print the recorder's settings (~/.synap/recorder.json)")
+  .option("--json", "Output as JSON only")
+  .option("--path", "Print the settings file's path")
+  .action(async (opts) => {
+    const { recordConfig } = await import("./commands/record.js");
+    recordConfig(opts);
+  });
+
+recordConfigCmd
+  .command("set <key> <value>")
+  .description("Change one setting by its dotted key (mode buffer, segment.awaySeconds 60, video.codec hevc, destination.libraryId <id>)")
+  .action(async (key: string, value: string) => {
+    const { recordConfigSet } = await import("./commands/record.js");
+    recordConfigSet(key, value);
+  });
+
+record
+  .command("keep <minutes>")
+  .description("Buffer mode: keep and send the clips of the last N minutes")
+  .option("--json", "Output as JSON")
+  .action(async (minutes: string, opts) => {
+    const { recordKeep } = await import("./commands/record.js");
+    await recordKeep(minutes, opts);
+  });
+
+record
+  .command("send")
+  .description("One pass over the outbox: copy each clip to the library and index it; the Mac's copy is deleted only once the pod confirms")
+  .option("--retry", "Try again the clips the library refused")
+  .option("--quiet", "Only what changed, timestamped (the launchd sender)")
+  .option("--json", "Output as JSON")
+  .action(async (opts) => {
+    const { recordSend } = await import("./commands/record.js");
+    await recordSend(opts);
+  });
+
+record
+  .command("promote <clip>")
+  .description("Upload a library clip to the pod as a recording (content-asset, kind recording) and mark it promoted")
+  .option("--workspace <id>", "The space to file it in (default: the promoteWorkspaceId setting)")
+  .option("--path <remotePath>", "The clip's path in the library, for a clip not sent from this Mac")
+  .option("--sha <sha256>", "The clip's sha256, with --path")
+  .option("--json", "Output as JSON")
+  .action(async (clip: string, opts) => {
+    const { recordPromote } = await import("./commands/record.js");
+    await recordPromote(clip, opts);
+  });
+
 program
   .command("subscribe")
   .description("Stream pod events as NDJSON (long-poll)")

@@ -32,6 +32,15 @@ export interface Recipe {
   scripts?: Array<{ name: string; sha256: string; source: string }>;
   needs?: { filters?: string[]; encoders?: string[] };
   gotchas: string[];
+  /** `read` or `write` (absent: write), as the pod's manifest schema declares it. */
+  effect?: "read" | "write";
+  /**
+   * `json`: a WRITE recipe whose last step prints a JSON answer the pod reads
+   * (a library's `library-add` prints the row it indexed). Opt-in: without
+   * it a write recipe's stdout never leaves the computer. A read recipe's
+   * stdout is its answer whatever this says.
+   */
+  answer?: "json";
 }
 
 export interface RecipeRunContext {

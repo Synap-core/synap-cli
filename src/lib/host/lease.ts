@@ -29,6 +29,7 @@
  * CLI config it was started with.
  */
 
+import { findRecipe } from "./recipe.js";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -545,8 +546,12 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
             verbFiles = r.files;
             // A READ recipe's answer is what it printed (Libraries P3: the pod
             // waits up to 10 s for it and hands it to the agent that asked).
-            // A write recipe's answer is its files: its stdout is not sent.
-            if (job.spec?.effect === "read") contractOutput = readRecipeOutput(r.stdout);
+            // A WRITE recipe that prints a JSON answer sends it too (a library's
+            // `library-add` prints the row it indexed, which the pod's
+            // `library.add` door confirms to the device: finding af2e24e1);
+            // one that prints nothing, or plain text, answers with its files.
+            const answer = recipeAnswer(job.spec?.effect, answerModeOf(job), r.stdout);
+            if (answer) contractOutput = answer;
             deps.log(`job ${job.id}: ${r.message}`);
           } catch (err) {
             const partial = err as Error & { steps?: FinishStep[]; files?: HostJobFile[] };
@@ -664,6 +669,105 @@ export interface ServeOptions {
 export function readRecipeOutput(stdout: string): { stdout: string; truncated?: true } {
   const kept = capLogEnd(stdout, "head", HOST_VERB_STDOUT_CAP);
   return Buffer.byteLength(stdout, "utf8") > HOST_VERB_STDOUT_CAP ? { stdout: kept, truncated: true } : { stdout: kept };
+}
+
+/**
+ * Whether a write recipe declared a JSON answer (`answer: "json"`): on the
+ * job's spec when the pod forwards it (the way `effect` travels), else on the
+ * recipe in the manifest AS APPROVED that the job carries.
+ */
+export function answerModeOf(job: { spec?: Record<string, unknown>; installation: { manifest?: Record<string, unknown> } }): "json" | undefined {
+  if (job.spec?.answer === "json") return "json";
+  const name = job.spec?.recipe;
+  if (typeof name !== "string") return undefined;
+  const found = findRecipe(job.installation.manifest ?? {}, name);
+  return "error" in found ? undefined : found.answer === "json" ? "json" : undefined;
+}
+
+/**
+ * What a recipe's finish sends as `output`: a read recipe's stdout always; a
+ * write recipe's ONLY when the recipe declares `answer: "json"` and printed a
+ * JSON object or array, masked by shape (`redactJsonAnswer`), capped the same
+ * way. Any other write recipe's stdout stays on the computer: its answer is
+ * its files.
+ */
+export function recipeAnswer(effect: unknown, answerMode: "json" | undefined, stdout: string): { stdout: string; truncated?: true } | undefined {
+  if (effect === "read") return readRecipeOutput(stdout);
+  if (answerMode !== "json") return undefined;
+  const answer = jsonAnswerOf(stdout);
+  return answer === undefined ? undefined : readRecipeOutput(JSON.stringify(redactJsonAnswer(answer)));
+}
+
+function jsonAnswerOf(stdout: string): object | undefined {
+  const text = stdout.trim();
+  if (!text.startsWith("{") && !text.startsWith("[")) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    // Not JSON: plain text a write recipe printed is not its answer.
+    return undefined;
+  }
+  return typeof parsed === "object" && parsed !== null ? parsed : undefined;
+}
+
+/**
+ * The words of a key that name a credential (split on camelCase, `_`, `-`,
+ * `.`): `tokens`, `client_secret`, `apiKey`, `credentials.pass`, `auth`.
+ * NOT a bare `key`: a library row's identity is its `key` (the sha256 of the
+ * clip, search_library's row shape), and masking it would break the door
+ * that reads the answer. A key word only counts next to another word
+ * (`apiKey`, `privateKey`, `ssh_key`, `accessKey`).
+ */
+const SECRET_WORDS = new Set([
+  "token", "tokens", "secret", "secrets", "password", "passwords", "passwd", "pass", "passphrase", "pwd",
+  "auth", "authorization", "authentication", "credential", "credentials", "cookie", "cookies",
+  "session", "sessions", "jwt", "otp", "apikey", "bearer", "signature",
+]);
+
+export function isSecretKey(key: string): boolean {
+  const words = key
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  if (words.some((w) => SECRET_WORDS.has(w))) return true;
+  return words.length > 1 && words.includes("key");
+}
+
+/** Credential shapes inside any string value. */
+const SECRET_VALUES: RegExp[] = [
+  /(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi,
+  /\b(?:sk|hf|ghp|gho|ghs|ghu|ghr)[-_][A-Za-z0-9_-]{12,}/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}/g,
+  /\bglpat-[A-Za-z0-9_-]{16,}/g,
+  /\bnpm_[A-Za-z0-9]{30,}/g,
+  /\bxox[a-z]-[A-Za-z0-9-]{10,}/g,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+];
+
+/**
+ * A write recipe may run a program that prints its own JSON, and only the
+ * computer's KNOWN secrets are masked by value upstream (recipe-run.ts). So a
+ * write answer is masked by shape, inside the parsed JSON (never by rewriting
+ * the text, which would corrupt it): the WHOLE value under a credential-named
+ * key, whatever its type (`{"tokens": ["a"]}`, `{"auth": {"value": "x"}}`),
+ * and a credential shape anywhere in a string. A title that merely says
+ * "Secret" is kept.
+ */
+export function redactJsonAnswer(value: unknown, key = ""): unknown {
+  if (key && isSecretKey(key)) return "[redacted]";
+  if (Array.isArray(value)) return value.map((v) => redactJsonAnswer(v));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, redactJsonAnswer(v, k)]));
+  }
+  if (typeof value === "string") {
+    let out = value;
+    for (const re of SECRET_VALUES) out = out.replace(re, (m, bearer?: string) => (typeof bearer === "string" && /^Bearer/i.test(m) ? `${bearer}[redacted]` : "[redacted]"));
+    return out;
+  }
+  return value;
 }
 
 /** The pause between two long polls the pod held open (never a spin). */

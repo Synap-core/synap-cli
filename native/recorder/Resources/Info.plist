@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>live.synap.recorder</string>
+	<key>CFBundleName</key>
+	<string>Synap Recorder</string>
+	<key>CFBundleDisplayName</key>
+	<string>Synap Recorder</string>
+	<key>CFBundleExecutable</key>
+	<string>SynapRecorder</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>__VERSION__</string>
+	<key>CFBundleVersion</key>
+	<string>__BUILD__</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>Synap Recorder records the windows of the apps you chose, while one of them is in front, so your everyday work becomes footage you can use.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Synap Recorder records your voice with your clips only when you turn the microphone on in its settings.</string>
+</dict>
+</plist>

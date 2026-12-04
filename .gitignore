@@ -12,3 +12,7 @@ skills/
 # Bundled skill templates (the "skills/" rule above is for ~/.claude-style local skills)
 !templates/skills/
 !templates/skills/**
+
+# The recorder app (native/recorder): SwiftPM build output and the bundled .app
+native/recorder/.build/
+native/recorder/build/
