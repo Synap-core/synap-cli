@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import RecorderCore
 
 /// The menu-bar item: a red dot while recording, a hollow one when idle or
 /// paused, a warning sign when Screen Recording is not allowed yet.
@@ -35,7 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let mark: String
         switch phase {
         case .recording: mark = "●"
-        case .needsPermission, .settingsError, .diskFull: mark = "⚠︎"
+        case .needsPermission, .settingsError, .diskFull, .blocked: mark = "⚠︎"
         default: mark = "○"
         }
         let color: NSColor = phase == .recording ? .systemRed : .labelColor
@@ -79,6 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .needsPermission: return "Needs Screen Recording permission"
         case .settingsError: return "Recording nothing: the settings file is not valid"
         case .diskFull: return "Recording nothing: too little room"
+        case .blocked: return "Recording nothing"
         case .screenLocked: return "Screen locked"
         case .idle: return controller.problem == nil ? "Waiting for an app on your list" : "Recording nothing"
         }
@@ -93,9 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func showClips() {
-        let paths = RecorderPaths.current
-        let folder = controller.settings.mode == "buffer" ? paths.buffer : paths.outbox
-        NSWorkspace.shared.open(folder)
+        NSWorkspace.shared.open(controller.clipsFolder)
     }
 
     @objc private func quitFromMenu() { quit() }
@@ -132,7 +132,44 @@ final class Hotkey {
 
 // Files are this user's only (clips, info files, state, logs).
 umask(0o077)
-RecorderPaths.current.ensure()
+
+// Command-line forms, answered before the lock (the login item and the
+// recipes run the same binary):
+//   --version              the version, for the capability's check
+//   list-apps              the apps a person can choose, as JSON (recipe list-apps)
+//   --settings <file>      the capability's settings file (the login item passes
+//                          {tools}/screen-recorder/settings.json)
+//   --root … recipe …      the library recipes: the capability's engine is this
+//                          app on a Mac and screenlib on a library computer
+//                          (one bin, `recorder`, per system); a Mac holds no
+//                          library, so it refuses them in screenlib's JSON shape.
+var arguments = Array(CommandLine.arguments.dropFirst())
+if arguments.first == "--version" {
+    print(recorderVersion)
+    exit(0)
+}
+if arguments.first == "--root" || arguments.first == "recipe" {
+    print(#"{"error": "this Mac holds no screen library: Synap Recorder sends its clips to one, searched on the library's own computer"}"#)
+    exit(2)
+}
+if arguments.first == "list-apps" || arguments.first == "--list-apps" {
+    FileHandle.standardOutput.write(appChoicesJSON(appChoices(installedApps())))
+    FileHandle.standardOutput.write(Data("\n".utf8))
+    exit(0)
+}
+while !arguments.isEmpty {
+    let flag = arguments.removeFirst()
+    if flag == "--settings", let file = arguments.first, file.hasPrefix("/") {
+        arguments.removeFirst()
+        RecorderPaths.current.toolSettingsOverride = URL(fileURLWithPath: file)
+    } else if flag.hasPrefix("-psn_") {
+        // Finder's process serial number, when the app is opened by hand.
+    } else {
+        FileHandle.standardError.write(Data("synap-recorder: unknown argument \(flag)\n".utf8))
+        exit(64)
+    }
+}
+RecorderPaths.current.ensureAppRoot()
 
 // One recorder at a time: a second copy (opened by hand while launchd runs
 // one) quits before it touches anything. The lock lives as long as this
@@ -148,3 +185,22 @@ let appDelegate = AppDelegate()
 application.delegate = appDelegate
 application.setActivationPolicy(.accessory)
 application.run()
+
+/// The apps in /Applications, /Applications/Utilities, /System/Applications
+/// (and its Utilities) and ~/Applications: their bundle id and name.
+func installedApps() -> [(bundleId: String, name: String)] {
+    let fm = FileManager.default
+    let dirs = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities",
+                fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
+    var found: [(bundleId: String, name: String)] = []
+    for dir in dirs {
+        for item in (try? fm.contentsOfDirectory(atPath: dir)) ?? [] where item.hasSuffix(".app") {
+            guard let bundle = Bundle(path: "\(dir)/\(item)"), let id = bundle.bundleIdentifier else { continue }
+            let name = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+                ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
+                ?? String(item.dropLast(4))
+            found.append((id, name))
+        }
+    }
+    return found
+}

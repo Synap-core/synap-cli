@@ -212,3 +212,225 @@ public func slug(_ text: String) -> String {
     let trimmed = out.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
     return trimmed.isEmpty ? "app" : String(trimmed.prefix(40))
 }
+
+// MARK: - The capability's files (Synap's runner contract, synap-cli#136)
+
+/// What the capability's settings file says, mapped to the recorder: the
+/// runner writes `{tools}/screen-recorder/settings.json` as
+/// `{"version": <n>, "values": {<key>: <value>}}` from the settings the person
+/// approved in Synap (the manifest's `settings` block, catalog
+/// `screen-recorder.capability.json`). The recorder only reads it.
+public struct ToolConfig: Equatable {
+    public var settings: RecorderSettings
+    /// Where this Mac keeps its clips (the `storage` folder setting), `~` expanded.
+    public var storage: String
+    /// The id of the library the clips are sent to (the `library` setting), or nil.
+    public var library: String?
+    public var version: Int
+}
+
+/// The capability's key: `{tools}/<key>/` and the login item `live.synap.tool.<key>`.
+public let toolCapabilityKey = "screen-recorder"
+
+/// `~/x` and `{home}/x` → `<home>/x` (the contract's `expandHome`). Anything else is kept as given.
+public func expandHome(_ path: String, home: String) -> String {
+    if path == "~" || path == "{home}" { return home }
+    if path.hasPrefix("~/") { return home + String(path.dropFirst(1)) }
+    if path.hasPrefix("{home}/") { return home + String(path.dropFirst("{home}".count)) }
+    return path
+}
+
+private let uuidPattern = "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+
+extension RecorderSettings {
+    /// The runner's settings file. Fails closed like `parse`: a file that is
+    /// not `{version, values}`, a value of the wrong type or out of range, a
+    /// storage folder that is missing or not absolute is a FAILURE, never the
+    /// defaults. Keys the recorder does not know are ignored (a newer manifest).
+    ///
+    /// values: apps [bundle id | "default-browser"], windowTitles [{app, title}]
+    /// (narrows that app to its windows so titled), storage (folder), library
+    /// (a library id), mode (all | buffer), bufferMinutes, keepFreeGB, fps,
+    /// maxHeight.
+    public static func parseTool(_ data: Data, home: String) -> Result<ToolConfig, SettingsError> {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return .failure(SettingsError("the capability's settings file is not a JSON object"))
+        }
+        guard let v = root["version"] as? NSNumber, CFGetTypeID(v) != CFBooleanGetTypeID(),
+              v.doubleValue == v.doubleValue.rounded(), v.intValue >= 1 else {
+            return .failure(SettingsError("the settings file has no version"))
+        }
+        guard let values = root["values"] as? [String: Any] else {
+            return .failure(SettingsError("the settings file has no values"))
+        }
+        var s = RecorderSettings()
+        do {
+            guard let rawStorage = values["storage"] as? String, !rawStorage.isEmpty else {
+                throw SettingsError("no storage folder is set")
+            }
+            let storage = expandHome(rawStorage, home: home)
+            guard storage.hasPrefix("/"), !storage.split(separator: "/").contains("..") else {
+                throw SettingsError("the storage folder must be a full path (\(rawStorage))")
+            }
+            var library: String?
+            if let l = values["library"], !(l is NSNull) {
+                guard let id = l as? String else { throw SettingsError("library must be a library id") }
+                let trimmed = id.trimmingCharacters(in: .whitespaces)
+                if !trimmed.isEmpty {
+                    guard trimmed.range(of: uuidPattern, options: .regularExpression) != nil else {
+                        throw SettingsError("library must be a library id (a UUID), not \(trimmed.prefix(60))")
+                    }
+                    library = trimmed.lowercased()
+                }
+            }
+            if let m = values["mode"] {
+                guard let mode = m as? String, mode == "all" || mode == "buffer" else { throw SettingsError("mode must be all or buffer") }
+                s.mode = mode
+            }
+            if let x = try number(values["bufferMinutes"], "bufferMinutes", 1...1440) { s.bufferMinutes = x }
+            if let x = try number(values["keepFreeGB"], "keepFreeGB", 0...10_000) { s.minFreeGB = x }
+            if let x = try number(values["fps"], "fps", 1...60) { s.fps = Int(x) }
+            if let x = try number(values["maxHeight"], "maxHeight", 240...4320) { s.maxHeight = Int(x) }
+            var titles: [(app: String, title: String)] = []
+            if let w = values["windowTitles"], !(w is NSNull) {
+                guard let list = w as? [[String: Any]] else { throw SettingsError("windowTitles must be a list of {app, title}") }
+                for item in list {
+                    guard let app = item["app"] as? String, !app.isEmpty,
+                          let title = item["title"] as? String, !title.isEmpty else {
+                        throw SettingsError("each windowTitles item needs an app and a title")
+                    }
+                    titles.append((app, title))
+                }
+            }
+            if let a = values["apps"], !(a is NSNull) {
+                guard let ids = a as? [String] else { throw SettingsError("apps must be a list of app ids") }
+                var rules: [AppRule] = []
+                for id in ids where !id.isEmpty {
+                    let narrowed = titles.filter { $0.app == id }
+                    if narrowed.isEmpty {
+                        rules.append(AppRule(bundleId: id))
+                    } else {
+                        // An app with window titles records ONLY its windows so titled.
+                        rules += narrowed.map { AppRule(bundleId: id, windowTitle: $0.title) }
+                    }
+                }
+                s.apps = rules
+            }
+            return .success(ToolConfig(settings: s, storage: storage, library: library, version: v.intValue))
+        } catch let error as SettingsError {
+            return .failure(error)
+        } catch {
+            return .failure(SettingsError("\(error)"))
+        }
+    }
+}
+
+/// The three states the runner reads (`TOOL_STATES`).
+public enum ToolState: String {
+    case running, paused, stopped
+}
+
+/// What keeps the recorder from recording, as the menu and Synap say it.
+public struct RecorderConditions: Equatable {
+    public var settingsProblem: String?
+    public var storageProblem: String?
+    public var permissionMissing = false
+    public var noApps = false
+    /// Only for a capability install: its settings name no library to send to.
+    public var noLibrary = false
+    public var diskProblem: String?
+    public var userPaused = false
+
+    public init() {}
+}
+
+/// The state Synap shows for the recorder, and why. First match wins: a
+/// broken setup before a person's pause (a paused recorder with no storage
+/// would otherwise read "paused" while nothing could record anyway).
+public func toolState(_ c: RecorderConditions) -> (state: ToolState, reason: String?) {
+    if let p = c.settingsProblem { return (.stopped, "settings: \(p)") }
+    if let p = c.storageProblem { return (.stopped, p) }
+    if c.permissionMissing {
+        return (.stopped, "Screen Recording not allowed: System Settings › Privacy & Security › Screen Recording, turn Synap Recorder on, then reopen it")
+    }
+    if c.noApps { return (.stopped, "no app chosen to record: choose apps in this tool's settings in Synap") }
+    if c.noLibrary { return (.stopped, "no destination library: choose one in this tool's settings in Synap") }
+    if let p = c.diskProblem { return (.stopped, p) }
+    if c.userPaused { return (.paused, "paused by you (menu or ⌃⌥⌘P)") }
+    return (.running, nil)
+}
+
+/// The contract's cap on `reason` (`TOOL_STATE_REASON_MAX`, UTF-16 units as the runner counts them).
+public let toolStateReasonMax = 300
+
+/// One line a person reads: control characters (newlines, tabs) become
+/// spaces, runs of spaces one, and it is cut to `toolStateReasonMax` with "…".
+public func oneLineReason(_ text: String) -> String {
+    var out = ""
+    var lastSpace = false
+    for scalar in text.unicodeScalars {
+        let isControl = scalar.value < 0x20 || scalar.value == 0x7f || (0x80...0x9f).contains(scalar.value)
+        if isControl || scalar == " " {
+            if !lastSpace && !out.isEmpty { out.append(" ") }
+            lastSpace = true
+        } else {
+            out.unicodeScalars.append(scalar)
+            lastSpace = false
+        }
+    }
+    out = out.trimmingCharacters(in: .whitespaces)
+    if out.utf16.count <= toolStateReasonMax { return out }
+    var cut = ""
+    for ch in out {
+        if cut.utf16.count + String(ch).utf16.count > toolStateReasonMax - 1 { break }
+        cut.append(ch)
+    }
+    return cut + "…"
+}
+
+/// `state.json` as the runner reads it: `{"state", "reason"?, "since"?}`,
+/// one small object (far under the 16 KB the runner accepts), `since` an ISO
+/// 8601 date-time in UTC with a Z.
+public func toolStateJSON(state: ToolState, reason: String?, since: Date) -> Data {
+    let iso = ISO8601DateFormatter()
+    iso.timeZone = TimeZone(identifier: "UTC")
+    iso.formatOptions = [.withInternetDateTime]
+    var obj: [String: Any] = ["state": state.rawValue, "since": iso.string(from: since)]
+    if let reason {
+        let line = oneLineReason(reason)
+        if !line.isEmpty { obj["reason"] = line }
+    }
+    return (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])) ?? Data("{\"state\":\"\(state.rawValue)\"}".utf8)
+}
+
+/// One app a person can choose (the `list-apps` recipe): `{value, label}`.
+public struct AppChoice: Equatable {
+    public var value: String
+    public var label: String
+    public init(value: String, label: String) {
+        self.value = value
+        self.label = label
+    }
+}
+
+/// The `list-apps` answer: the default browser first, then each installed
+/// app once (by bundle id), by name. A value the settings would refuse
+/// (empty, over 200 characters, a control character) is left out.
+public func appChoices(_ found: [(bundleId: String, name: String)]) -> [AppChoice] {
+    let ok: (String) -> Bool = { s in
+        !s.isEmpty && s.utf16.count <= 200 && !s.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7f }
+    }
+    var seen = Set<String>()
+    var apps: [AppChoice] = []
+    for (id, name) in found where ok(id) && !seen.contains(id) {
+        seen.insert(id)
+        apps.append(AppChoice(value: id, label: ok(name) ? name : id))
+    }
+    apps.sort { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
+    return [AppChoice(value: "default-browser", label: "Your default browser")] + apps.filter { $0.value != "default-browser" }
+}
+
+public func appChoicesJSON(_ choices: [AppChoice]) -> Data {
+    let list = choices.map { ["value": $0.value, "label": $0.label] }
+    return (try? JSONSerialization.data(withJSONObject: list, options: [.sortedKeys])) ?? Data("[]".utf8)
+}
