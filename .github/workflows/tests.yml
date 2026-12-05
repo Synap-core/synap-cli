@@ -63,7 +63,7 @@ jobs:
         working-directory: synap-cli
         run: |
           NEG="$RUNNER_TEMP/screenlib-neg"
-          rm -rf "$NEG" && mkdir -p "$NEG" && cp native/screenlib/* "$NEG/"
+          rm -rf "$NEG" && mkdir -p "$NEG" && cp native/screenlib/screenlib native/screenlib/test_screenlib.py "$NEG/"
           python3 - "$NEG/screenlib" <<'PY'
           import sys
           path = sys.argv[1]

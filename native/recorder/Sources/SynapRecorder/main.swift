@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import RecorderCore
 
 /// The menu-bar item: a red dot while recording, a hollow one when idle or
 /// paused, a warning sign when Screen Recording is not allowed yet.
