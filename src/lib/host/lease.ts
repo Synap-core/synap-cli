@@ -50,7 +50,20 @@ import {
   type ProviderPlan,
 } from "./provider-ops.js";
 import { readComputerManifest } from "./tool.js";
-import { defaultContext, envWithPrerequisites, installTool, removeTool, verifyTool, type RunContext } from "./tool-run.js";
+import { defaultContext, envWithPrerequisites, installTool, removeTool, runProcess, verifyTool, type RunContext } from "./tool-run.js";
+import {
+  applyToolSetup,
+  hasToolSetup,
+  planToolSetup,
+  readToolState,
+  removeToolFiles,
+  stateFileOf,
+  stopToolLoginItem,
+  verifyToolSetup,
+  type ToolSetupContext,
+  type ToolSetupInput,
+  type ToolSetupPlan,
+} from "./tool-setup.js";
 import { runRecipe, type RecipeRunDeps } from "./recipe-run.js";
 import {
   fitFinishBody,
@@ -67,6 +80,7 @@ import {
   type HostHub,
   type HostJobFile,
   type HostLog,
+  type HostToolState,
   type LeasedHostJob,
   type ToolCheck,
 } from "./wire.js";
@@ -345,6 +359,8 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
   };
 
   let toolCheck: ToolCheck | undefined;
+  /** What the tool says about itself (`state.json`), for the finish. */
+  let toolState: HostToolState | undefined;
   /** A hosted verb's outputs, uploaded (or why not): the finish carries them. */
   let verbFiles: HostJobFile[] | undefined;
   const kind = installationKind(job);
@@ -361,13 +377,56 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
           return { ...m, version: job.installation.capabilityVersion ?? m.version };
         });
         const tctx: RunContext = deps.toolContext?.() ?? defaultContext({ interactive: false, say: (l) => deps.log(`job ${job.id}: ${l}`) });
+        // Its settings, folders and login item (tool-setup.ts), read and filled
+        // BEFORE anything runs: a refusal there changes nothing on this computer.
+        const setupInput: ToolSetupInput = {
+          capabilityKey: job.installation.capabilityKey,
+          manifest: job.installation.manifest ?? {},
+          ...(job.installation.settings !== undefined ? { settings: job.installation.settings } : {}),
+          ...(job.installation.settingsVersion !== undefined ? { settingsVersion: job.installation.settingsVersion } : {}),
+        };
+        const setupCtx: ToolSetupContext = { os: tctx.os, values: tctx.values, run: tctx.run ?? runProcess, ...(tctx.uid !== undefined ? { uid: tctx.uid } : {}) };
+        let setup: ToolSetupPlan | null = null;
+        if (job.kind !== "remove" && hasToolSetup(setupInput.manifest)) {
+          setup = await step("check the settings and the login item", async () => planToolSetup(setupInput, setupCtx));
+        }
         await goRunning();
+        const toolStarted = Date.now();
+        if (job.kind === "remove") {
+          // The login item stops before its program is removed.
+          try {
+            await stopToolLoginItem(setupInput, setupCtx, steps);
+          } catch (err) {
+            throw new StepFailure((err as Error).message);
+          }
+        }
         const r =
           job.kind === "remove" ? await removeTool(read, tctx) : job.kind === "verify" ? await verifyTool(read, tctx) : await installTool(read, tctx);
         assertHeld();
         steps.push(...r.steps);
         toolCheck = r.check;
         deps.log(`job ${job.id}: ${r.message}`);
+        let setupProblem: string | null = null;
+        // A state written before the (new) program was started is not its word.
+        let stateSince = toolStarted;
+        if (r.status === "installed" || r.status === "drifted") {
+          if (setup?.loginItem && job.kind !== "verify") stateSince = Date.now();
+          try {
+            if (setup && job.kind === "verify") setupProblem = await verifyToolSetup(setup, setupCtx, steps);
+            else if (setup) await applyToolSetup(setup, setupCtx, steps);
+          } catch (err) {
+            setupProblem = (err as Error).message;
+          }
+          assertHeld();
+        }
+        if (r.status === "removed" && tctx.values.tools) removeToolFiles(setupInput, setupCtx, steps);
+        // What the tool says about itself: on a verify whatever it last wrote;
+        // after an install or an update only what the NEW program wrote; never on a remove.
+        if (job.kind !== "remove" && tctx.values.tools) {
+          const said = readToolState(stateFileOf(tctx.values, job.installation.capabilityKey), job.kind === "verify" ? undefined : stateSince);
+          if (said.problem) deps.log(`job ${job.id}: ${said.problem}`);
+          toolState = said.state;
+        }
         // Drift (a working tool outside the manifest's range) is the pod's to derive from the version reported.
         if (r.status !== "installed" && r.status !== "drifted" && r.status !== "removed") {
           // The finish says why in the step that failed (a check that "failed" has no detail of its own).
@@ -375,6 +434,7 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
           if (failed && !failed.detail) failed.detail = r.message.slice(0, 1000);
           throw new StepFailure(r.message);
         }
+        if (setupProblem) throw new StepFailure(`${read.name} works, but ${setupProblem}`);
       } else
       switch (job.kind) {
         case "verify": {
@@ -612,6 +672,7 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
     ...(contractOutput ? { output: contractOutput } : {}),
     ...(cleanedUp.length ? { cleanedUp } : {}),
     ...(toolCheck ?? {}),
+    ...(toolState ? { toolState } : {}),
     ...(verbFiles?.length ? { files: verbFiles } : {}),
   });
   try {

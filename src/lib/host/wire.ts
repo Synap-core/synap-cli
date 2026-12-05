@@ -103,6 +103,17 @@ export interface LeasedHostJob {
     manifest: Record<string, unknown>;
     /** Service id → image digest, as consented. */
     digests: Record<string, string>;
+    /**
+     * The installation's settings AS APPROVED, read at the lease with the
+     * manifest they were checked against (backend#1592). `{}` when it declares
+     * none. Absent from an older pod. The runner writes
+     * `{ version: settingsVersion, values: settings }` to
+     * `{tools}/<capabilityKey>/settings.json` and fills `{setting:<key>}` from
+     * them (`tool-setup.ts`).
+     */
+    settings?: Record<string, unknown>;
+    /** `manifest.settings.version` (1 when unstated); null when it declares no settings. */
+    settingsVersion?: number | null;
   };
   bindingId: string | null;
   skillId: string | null;
@@ -192,11 +203,32 @@ export interface ToolCheck {
   } | null;
 }
 
+/**
+ * What a running tool says about ITSELF (backend#1592, `HostToolStateSchema`):
+ * running, paused (by the person: nothing is wrong) or stopped (it needs the
+ * person; `reason` says why). Read from the file the tool keeps,
+ * `{tools}/<capabilityKey>/state.json` (`readToolState`), and sent with a
+ * verify and every lifecycle finish but a remove's.
+ */
+export const TOOL_STATES = ["running", "paused", "stopped"] as const;
+export type ToolState = (typeof TOOL_STATES)[number];
+/** Mirrors `TOOL_STATE_REASON_MAX`. */
+export const TOOL_STATE_REASON_MAX = 300;
+
+export interface HostToolState {
+  state: ToolState;
+  reason?: string;
+  /** When it entered this state: an ISO 8601 date-time with an offset. */
+  since?: string;
+}
+
 export interface ReportBody extends Partial<ToolCheck> {
   leaseId: string;
   health?: HealthReport;
   /** Sent only after a heartbeat answered `logsRequested`; masked. */
   log?: HostLog;
+  /** The tool's own state (`TOOL_STATES`), when it keeps one. */
+  toolState?: HostToolState;
 }
 
 export interface FinishStep {
@@ -220,6 +252,11 @@ export interface FinishBody extends Partial<ToolCheck> {
   cleanedUp?: string[];
   /** A hosted verb's outputs, each uploaded first (`HostHub.upload`). */
   files?: HostJobFile[];
+  /**
+   * The tool's own state, when it keeps one. A lifecycle finish (install,
+   * update, remove) without it clears the state the pod kept.
+   */
+  toolState?: HostToolState;
 }
 
 /** 404 / 409: the pod no longer holds this lease for us. Stop, clean up, never report or finish. */

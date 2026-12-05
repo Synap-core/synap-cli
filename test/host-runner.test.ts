@@ -1051,3 +1051,215 @@ describe("serveHost: one runner per computer, and a closed door said once", () =
     }
   });
 });
+
+// ── a tool's settings, login item and state (backend#1592) ───────────────────
+
+describe("runJob: a tool's settings, login item and state", () => {
+  const REC_INST = "3c3c3c3c-4d4d-4e4e-8f8f-606060606060";
+  /** The recorder as backend#1592's fixture declares it, with a brew step instead of its download. */
+  const recorderSpec = () => ({
+    key: "screen-recorder",
+    name: "Synap Recorder",
+    licence: "LicenseRef-Synap",
+    placement: { runsOn: ["computer"], platforms: [{ os: "darwin" }] },
+    install: { darwin: { steps: [{ kind: "brew", package: "synap-recorder" }], bins: { recorder: "{tools}/recorder/SynapRecorder" } } },
+    verify: { darwin: { command: ["recorder", "--version"], expect: { stdoutMatches: "^SynapRecorder (\\S+)" }, captureVersion: 1 } },
+    uninstall: { darwin: { steps: [{ kind: "brew", package: "synap-recorder" }] } },
+    permissions: { filesystem: [{ path: "{setting:storage}", access: "rw" }], devices: ["screen"] },
+    loginItem: { darwin: { program: "recorder", args: ["--spool", "{setting:storage}", "--mode", "{setting:mode}"] } },
+    settings: {
+      version: 2,
+      fields: [
+        { key: "storage", label: "Storage folder", type: "folder", required: true },
+        { key: "mode", label: "Mode", type: "choice", options: [{ value: "all" }, { value: "buffer" }], default: "all" },
+      ],
+    },
+  });
+  const recJob = (kind: LeasedHostJob["kind"], settings: Record<string, unknown> = { storage: "~/Rec" }): LeasedHostJob => {
+    const base = job({ kind });
+    return {
+      ...base,
+      installation: {
+        id: REC_INST,
+        kind: "tool",
+        capabilityKey: "screen-recorder",
+        capabilityVersion: "0.1.0",
+        upstreamVersion: null,
+        manifest: recorderSpec(),
+        digests: {},
+        settings,
+        settingsVersion: 2,
+      },
+    };
+  };
+
+  const label = "live.synap.tool.screen-recorder";
+  const plistFile = () => path.join(root, "Library", "LaunchAgents", `${label}.plist`);
+  const stateFile = () => path.join(root, "screen-recorder", "state.json");
+  const settingsFile = () => path.join(root, "screen-recorder", "settings.json");
+
+  /**
+   * The tool context of host-runner's tool tests, with a launchctl that keeps
+   * what is loaded; `onBootstrap` is the program starting (it may write its state).
+   */
+  function recCtx(opts: { version?: ProcessResult; loaded?: boolean; onBootstrap?: () => void } = {}) {
+    let loaded = opts.loaded ?? false;
+    const t = toolCtx({});
+    const bin = path.join(root, "recorder", "SynapRecorder");
+    fs.mkdirSync(path.dirname(bin), { recursive: true });
+    fs.writeFileSync(bin, "#!/bin/sh\n", { mode: 0o755 });
+    const answer = async (argv: string[]): Promise<ProcessResult> => {
+      t.ran.push(argv);
+      if (argv[0] === "launchctl") {
+        if (argv[1] === "print") return loaded ? { exitCode: 0, stdout: "state = running", stderr: "" } : { exitCode: 113, stdout: "", stderr: "Could not find service" };
+        if (argv[1] === "bootstrap") {
+          loaded = true;
+          opts.onBootstrap?.();
+        }
+        if (argv[1] === "bootout") loaded = false;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (argv[0] === bin) return opts.version ?? { exitCode: 0, stdout: "SynapRecorder 1.2.0", stderr: "" };
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+    t.ctx.run = answer;
+    t.ctx.uid = 501;
+    return t;
+  }
+  const writeState = (body: Record<string, unknown>) => {
+    fs.mkdirSync(path.dirname(stateFile()), { recursive: true });
+    fs.writeFileSync(stateFile(), JSON.stringify(body));
+  };
+
+  it("install: the folder, then settings.json, then the login item loaded; the finish carries the state the new program wrote", async () => {
+    const calls = newCalls();
+    const { ctx: tctx, ran } = recCtx({ onBootstrap: () => writeState({ state: "running", since: "2026-12-05T01:00:00Z" }) });
+    const out = await runJob(recJob("install"), deps(calls, fakeRuntime(calls), fakeHub(calls), { toolContext: () => tctx }));
+    expect(out?.status).toBe("done");
+    expect(ran.map((a) => a.slice(0, 2).join(" "))).toEqual([
+      "brew install",
+      `${path.join(root, "recorder", "SynapRecorder")} --version`,
+      `launchctl print`,
+      `launchctl bootstrap`,
+    ]);
+    expect(ran[3]).toEqual(["launchctl", "bootstrap", "gui/501", plistFile()]);
+    expect(JSON.parse(fs.readFileSync(settingsFile(), "utf8"))).toEqual({ version: 2, values: { storage: "~/Rec" } });
+    expect(fs.statSync(path.join(root, "Rec")).isDirectory()).toBe(true);
+    expect(fs.readFileSync(plistFile(), "utf8")).toContain(`<string>${path.join(root, "Rec")}</string>`);
+    const f = calls.finishes[0]!;
+    expect(f.steps?.map((s) => s.name)).toEqual([
+      "check the approved manifest",
+      "check the settings and the login item",
+      "Homebrew: install synap-recorder",
+      expect.stringMatching(/^check: /),
+      "folder: storage",
+      "settings: write settings.json",
+      `login item ${label}`,
+    ]);
+    expect(f.steps?.find((s) => s.name === "folder: storage")?.detail).toMatch(/\/Rec: created, writable, /);
+    expect(f.toolState).toEqual({ state: "running", since: "2026-12-05T01:00:00Z" });
+  });
+
+  it("install: a state file left from before the program was (re)started is not sent (the finish clears the pod's)", async () => {
+    writeState({ state: "stopped", reason: "only 2.8 GB free" });
+    fs.utimesSync(stateFile(), new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
+    const calls = newCalls();
+    const { ctx: tctx } = recCtx();
+    await runJob(recJob("install"), deps(calls, fakeRuntime(calls), fakeHub(calls), { toolContext: () => tctx }));
+    expect(calls.finishes[0]).not.toHaveProperty("toolState");
+  });
+
+  it("update: the plist is rewritten and reloaded (bootout, then bootstrap)", async () => {
+    const calls = newCalls();
+    const first = recCtx();
+    await runJob(recJob("install"), deps(calls, fakeRuntime(calls), fakeHub(calls), { toolContext: () => first.ctx }));
+    const { ctx: tctx, ran } = recCtx({ loaded: true });
+    const out = await runJob(recJob("update", { storage: "~/Rec2", mode: "buffer" }), deps(calls, fakeRuntime(calls), fakeHub(calls), { toolContext: () => tctx }));
+    expect(out?.status).toBe("done");
+    expect(ran.filter((a) => a[0] === "launchctl").map((a) => a[1])).toEqual(["print", "bootout", "print", "bootstrap"]);
+    expect(fs.readFileSync(plistFile(), "utf8")).toContain("<string>buffer</string>");
+    expect(JSON.parse(fs.readFileSync(settingsFile(), "utf8")).values).toEqual({ storage: "~/Rec2", mode: "buffer" });
+  });
+
+  it("verify: settings.json written again, the login item checked loaded, the tool's last state sent whatever its age", async () => {
+    const calls = newCalls();
+    const first = recCtx();
+    await runJob(recJob("install"), deps(calls, fakeRuntime(calls), fakeHub(calls), { toolContext: () => first.ctx }));
+    fs.rmSync(settingsFile());
+    writeState({ state: "stopped", reason: "only 2.8 GB free", since: "2026-12-04T20:00:00+01:00" });
+    fs.utimesSync(stateFile(), new Date(Date.now() - 86_400_000), new Date(Date.now() - 86_400_000));
+    const ok = recCtx({ loaded: true });
+    const calls2 = newCalls();
+    const out = await runJob(recJob("verify"), deps(calls2, fakeRuntime(calls2), fakeHub(calls2), { toolContext: () => ok.ctx }));
+    expect(out?.status).toBe("done");
+    expect(fs.existsSync(settingsFile())).toBe(true);
+    expect(ok.ran.filter((a) => a[0] === "launchctl").map((a) => a[1])).toEqual(["print"]);
+    expect(calls2.finishes[0]!.steps).toContainEqual(expect.objectContaining({ name: `login item ${label}: loaded`, ok: true }));
+    expect(calls2.finishes[0]!.toolState).toEqual({ state: "stopped", reason: "only 2.8 GB free", since: "2026-12-04T20:00:00+01:00" });
+  });
+
+  it("verify: a login item that is not loaded fails the job and says it will not start at sign-in (never reloaded by a verify)", async () => {
+    const calls = newCalls();
+    const first = recCtx();
+    await runJob(recJob("install"), deps(calls, fakeRuntime(calls), fakeHub(calls), { toolContext: () => first.ctx }));
+    const gone = recCtx({ loaded: false });
+    const calls2 = newCalls();
+    const out = await runJob(recJob("verify"), deps(calls2, fakeRuntime(calls2), fakeHub(calls2), { toolContext: () => gone.ctx }));
+    expect(out?.status).toBe("failed");
+    expect(out?.verify?.ok).toBe(true);
+    expect(out?.steps?.find((s) => !s.ok)).toMatchObject({ name: `login item ${label}: not loaded` });
+    expect(gone.ran.some((a) => a[1] === "bootstrap")).toBe(false);
+  });
+
+  it("remove: the login item stops BEFORE the uninstall steps; its plist, settings.json and state.json go; no state is sent", async () => {
+    const calls = newCalls();
+    const first = recCtx();
+    await runJob(recJob("install"), deps(calls, fakeRuntime(calls), fakeHub(calls), { toolContext: () => first.ctx }));
+    writeState({ state: "running" });
+    const { ctx: tctx, ran } = recCtx({ loaded: true, version: { exitCode: null, stdout: "", stderr: "", error: "not installed" } });
+    const calls2 = newCalls();
+    const out = await runJob(recJob("remove"), deps(calls2, fakeRuntime(calls2), fakeHub(calls2), { toolContext: () => tctx }));
+    expect(out?.status).toBe("done");
+    const bootout = ran.findIndex((a) => a[1] === "bootout");
+    const uninstall = ran.findIndex((a) => a[0] === "brew");
+    expect(bootout).toBeGreaterThanOrEqual(0);
+    expect(bootout).toBeLessThan(uninstall);
+    for (const f of [plistFile(), settingsFile(), stateFile()]) expect(fs.existsSync(f)).toBe(false);
+    expect(calls2.finishes[0]).not.toHaveProperty("toolState");
+  });
+
+  it("a LaunchAgent at the name that Synap did not write: refused before anything runs, left as it is", async () => {
+    fs.mkdirSync(path.dirname(plistFile()), { recursive: true });
+    const theirs = `<plist><dict><key>Label</key><string>${label}</string></dict></plist>`;
+    fs.writeFileSync(plistFile(), theirs);
+    for (const kind of ["install", "remove"] as const) {
+      const calls = newCalls();
+      const { ctx: tctx, ran } = recCtx();
+      const out = await runJob(recJob(kind), deps(calls, fakeRuntime(calls), fakeHub(calls), { toolContext: () => tctx }));
+      expect(out?.status).toBe("failed");
+      expect(ran).toEqual([]);
+      expect(out?.steps?.find((s) => !s.ok)?.detail).toMatch(/was not written by Synap/);
+      expect(fs.readFileSync(plistFile(), "utf8")).toBe(theirs);
+    }
+  });
+
+  it("a setting that would open a second line or read as an option: refused before anything runs", async () => {
+    for (const settings of [{ storage: "/x\nKeepAlive" }, { storage: "/x", mode: "--evil" }]) {
+      const calls = newCalls();
+      const { ctx: tctx, ran } = recCtx();
+      const out = await runJob(recJob("install", settings), deps(calls, fakeRuntime(calls), fakeHub(calls), { toolContext: () => tctx }));
+      expect(out?.status).toBe("failed");
+      expect(ran).toEqual([]);
+      expect(calls.order).not.toContain("heartbeat:running");
+      expect(fs.existsSync(plistFile())).toBe(false);
+    }
+  });
+
+  it("a tool with no settings and no login item: nothing more than before (no step, no file, no launchctl)", async () => {
+    const calls = newCalls();
+    const { ctx: tctx, ran } = toolCtx({ ffmpeg: FF_OK });
+    await runJob(toolJob(), deps(calls, fakeRuntime(calls), fakeHub(calls), { toolContext: () => tctx }));
+    expect(ran.some((a) => a[0] === "launchctl" || a[0] === "systemctl")).toBe(false);
+    expect(fs.existsSync(path.join(root, "media-ffmpeg"))).toBe(false);
+  });
+});

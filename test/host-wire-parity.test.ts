@@ -24,7 +24,11 @@ import {
   HOST_STEP_NAME_MAX,
   HOST_STEPS_MAX,
   HOST_VERB_MAX_FILES,
+  TOOL_STATE_REASON_MAX,
+  TOOL_STATES,
   type HostJobFile,
+  type HostToolState,
+  type LeasedHostJob,
 } from "../src/lib/host/wire.js";
 
 const source =
@@ -95,5 +99,33 @@ describe.skipIf(!present)("host-job wire mirror = @synap-core/types/host-jobs", 
     expect(text).toMatch(new RegExp(`HOST_VERB_MAX_FILES = ${HOST_VERB_MAX_FILES};`));
     const upload = /HostJobUploadBodySchema = z\.object\(\{([\s\S]*?)\n\}\);/.exec(text)?.[1] ?? "";
     for (const k of ["leaseId", "filename", "mimeType", "size"]) expect(upload, `upload body has no "${k}"`).toMatch(new RegExp(`\\b${k}:`));
+  });
+
+  // backend#1592: a tool's settings on the lease, its own state on a report and a finish.
+  const tool1592 = /HostToolStateSchema/.test(text);
+  if (present && !tool1592) console.warn("host-wire parity: the backend's host-jobs has no toolState / settings yet (backend#1592 not on main): those cases skipped");
+
+  it.skipIf(!tool1592)("a tool's state: the states, the reason cap, an ISO since with an offset, sent on report AND finish", () => {
+    expect(list(text, /TOOL_STATES = \[([^\]]+)\]/)).toEqual([...TOOL_STATES]);
+    expect(text).toMatch(new RegExp(`TOOL_STATE_REASON_MAX = ${TOOL_STATE_REASON_MAX};`));
+    const schema = /HostToolStateSchema = z\s*\.object\(\{([\s\S]*?)\n {2}\}\)/.exec(text)?.[1] ?? "";
+    expect(schema, "HostToolStateSchema not found").not.toBe("");
+    const sent: Required<HostToolState> = { state: "stopped", reason: "r", since: "2026-12-05T01:00:00Z" };
+    for (const k of Object.keys(sent)) expect(schema, `HostToolStateSchema has no "${k}"`).toMatch(new RegExp(`\\b${k}:`));
+    expect(schema).toMatch(/since: z\.string\(\)\.max\(64\)\.datetime\(\{ offset: true \}\)/);
+    // ObservedFields is spread into both the report and the finish body.
+    const observed = /const ObservedFields = \{([\s\S]*?)\n\};/.exec(text)?.[1] ?? "";
+    expect(observed).toMatch(/toolState: HostToolStateSchema\.optional\(\)/);
+    for (const body of ["HostJobReportBodySchema", "HostJobFinishBodySchema"])
+      expect(text, `${body} does not spread ObservedFields`).toMatch(new RegExp(`${body} = z\\s*\\.object\\(\\{\\s*leaseId[\\s\\S]*?\\.\\.\\.ObservedFields`));
+  });
+
+  it.skipIf(!tool1592)("the lease's installation carries settings and settingsVersion, the shapes the runner reads", () => {
+    const leased = /export interface LeasedHostJob \{([\s\S]*?)\n\}/.exec(text)?.[1] ?? "";
+    expect(leased, "LeasedHostJob not found").not.toBe("");
+    expect(leased).toMatch(/settings: Record<string, unknown>;/);
+    expect(leased).toMatch(/settingsVersion: number \| null;/);
+    const inst: Pick<LeasedHostJob["installation"], "settings" | "settingsVersion"> = { settings: {}, settingsVersion: null };
+    expect(Object.keys(inst)).toEqual(["settings", "settingsVersion"]);
   });
 });
