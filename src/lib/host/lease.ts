@@ -53,17 +53,21 @@ import { readComputerManifest } from "./tool.js";
 import { defaultContext, envWithPrerequisites, installTool, removeTool, runProcess, verifyTool, type RunContext } from "./tool-run.js";
 import {
   applyToolSetup,
+  checkRemovable,
   hasToolSetup,
   planToolSetup,
   readToolState,
+  removeHasLoginItem,
   removeToolFiles,
   stateFileOf,
   stopToolLoginItem,
+  turnedOffState,
   verifyToolSetup,
   type ToolSetupContext,
   type ToolSetupInput,
   type ToolSetupPlan,
 } from "./tool-setup.js";
+import { capabilityKeyOk } from "./tool-settings.js";
 import { runRecipe, type RecipeRunDeps } from "./recipe-run.js";
 import {
   fitFinishBody,
@@ -387,8 +391,12 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
         };
         const setupCtx: ToolSetupContext = { os: tctx.os, values: tctx.values, run: tctx.run ?? runProcess, ...(tctx.uid !== undefined ? { uid: tctx.uid } : {}) };
         let setup: ToolSetupPlan | null = null;
-        if (job.kind !== "remove" && hasToolSetup(setupInput.manifest)) {
+        if (job.kind !== "remove" && hasToolSetup(setupInput, setupCtx)) {
           setup = await step("check the settings and the login item", async () => planToolSetup(setupInput, setupCtx));
+        }
+        // A remove refuses a login item file Synap did not write before anything runs, too.
+        if (job.kind === "remove" && removeHasLoginItem(setupInput, setupCtx)) {
+          await step("check the login item", async () => checkRemovable(setupInput, setupCtx));
         }
         await goRunning();
         const toolStarted = Date.now();
@@ -407,13 +415,21 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
         toolCheck = r.check;
         deps.log(`job ${job.id}: ${r.message}`);
         let setupProblem: string | null = null;
-        // A state written before the (new) program was started is not its word.
+        // A state written before the old program was gone is not the new program's word.
         let stateSince = toolStarted;
+        /** The person turned the login item off: the tool reads paused, never re-enabled. */
+        let turnedOff = false;
         if (r.status === "installed" || r.status === "drifted") {
-          if (setup?.loginItem && job.kind !== "verify") stateSince = Date.now();
           try {
-            if (setup && job.kind === "verify") setupProblem = await verifyToolSetup(setup, setupCtx, steps);
-            else if (setup) await applyToolSetup(setup, setupCtx, steps);
+            if (setup && job.kind === "verify") {
+              const v = await verifyToolSetup(setup, setupCtx, steps);
+              setupProblem = v.problem;
+              turnedOff = !!v.turnedOff;
+            } else if (setup) {
+              const applied = await applyToolSetup(setup, setupCtx, steps);
+              turnedOff = applied.disabled;
+              if (applied.startedAt !== undefined) stateSince = applied.startedAt;
+            }
           } catch (err) {
             setupProblem = (err as Error).message;
           }
@@ -422,7 +438,8 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
         if (r.status === "removed" && tctx.values.tools) removeToolFiles(setupInput, setupCtx, steps);
         // What the tool says about itself: on a verify whatever it last wrote;
         // after an install or an update only what the NEW program wrote; never on a remove.
-        if (job.kind !== "remove" && tctx.values.tools) {
+        if (turnedOff) toolState = turnedOffState(tctx.os);
+        else if (job.kind !== "remove" && tctx.values.tools && capabilityKeyOk(job.installation.capabilityKey)) {
           const said = readToolState(stateFileOf(tctx.values, job.installation.capabilityKey), job.kind === "verify" ? undefined : stateSince);
           if (said.problem) deps.log(`job ${job.id}: ${said.problem}`);
           toolState = said.state;
@@ -682,7 +699,8 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
       if (!(err instanceof HostRequestRefusedError)) throw err;
       // Refused as malformed: send the outcome alone (verdict, check, a verb's files), once.
       deps.log(`job ${job.id}: ${err.message}; finishing again with the outcome only (steps and log are in this computer's log)`);
-      const { steps: _s, log: _l, output: _o, cleanedUp: _c, ...outcome } = body;
+      // The tool's own state goes too: if it is what the pod refused, the outcome still lands.
+      const { steps: _s, log: _l, output: _o, cleanedUp: _c, toolState: _t, ...outcome } = body;
       body = outcome;
       await deps.hub.finish(job, body);
     }

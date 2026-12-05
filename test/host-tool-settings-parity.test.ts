@@ -22,7 +22,11 @@ const dir = process.env.HOST_SETTINGS_SOURCE ?? path.resolve(__dirname, "../../s
 const settingsSrc = path.join(dir, "settings.ts");
 const computerSrc = path.join(dir, "computer.ts");
 const present = fs.existsSync(settingsSrc) && fs.existsSync(computerSrc) && /export function fillComputerText/.test(fs.readFileSync(computerSrc, "utf8"));
-if (!present) console.warn(`host-tool-settings parity: ${dir} has no settings.ts / fillComputerText (backend#1592 not on main yet): skipped`);
+if (!present) {
+  // On CI the backend is checked out beside this repo and has #1592: a missing source is a broken gate, never a skip.
+  if (process.env.CI) throw new Error(`host-tool-settings parity: ${dir} has no settings.ts / fillComputerText on CI: the backend checkout is missing`);
+  console.warn(`host-tool-settings parity: ${dir} has no settings.ts / fillComputerText: skipped`);
+}
 
 const DECL = {
   version: 2,
@@ -103,6 +107,12 @@ describe.skipIf(!present)("tool settings port = @synap-core/types/capability-man
     for (const k of ["screen-recorder", "media-ffmpeg", "Bad Key", "a", "x".repeat(120), "a..b"]) expect(port.loginItemName(k), k).toBe(c.loginItemName(k));
   });
 
+  it("folderPathProblem: the same answer for every folder value", async () => {
+    const backend = (await import(settingsSrc)) as { folderPathProblem: typeof port.folderPathProblem };
+    for (const v of ["/Volumes/Rec", "~/x", "{home}/x", "~", "~/", "/", "/Users", "/Users/", "/home", "C:\\", "C:\\x", "x/y", "~/../etc", "/a/..", "/a\nb", "", 3, "/".repeat(2000)])
+      expect(port.folderPathProblem(v), String(v)).toBe(backend.folderPathProblem(v));
+  });
+
   it("the constants the runner relies on are the contract's", async () => {
     const s = (await import(settingsSrc)) as Record<string, unknown>;
     const c = (await import(computerSrc)) as Record<string, unknown>;
@@ -114,6 +124,8 @@ describe.skipIf(!present)("tool settings port = @synap-core/types/capability-man
     expect([...port.LOGIN_ITEM_RESTARTS]).toEqual(c.LOGIN_ITEM_RESTARTS);
     expect([...port.LOGIN_ITEM_REFUSED_PLACEHOLDERS]).toEqual(c.LOGIN_ITEM_REFUSED_PLACEHOLDERS);
     expect([...port.LOGIN_ITEM_OSES]).toEqual(c.LOGIN_ITEM_OSES);
+    expect([...port.TOO_BROAD_FOLDERS]).toEqual(s.TOO_BROAD_FOLDERS);
+    expect(port.SETTING_FOLDER_MAX).toBe(s.SETTING_FOLDER_MAX);
   });
 
   it("the escaping and marker rules the runner implements are the ones the contract writes down", () => {

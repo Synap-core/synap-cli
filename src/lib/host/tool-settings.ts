@@ -127,6 +127,38 @@ export function fillComputerText(text: string, ctx: ComputerFillContext): string
   });
 }
 
+/** A folder value's longest. Mirrors `SETTING_FOLDER_MAX`. */
+export const SETTING_FOLDER_MAX = 1024;
+/** Folders too broad for a tool's read-write grant. Mirrors `TOO_BROAD_FOLDERS`. */
+export const TOO_BROAD_FOLDERS = ["/", "~", "{home}", "/Users", "/home"] as const;
+const FOLDER_PATH = /^(\/|~(\/|$)|\{home\}(\/|$)|[A-Za-z]:\\)/;
+
+/**
+ * Why a folder value is not one the contract allows, or null. Mirrors
+ * `folderPathProblem`: the pod checked it when the person approved it; the
+ * runner checks it again before it creates or grants anything there.
+ */
+export function folderPathProblem(value: unknown): string | null {
+  if (typeof value !== "string" || value.length === 0) return "a folder path";
+  if (value.length > SETTING_FOLDER_MAX) return `a folder path of at most ${SETTING_FOLDER_MAX} characters`;
+  if (SETTING_CONTROL_CHARS.test(value)) return "a folder path with no control characters";
+  if (!FOLDER_PATH.test(value)) return "an absolute folder path (/…, ~/… or {home}/…)";
+  if (value.split(/[\\/]/).includes("..")) return "a folder path with no .. segment";
+  const bare = value.length > 1 ? value.replace(/[\\/]+$/, "") : value;
+  if ((TOO_BROAD_FOLDERS as readonly string[]).includes(bare || "/") || /^[A-Za-z]:\\?$/.test(bare))
+    return "a folder inside your home or a disk, not the whole of it (the tool may read and write there)";
+  return null;
+}
+
+/**
+ * Is this a capability key the computer keeps files and a login item for?
+ * ONE rule for both (`{tools}/<key>/`, `live.synap.tool.<key>`): the key
+ * makes a valid login item name.
+ */
+export function capabilityKeyOk(capabilityKey: string): boolean {
+  return loginItemName(capabilityKey) !== null;
+}
+
 /** `live.synap.tool.<capabilityKey>`, or null when the key cannot make a valid label / unit name. Mirrors `loginItemName`. */
 export function loginItemName(capabilityKey: string): string | null {
   const name = `${LOGIN_ITEM_PREFIX}${capabilityKey}`;

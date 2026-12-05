@@ -19,7 +19,10 @@ import { renderRecipe as ported, type Recipe } from "../src/lib/host/recipe.js";
 const source =
   process.env.HOST_RECIPE_SOURCE ?? path.resolve(__dirname, "../../synap-backend/packages/types/src/capability-manifest/recipe.ts");
 const present = fs.existsSync(source);
-if (!present) console.warn(`host-recipe parity: ${source} is absent: skipped`);
+if (!present) {
+  if (process.env.CI) throw new Error(`host-recipe parity: ${source} is absent on CI: the backend checkout is missing`);
+  console.warn(`host-recipe parity: ${source} is absent: skipped`);
+}
 
 const R: Recipe = {
   name: "fixture",
@@ -102,7 +105,10 @@ describe("renderRecipe port: a time given as a number of seconds", () => {
 // ── `{setting:<key>}` in a recipe's args (backend#1592) ───────────────────────
 
 const withSettings = present && /settingArgument/.test(fs.readFileSync(source, "utf8"));
-if (present && !withSettings) console.warn("host-recipe parity: the backend's renderRecipe has no {setting:<key>} yet (backend#1592 not on main): its cases skipped");
+if (present && !withSettings) {
+  if (process.env.CI) throw new Error("host-recipe parity: the backend's renderRecipe has no {setting:<key>} on CI (backend#1592 is on main)");
+  console.warn("host-recipe parity: the backend's renderRecipe has no {setting:<key>}: its cases skipped");
+}
 
 const S: Recipe = {
   name: "settings",

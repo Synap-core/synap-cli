@@ -1102,7 +1102,7 @@ describe("runJob: a tool's settings, login item and state", () => {
    * The tool context of host-runner's tool tests, with a launchctl that keeps
    * what is loaded; `onBootstrap` is the program starting (it may write its state).
    */
-  function recCtx(opts: { version?: ProcessResult; loaded?: boolean; onBootstrap?: () => void } = {}) {
+  function recCtx(opts: { version?: ProcessResult; loaded?: boolean; disabled?: boolean; onBootstrap?: () => void } = {}) {
     let loaded = opts.loaded ?? false;
     const t = toolCtx({});
     const bin = path.join(root, "recorder", "SynapRecorder");
@@ -1110,7 +1110,10 @@ describe("runJob: a tool's settings, login item and state", () => {
     fs.writeFileSync(bin, "#!/bin/sh\n", { mode: 0o755 });
     const answer = async (argv: string[]): Promise<ProcessResult> => {
       t.ran.push(argv);
-      if (argv[0] === "launchctl") {
+      if (argv[0] === "/bin/launchctl") {
+        if (argv[1] === "print-disabled")
+          return { exitCode: 0, stdout: `disabled services = {\n\t"${label}" => ${opts.disabled ? "disabled" : "enabled"}\n}\n`, stderr: "" };
+        if (argv[1] === "bootout" && !loaded) return { exitCode: 113, stdout: "", stderr: "Could not find service" };
         if (argv[1] === "print") return loaded ? { exitCode: 0, stdout: "state = running", stderr: "" } : { exitCode: 113, stdout: "", stderr: "Could not find service" };
         if (argv[1] === "bootstrap") {
           loaded = true;
@@ -1126,23 +1129,26 @@ describe("runJob: a tool's settings, login item and state", () => {
     t.ctx.uid = 501;
     return t;
   }
-  const writeState = (body: Record<string, unknown>) => {
+  const writeState = (body: Record<string, unknown>, aheadMs = 0) => {
     fs.mkdirSync(path.dirname(stateFile()), { recursive: true });
     fs.writeFileSync(stateFile(), JSON.stringify(body));
+    if (aheadMs) fs.utimesSync(stateFile(), new Date(Date.now() + aheadMs), new Date(Date.now() + aheadMs));
   };
 
   it("install: the folder, then settings.json, then the login item loaded; the finish carries the state the new program wrote", async () => {
     const calls = newCalls();
-    const { ctx: tctx, ran } = recCtx({ onBootstrap: () => writeState({ state: "running", since: "2026-12-05T01:00:00Z" }) });
+    // The new program writes its state once started (dated a little later: file clocks can lag Date.now() by a tick).
+    const { ctx: tctx, ran } = recCtx({ onBootstrap: () => writeState({ state: "running", since: "2026-12-05T01:00:00Z" }, 2000) });
     const out = await runJob(recJob("install"), deps(calls, fakeRuntime(calls), fakeHub(calls), { toolContext: () => tctx }));
     expect(out?.status).toBe("done");
     expect(ran.map((a) => a.slice(0, 2).join(" "))).toEqual([
       "brew install",
       `${path.join(root, "recorder", "SynapRecorder")} --version`,
-      `launchctl print`,
-      `launchctl bootstrap`,
+      `/bin/launchctl print-disabled`,
+      `/bin/launchctl print`,
+      `/bin/launchctl bootstrap`,
     ]);
-    expect(ran[3]).toEqual(["launchctl", "bootstrap", "gui/501", plistFile()]);
+    expect(ran[4]).toEqual(["/bin/launchctl", "bootstrap", "gui/501", plistFile()]);
     expect(JSON.parse(fs.readFileSync(settingsFile(), "utf8"))).toEqual({ version: 2, values: { storage: "~/Rec" } });
     expect(fs.statSync(path.join(root, "Rec")).isDirectory()).toBe(true);
     expect(fs.readFileSync(plistFile(), "utf8")).toContain(`<string>${path.join(root, "Rec")}</string>`);
@@ -1157,7 +1163,7 @@ describe("runJob: a tool's settings, login item and state", () => {
       `login item ${label}`,
     ]);
     expect(f.steps?.find((s) => s.name === "folder: storage")?.detail).toMatch(/\/Rec: created, writable, /);
-    expect(f.toolState).toEqual({ state: "running", since: "2026-12-05T01:00:00Z" });
+    expect(f.toolState).toEqual({ state: "running", since: "2026-12-05T01:00:00.000Z" });
   });
 
   it("install: a state file left from before the program was (re)started is not sent (the finish clears the pod's)", async () => {
@@ -1169,6 +1175,27 @@ describe("runJob: a tool's settings, login item and state", () => {
     expect(calls.finishes[0]).not.toHaveProperty("toolState");
   });
 
+  it("update: a state the OLD program writes while the update runs is not sent: the cutoff is when it was booted out", async () => {
+    const calls = newCalls();
+    const first = recCtx();
+    await runJob(recJob("install"), deps(calls, fakeRuntime(calls), fakeHub(calls), { toolContext: () => first.ctx }));
+    const t = recCtx({ loaded: true });
+    const run = t.ctx.run!;
+    t.ctx.run = async (argv, o) => {
+      // The old program, still running during the install steps, says it stopped.
+      if (argv[0] === "brew") {
+        await new Promise((r) => setTimeout(r, 30));
+        writeState({ state: "stopped", reason: "old program" });
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      return run(argv, o);
+    };
+    const calls2 = newCalls();
+    const out = await runJob(recJob("update"), deps(calls2, fakeRuntime(calls2), fakeHub(calls2), { toolContext: () => t.ctx }));
+    expect(out?.status).toBe("done");
+    expect(calls2.finishes[0]).not.toHaveProperty("toolState");
+  });
+
   it("update: the plist is rewritten and reloaded (bootout, then bootstrap)", async () => {
     const calls = newCalls();
     const first = recCtx();
@@ -1176,7 +1203,7 @@ describe("runJob: a tool's settings, login item and state", () => {
     const { ctx: tctx, ran } = recCtx({ loaded: true });
     const out = await runJob(recJob("update", { storage: "~/Rec2", mode: "buffer" }), deps(calls, fakeRuntime(calls), fakeHub(calls), { toolContext: () => tctx }));
     expect(out?.status).toBe("done");
-    expect(ran.filter((a) => a[0] === "launchctl").map((a) => a[1])).toEqual(["print", "bootout", "print", "bootstrap"]);
+    expect(ran.filter((a) => a[0] === "/bin/launchctl").map((a) => a[1])).toEqual(["print-disabled", "print", "bootout", "print", "bootstrap"]);
     expect(fs.readFileSync(plistFile(), "utf8")).toContain("<string>buffer</string>");
     expect(JSON.parse(fs.readFileSync(settingsFile(), "utf8")).values).toEqual({ storage: "~/Rec2", mode: "buffer" });
   });
@@ -1193,9 +1220,9 @@ describe("runJob: a tool's settings, login item and state", () => {
     const out = await runJob(recJob("verify"), deps(calls2, fakeRuntime(calls2), fakeHub(calls2), { toolContext: () => ok.ctx }));
     expect(out?.status).toBe("done");
     expect(fs.existsSync(settingsFile())).toBe(true);
-    expect(ok.ran.filter((a) => a[0] === "launchctl").map((a) => a[1])).toEqual(["print"]);
+    expect(ok.ran.filter((a) => a[0] === "/bin/launchctl").map((a) => a[1])).toEqual(["print"]);
     expect(calls2.finishes[0]!.steps).toContainEqual(expect.objectContaining({ name: `login item ${label}: loaded`, ok: true }));
-    expect(calls2.finishes[0]!.toolState).toEqual({ state: "stopped", reason: "only 2.8 GB free", since: "2026-12-04T20:00:00+01:00" });
+    expect(calls2.finishes[0]!.toolState).toEqual({ state: "stopped", reason: "only 2.8 GB free", since: "2026-12-04T19:00:00.000Z" });
   });
 
   it("verify: a login item that is not loaded fails the job and says it will not start at sign-in (never reloaded by a verify)", async () => {
@@ -1239,6 +1266,7 @@ describe("runJob: a tool's settings, login item and state", () => {
       expect(out?.status).toBe("failed");
       expect(ran).toEqual([]);
       expect(out?.steps?.find((s) => !s.ok)?.detail).toMatch(/was not written by Synap/);
+      expect(calls.order).not.toContain("heartbeat:running");
       expect(fs.readFileSync(plistFile(), "utf8")).toBe(theirs);
     }
   });
@@ -1255,11 +1283,72 @@ describe("runJob: a tool's settings, login item and state", () => {
     }
   });
 
+  it("verify: a login item the person turned off is not a failure: the tool reads paused, and it is never turned back on", async () => {
+    const calls = newCalls();
+    const first = recCtx();
+    await runJob(recJob("install"), deps(calls, fakeRuntime(calls), fakeHub(calls), { toolContext: () => first.ctx }));
+    const off = recCtx({ loaded: false, disabled: true });
+    const calls2 = newCalls();
+    const out = await runJob(recJob("verify"), deps(calls2, fakeRuntime(calls2), fakeHub(calls2), { toolContext: () => off.ctx }));
+    expect(out?.status).toBe("done");
+    expect(out?.toolState).toEqual({ state: "paused", reason: "turned off by you in Login Items" });
+    expect(off.ran.some((a) => a[1] === "bootstrap" || a[1] === "enable")).toBe(false);
+    // An update (a repair) leaves it off too.
+    const calls3 = newCalls();
+    const up = await runJob(recJob("update"), deps(calls3, fakeRuntime(calls3), fakeHub(calls3), { toolContext: () => off.ctx }));
+    expect(up?.status).toBe("done");
+    expect(up?.toolState).toEqual({ state: "paused", reason: "turned off by you in Login Items" });
+    expect(off.ran.some((a) => a[1] === "bootstrap")).toBe(false);
+  });
+
+  it("update: a version that drops both settings and the login item removes the old login item and settings.json", async () => {
+    const calls = newCalls();
+    const first = recCtx();
+    await runJob(recJob("install"), deps(calls, fakeRuntime(calls), fakeHub(calls), { toolContext: () => first.ctx }));
+    const bare = recJob("update");
+    const m = bare.installation.manifest as Record<string, unknown>;
+    delete m.settings;
+    delete m.loginItem;
+    delete m.permissions;
+    bare.installation.settings = {};
+    bare.installation.settingsVersion = null;
+    const { ctx: tctx, ran } = recCtx({ loaded: true });
+    const calls2 = newCalls();
+    const out = await runJob(bare, deps(calls2, fakeRuntime(calls2), fakeHub(calls2), { toolContext: () => tctx }));
+    expect(out?.status).toBe("done");
+    expect(ran.filter((a) => a[0] === "/bin/launchctl").map((a) => a[1])).toEqual(["bootout", "print"]);
+    expect(fs.existsSync(plistFile())).toBe(false);
+    expect(fs.existsSync(settingsFile())).toBe(false);
+  });
+
+  it("remove: a declared login item whose plist is already gone is still booted out by its label", async () => {
+    const { ctx: tctx, ran } = recCtx({ loaded: true, version: { exitCode: null, stdout: "", stderr: "", error: "not installed" } });
+    const calls = newCalls();
+    const out = await runJob(recJob("remove"), deps(calls, fakeRuntime(calls), fakeHub(calls), { toolContext: () => tctx }));
+    expect(out?.status).toBe("done");
+    expect(ran[0]).toEqual(["/bin/launchctl", "bootout", `gui/501/${label}`]);
+  });
+
+  it("a finish the pod refuses as malformed is sent again WITHOUT the tool's state", async () => {
+    const calls = newCalls();
+    const { ctx: tctx } = recCtx({ onBootstrap: () => writeState({ state: "running" }, 2000) });
+    const hub = fakeHub(calls);
+    const finish = hub.finish;
+    hub.finish = async (j, body) => {
+      if (body.toolState) throw new HostRequestRefusedError("POST host-jobs/x/finish failed (HTTP 400): toolState", 400);
+      return finish(j, body);
+    };
+    const out = await runJob(recJob("install"), deps(calls, fakeRuntime(calls), hub, { toolContext: () => tctx }));
+    expect(out?.status).toBe("done");
+    expect(calls.finishes).toHaveLength(1);
+    expect(calls.finishes[0]).not.toHaveProperty("toolState");
+  });
+
   it("a tool with no settings and no login item: nothing more than before (no step, no file, no launchctl)", async () => {
     const calls = newCalls();
     const { ctx: tctx, ran } = toolCtx({ ffmpeg: FF_OK });
     await runJob(toolJob(), deps(calls, fakeRuntime(calls), fakeHub(calls), { toolContext: () => tctx }));
-    expect(ran.some((a) => a[0] === "launchctl" || a[0] === "systemctl")).toBe(false);
+    expect(ran.some((a) => /launchctl|systemctl/.test(a[0]!))).toBe(false);
     expect(fs.existsSync(path.join(root, "media-ffmpeg"))).toBe(false);
   });
 });

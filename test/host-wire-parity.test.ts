@@ -9,9 +9,11 @@
  */
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildToolCheck, EXCERPT_MAX } from "../src/lib/host/tool.js";
+import { readToolState } from "../src/lib/host/tool-setup.js";
 import {
   HOST_BODY_MAX_BYTES,
   HOST_CLEANED_UP_ITEM_MAX,
@@ -34,7 +36,10 @@ import {
 const source =
   process.env.HOST_WIRE_SOURCE ?? path.resolve(__dirname, "../../synap-backend/packages/types/src/host-jobs/index.ts");
 const present = fs.existsSync(source);
-if (!present) console.warn(`host-wire parity: ${source} is absent (backend #779 not on main yet): skipped`);
+if (!present) {
+  if (process.env.CI) throw new Error(`host-wire parity: ${source} is absent on CI: the backend checkout is missing`);
+  console.warn(`host-wire parity: ${source} is absent: skipped`);
+}
 
 const list = (text: string, re: RegExp) => [...(re.exec(text)?.[1] ?? "").matchAll(/"([a-z_]+)"/g)].map((m) => m[1]);
 
@@ -103,7 +108,41 @@ describe.skipIf(!present)("host-job wire mirror = @synap-core/types/host-jobs", 
 
   // backend#1592: a tool's settings on the lease, its own state on a report and a finish.
   const tool1592 = /HostToolStateSchema/.test(text);
-  if (present && !tool1592) console.warn("host-wire parity: the backend's host-jobs has no toolState / settings yet (backend#1592 not on main): those cases skipped");
+  if (present && !tool1592) {
+    if (process.env.CI) throw new Error("host-wire parity: the backend's host-jobs has no toolState / settings on CI (backend#1592 is on main)");
+    console.warn("host-wire parity: the backend's host-jobs has no toolState / settings: those cases skipped");
+  }
+
+  it.skipIf(!tool1592)("every toolState the runner sends passes the pod's REAL HostToolStateSchema (zod), whatever the tool wrote", async () => {
+    const { HostToolStateSchema } = (await import(source)) as { HostToolStateSchema: { safeParse: (v: unknown) => { success: boolean; error?: unknown } } };
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "synap-state-zod-"));
+    const file = path.join(dir, "state.json");
+    const written: Array<Record<string, unknown>> = [
+      { state: "stopped", reason: "only 2.8 GB free", since: "2026-12-05T03:00:00+0200" },
+      { state: "running", since: "2026-02-30T10:00:00Z" },
+      { state: "running", since: "2026-12-05T24:00:00Z" },
+      { state: "paused", since: "2026-12-05T10:00Z" },
+      { state: "paused", since: "2026-12-05T10:00:00.123456789-05:30" },
+      { state: "stopped", since: "2026-12-05T10:00:00" },
+      { state: "stopped", reason: `  ${"y".repeat(400)}  `, since: 12 },
+      { state: "running", reason: "token=abc Bearer xyz.123" },
+      { state: "running", reason: "   " },
+    ];
+    let withSince = 0;
+    for (const body of written) {
+      fs.writeFileSync(file, JSON.stringify(body));
+      const sent = readToolState(file).state;
+      expect(sent, JSON.stringify(body)).toBeDefined();
+      const parsed = HostToolStateSchema.safeParse(sent);
+      expect(parsed.success, `${JSON.stringify(body)} -> ${JSON.stringify(sent)}: ${JSON.stringify(parsed.error)}`).toBe(true);
+      if (sent!.since) withSince += 1;
+    }
+    expect(withSince).toBeGreaterThanOrEqual(3);
+    // Non-vacuity: the schema does refuse a since the runner never sends (no offset). Whether it refuses `+0200`
+    // depends on the zod the pod resolves (3.25 accepts it, 4 wants +HH:MM): the runner sends only toISOString().
+    expect(HostToolStateSchema.safeParse({ state: "running", since: "2026-12-05T03:00:00" }).success).toBe(false);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 
   it.skipIf(!tool1592)("a tool's state: the states, the reason cap, an ISO since with an offset, sent on report AND finish", () => {
     expect(list(text, /TOOL_STATES = \[([^\]]+)\]/)).toEqual([...TOOL_STATES]);
