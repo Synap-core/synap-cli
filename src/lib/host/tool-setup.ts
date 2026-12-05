@@ -275,7 +275,8 @@ export function prepareFolder(
     }
     const probe = path.join(dir, `.synap-write-check-${randomBytes(6).toString("hex")}`);
     try {
-      fs.writeFileSync(probe, "", { flag: "wx", mode: 0o600 });
+      // Created exclusively (wx): never written through a file or a link planted there. It holds nothing.
+      fs.closeSync(fs.openSync(probe, "wx", 0o600));
       fs.rmSync(probe, { force: true });
     } catch (err) {
       throw new Error(`${dir} is not writable: ${(err as NodeJS.ErrnoException).code ?? (err as Error).message}`);
