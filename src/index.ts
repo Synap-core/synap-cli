@@ -838,29 +838,25 @@ Examples:
 // ─── synap record — Synap Recorder (menu-bar app + sender) ────────────────────
 const record = program
   .command("record")
-  .description("Record the windows of the apps you chose while one is in front (Synap Recorder, macOS), and send the clips to your screen library")
+  .description("Record the windows of the apps you chose while one is in front (Synap Recorder, macOS), and send the clips to your screen library. It installs from Synap (capability screen-recorder); these commands ask the pod")
   .addHelpText("after", `
 Examples:
-  synap record install                 # download the app, check its signature, allow Screen Recording
-  synap record start                   # record at login, send every minute
-  synap record apps defaults           # Claude, Synap, Mail, Gmail windows
+  synap record install --storage "~/Movies/Synap Recorder" --library <library id> --default-apps
   synap record apps add Mail
   synap record apps add default-browser --window Gmail
-  synap record config set destination.sshHost <host>
-  synap record config set destination.path /data/screen-library
-  synap record config set destination.libraryId <id>
+  synap record config set keepFreeGB 10
+  synap record config set storage /Volumes/T7/Recordings
   synap record status
+  synap record stop | start            # turn it off / on at login (Login Items)
   `);
 
 record
   .command("install")
-  .description("Download Synap Recorder into ~/Applications and open it (macOS asks to allow Screen Recording)")
-  .option("--from <zip|url>", "Install this SynapRecorder.zip (e.g. the Recorder workflow's artifact) instead of the newest release")
-  .option("--sha256 <hex>", "The zip's sha256, required with --from")
-  .option("--team-id <id>", "The Apple Team ID a Developer ID build must be signed by")
-  .option("--allow-adhoc", "Install a build with no Developer ID signature (macOS asks for Screen Recording again after each update)")
-  .option("--default-apps", "Record the suggested apps without asking")
-  .option("--no-open", "Do not open the app after installing")
+  .description("Ask the pod to install Synap Recorder on this Mac (capability screen-recorder) with these settings, run the install here, and retire an earlier install's LaunchAgents")
+  .option("--storage <folder>", "Where clips wait on this Mac (an external disk works; default ~/Movies/Synap Recorder)")
+  .option("--library <id>", "The library the clips are sent to (e.g. your Screen library's id)")
+  .option("--mode <all|buffer>", "all: send every clip; buffer: keep the last minutes, send what `keep` saves")
+  .option("--default-apps", "Record the suggested apps: Claude, the Synap browser, Mail, and Gmail windows of the default browser")
   .action(async (opts) => {
     const { recordInstall } = await import("./commands/record.js");
     await recordInstall(opts);
@@ -868,7 +864,7 @@ record
 
 record
   .command("start")
-  .description("Start the recorder at login and the sender every minute (launchd)")
+  .description("Turn Synap Recorder back on (its login item, written by Synap); the worker sends its clips every minute")
   .action(async () => {
     const { recordStart } = await import("./commands/record.js");
     await recordStart();
@@ -876,11 +872,10 @@ record
 
 record
   .command("stop")
-  .description("Stop the recorder (its open clip is finished); the sender keeps emptying the outbox")
-  .option("--all", "Stop the sender too")
-  .action(async (opts) => {
+  .description("Turn Synap Recorder off until `start` (as Login Items does; its open clip is finished); clips already recorded are still sent")
+  .action(async () => {
     const { recordStop } = await import("./commands/record.js");
-    await recordStop(opts);
+    await recordStop();
   });
 
 record
@@ -918,7 +913,7 @@ recordApps
   .description("Record the suggested apps: Claude, the Synap browser, Mail, and Gmail windows of the default browser")
   .action(async () => {
     const { recordAppsDefaults } = await import("./commands/record.js");
-    recordAppsDefaults();
+    await recordAppsDefaults();
   });
 
 recordApps
@@ -927,12 +922,12 @@ recordApps
   .option("--window <title>", "Only the rule with this window title")
   .action(async (app: string, opts) => {
     const { recordAppsRemove } = await import("./commands/record.js");
-    recordAppsRemove(app, opts);
+    await recordAppsRemove(app, opts);
   });
 
 const recordConfigCmd = record
   .command("config")
-  .description("Print the recorder's settings (~/.synap/recorder.json)")
+  .description("Print the recorder's settings (the ones Synap wrote for this Mac)")
   .option("--json", "Output as JSON only")
   .option("--path", "Print the settings file's path")
   .action(async (opts) => {
@@ -942,10 +937,11 @@ const recordConfigCmd = record
 
 recordConfigCmd
   .command("set <key> <value>")
-  .description("Change one setting by its dotted key (mode buffer, segment.awaySeconds 60, video.codec hevc, destination.libraryId <id>)")
-  .action(async (key: string, value: string) => {
+  .description("Change one setting through the pod (storage, library, apps, windowTitles, mode, bufferMinutes, keepFreeGB, fps, maxHeight); --local: one of the sender's own (podUrl, key.source, keepLocalDays, expireUnsentDays, promoteWorkspaceId)")
+  .option("--local", "Set the sender's own setting in ~/.synap/recorder.json")
+  .action(async (key: string, value: string, opts) => {
     const { recordConfigSet } = await import("./commands/record.js");
-    recordConfigSet(key, value);
+    await recordConfigSet(key, value, opts);
   });
 
 record
@@ -961,7 +957,7 @@ record
   .command("send")
   .description("One pass over the outbox: copy each clip to the library and index it; the Mac's copy is deleted only once the pod confirms")
   .option("--retry", "Try again the clips the library refused")
-  .option("--quiet", "Only what changed, timestamped (the launchd sender)")
+  .option("--quiet", "Only what changed, timestamped (the worker's sender)")
   .option("--json", "Output as JSON")
   .action(async (opts) => {
     const { recordSend } = await import("./commands/record.js");

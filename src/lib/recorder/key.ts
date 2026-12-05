@@ -36,7 +36,7 @@ const norm = (u: string) => u.trim().replace(/\/+$/, "").toLowerCase();
  */
 export async function resolveRecorderKey(settings: RecorderSettings): Promise<RecorderKey> {
   const podUrl = settings.podUrl;
-  if (!podUrl) throw new Error("No pod is set for the recorder: run `synap record install`, or `synap record config set podUrl <url>`.");
+  if (!podUrl) throw new Error("No pod is set for the recorder: run `synap record install`, or `synap record config set podUrl <url> --local`.");
   const source = settings.key.source;
   if (source === "cli") {
     const cfg = await resolveHubConfig();
@@ -60,7 +60,7 @@ export async function resolveRecorderKey(settings: RecorderSettings): Promise<Re
   if (!computer) {
     throw new Error(
       `This Mac has no computer key for ${podUrl}. Run \`${enrolCommand(podUrl, profiles)}\`, ` +
-        "or set another key: `synap record config set key.source cli`."
+        "or set another key: `synap record config set key.source cli --local`."
     );
   }
   return {

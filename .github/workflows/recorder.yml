@@ -21,19 +21,27 @@ name: Recorder (macOS)
 #      new build (the ad-hoc signature changes with every binary).
 #
 # Release: a push to main whose native/recorder/VERSION has no release yet
-# publishes the zipped app as the GitHub release `recorder-v<VERSION>`
-# (`--latest=false`: the CLI's own releases are npm versions, never a GitHub
-# release). `synap record install` downloads the newest `recorder-v*` release.
+# publishes the zipped app AND the library engine (native/screenlib/screenlib)
+# as the GitHub release `recorder-v<VERSION>` (`--latest=false`: the CLI's own
+# releases are npm versions, never a GitHub release). The catalog capability
+# `screen-recorder` (synap-app, packages/workspace-templates) pins both by
+# sha256; the release then opens the catalog bump (decision 8023c577, D5): a
+# branch on synap-app made by scripts/recorder-catalog-bump.mjs, which the
+# lead gates on the devbox and lands (landing on synap-app main publishes it).
 
 on:
   pull_request:
     paths:
       - "native/recorder/**"
+      - "native/screenlib/**"
+      - "scripts/recorder-catalog-bump.mjs"
       - ".github/workflows/recorder.yml"
   push:
     branches: [main]
     paths:
       - "native/recorder/**"
+      - "native/screenlib/**"
+      - "scripts/recorder-catalog-bump.mjs"
       - ".github/workflows/recorder.yml"
   workflow_dispatch:
 
@@ -100,6 +108,11 @@ jobs:
           mutate "broken settings read as the defaults" 'return .failure(SettingsError("the settings file is not a JSON object"))' 'return .success(s)'
           mutate "panels selected as windows" '$0.pid == pid && $0.layer == 0 && titleMatches(' '$0.pid == pid && titleMatches('
           mutate "the browser name stripped at any separator" 'let last = separators.compactMap' 'let last = separators.prefix(1).compactMap'
+          # The capability's files (synap-cli#136's contract): settings.json read, state.json written.
+          mutate "window titles ignored: the whole app recorded" 'rules += narrowed.map { AppRule(bundleId: id, windowTitle: $0.title) }' 'rules += [AppRule(bundleId: id)]'
+          mutate "a relative storage folder accepted" 'guard storage.hasPrefix("/"), !storage.split' 'guard !storage.split'
+          mutate "no library read as running" 'if c.noLibrary { return (.stopped,' 'if false && c.noLibrary { return (.stopped,'
+          mutate "a reason with newlines kept" 'if isControl || scalar == " " {' 'if scalar == " " {'
 
       - name: Build (release, arm64 + x86_64)
         run: swift build -c release --arch arm64 --arch x86_64
@@ -182,6 +195,9 @@ jobs:
           ditto -c -k --keepParent build/SynapRecorder.app build/SynapRecorder.zip
           shasum -a 256 build/SynapRecorder.zip | tee build/SynapRecorder.zip.sha256
           ls -l build/SynapRecorder.zip
+          # The library engine ships in the same release (the capability's Linux half).
+          cp ../screenlib/screenlib build/screenlib
+          (cd build && shasum -a 256 screenlib | tee screenlib.sha256)
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -189,9 +205,12 @@ jobs:
           path: |
             native/recorder/build/SynapRecorder.zip
             native/recorder/build/SynapRecorder.zip.sha256
+            native/recorder/build/screenlib
+            native/recorder/build/screenlib.sha256
           if-no-files-found: error
 
       - name: Release recorder-v<VERSION> (main, new version only)
+        id: release
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -204,7 +223,56 @@ jobs:
           fi
           SIGNED="ad-hoc signed (macOS asks for Screen Recording again after an update)"
           if [ "$HAS_CERT" = "true" ] && [ "$HAS_NOTARY" = "true" ]; then SIGNED="Developer ID signed and notarized"; fi
-          gh release create "$TAG" build/SynapRecorder.zip build/SynapRecorder.zip.sha256 \
+          gh release create "$TAG" build/SynapRecorder.zip build/SynapRecorder.zip.sha256 build/screenlib build/screenlib.sha256 \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
             --title "Synap Recorder $VERSION" \
-            --notes "Synap Recorder $VERSION ($SIGNED), built from $GITHUB_SHA. Install: \`synap record install\`."
+            --notes "Synap Recorder $VERSION ($SIGNED) and the screen library engine screenlib, built from $GITHUB_SHA. Installs from Synap: the capability screen-recorder (synap record install)."
+          echo "created=true" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      # D5: the release opens the catalog bump. synap-app (Synap-core/app-bases) is
+      # private: pushing a branch there needs a token this repo does not have yet
+      # (SYNAP_APP_CATALOG_TOKEN: contents read/write on Synap-core/app-bases only,
+      # in the recorder-release environment). Without it, the job summary carries
+      # the exact commands to run by hand. Either way the bump is a BRANCH: the
+      # lead gates it on the devbox and lands it (landing publishes the catalog).
+      - name: Catalog bump on synap-app (D5)
+        if: steps.release.outputs.created == 'true'
+        env:
+          APP_TOKEN: ${{ secrets.SYNAP_APP_CATALOG_TOKEN }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          ZIP_SHA="$(cut -d' ' -f1 build/SynapRecorder.zip.sha256)"
+          LIB_SHA="$(cut -d' ' -f1 build/screenlib.sha256)"
+          SIGNING=adhoc
+          if [ "$HAS_CERT" = "true" ] && [ "$HAS_NOTARY" = "true" ]; then SIGNING=developer-id; fi
+          ARGS="--version $VERSION --zip-sha256 $ZIP_SHA --screenlib-sha256 $LIB_SHA --signing $SIGNING"
+          FILE=packages/workspace-templates/capabilities/screen-recorder.capability.json
+          BRANCH="chore/screen-recorder-v$VERSION"
+          if [ -z "${APP_TOKEN:-}" ]; then
+            {
+              echo "### Catalog bump owed (no SYNAP_APP_CATALOG_TOKEN)"
+              echo "In a synap-app worktree, on main (or on the branch that adds the capability, until it lands):"
+              echo '```'
+              echo "git switch -c $BRANCH"
+              echo "node <synap-cli>/scripts/recorder-catalog-bump.mjs --file $FILE $ARGS"
+              echo "git commit -am \"chore(catalog): screen-recorder recorder-v$VERSION\" && git push -u origin $BRANCH"
+              echo '```'
+              echo "Then gate the branch on the devbox and land it."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::recorder-v$VERSION is released; the catalog bump is owed by hand (see the job summary)."
+            exit 0
+          fi
+          WORK="$RUNNER_TEMP/app-bases"
+          git clone --depth 1 "https://x-access-token:${APP_TOKEN}@github.com/Synap-core/app-bases.git" "$WORK"
+          if [ ! -f "$WORK/$FILE" ]; then
+            (cd "$WORK" && git fetch --depth 1 origin feat/screen-recorder-capability && git checkout FETCH_HEAD)
+          fi
+          node "$GITHUB_WORKSPACE/scripts/recorder-catalog-bump.mjs" --file "$WORK/$FILE" $ARGS
+          cd "$WORK"
+          git switch -c "$BRANCH"
+          git -c user.name="synap-recorder-release" -c user.email="actions@users.noreply.github.com" \
+            commit -am "chore(catalog): screen-recorder recorder-v$VERSION ($SIGNING), from $GITHUB_REPOSITORY@$GITHUB_SHA"
+          git push origin "$BRANCH"
+          echo "Pushed $BRANCH on Synap-core/app-bases: gate it on the devbox, then land it." >> "$GITHUB_STEP_SUMMARY"
