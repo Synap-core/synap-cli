@@ -50,3 +50,32 @@ jobs:
       - name: Test
         working-directory: synap-cli
         run: npx vitest run
+
+      # The screen library engine (native/screenlib, the Linux half of the
+      # capability screen-recorder): Python 3, standard library only.
+      - name: Test the screen library engine (screenlib)
+        working-directory: synap-cli
+        run: python3 -m unittest discover -s native/screenlib -v
+
+      # The root/host the capability passes must be SEEN by the tests: the
+      # mutation is applied to a copy, checked to have landed, and must turn them red.
+      - name: Negative control (screenlib ignores the location's computer)
+        working-directory: synap-cli
+        run: |
+          NEG="$RUNNER_TEMP/screenlib-neg"
+          rm -rf "$NEG" && mkdir -p "$NEG" && cp native/screenlib/* "$NEG/"
+          python3 - "$NEG/screenlib" <<'PY'
+          import sys
+          path = sys.argv[1]
+          src = open(path).read()
+          old = 'set_root(ROOT, loc.split(":", 1)[0])'
+          if src.count(old) != 1:
+              sys.exit(f"mutation did not apply: {old!r} found {src.count(old)}x")
+          open(path, "w").write(src.replace(old, "pass"))
+          PY
+          if SCREENLIB_BIN="$NEG/screenlib" python3 -m unittest discover -s "$NEG" > "$RUNNER_TEMP/screenlib-neg.log" 2>&1; then
+            echo "::error::negative control stayed GREEN: the tests did not see the location's computer"
+            exit 1
+          fi
+          echo "negative control: red (good)"
+          grep -E "FAIL|Error" "$RUNNER_TEMP/screenlib-neg.log" | head -3

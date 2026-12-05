@@ -2143,10 +2143,13 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   // On a timer, not beside each poll: a poll can wait hours (`--interval`, backoff), and
   // capabilities the pod has not heard about for 30 min are dropped.
   const stopReporting = device.keepReporting(cfg.podUrl, enrol.computerKey, { hostsServices: !!host });
+  // The screen recorder's clips, sent every minute while it is installed here (lib/recorder/sender-loop.ts).
+  const stopSender = host && !opts.once ? await startRecorderSenderOnMac((l) => say(l)) : () => {};
   const stopAll = () => {
     stop();
     host?.stop.abort();
     stopReporting();
+    stopSender();
   };
   process.removeListener("SIGTERM", stop);
   process.removeListener("SIGINT", stop);
@@ -2195,7 +2198,15 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   }
   host?.stop.abort();
   stopReporting();
+  stopSender();
   await hostLoop;
+}
+
+/** The recorder's sender beside the host runner, on a Mac only (the recorder is macOS-only). */
+async function startRecorderSenderOnMac(say: (line: string) => void): Promise<() => void> {
+  if (process.platform !== "darwin") return () => {};
+  const { startRecorderSender } = await import("../lib/recorder/sender-loop.js");
+  return startRecorderSender({ log: say }).stop;
 }
 
 /**
@@ -2241,10 +2252,12 @@ export async function hostOnlyCommand(opts: Pick<WorkerOptions, "once" | "hostCo
   const stopReporting = device.keepReporting(cfg.podUrl, enrol.computerKey, { hostsServices: true });
   const stop = new AbortController();
   for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => stop.abort());
+  const stopSender = opts.once ? () => {} : await startRecorderSenderOnMac(say);
   try {
     await runHostLoop(deps, { idleMs: 10_000, errorWaitMs: 30_000, once: opts.once, signal: stop.signal });
   } finally {
     stopReporting();
+    stopSender();
   }
 }
 
