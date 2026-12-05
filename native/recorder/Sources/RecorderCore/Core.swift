@@ -254,7 +254,7 @@ extension RecorderSettings {
     /// maxHeight.
     public static func parseTool(_ data: Data, home: String) -> Result<ToolConfig, SettingsError> {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return .failure(SettingsError("the settings file is not a JSON object"))
+            return .failure(SettingsError("the capability's settings file is not a JSON object"))
         }
         guard let v = root["version"] as? NSNumber, CFGetTypeID(v) != CFBooleanGetTypeID(),
               v.doubleValue == v.doubleValue.rounded(), v.intValue >= 1 else {
