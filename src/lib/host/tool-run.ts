@@ -233,6 +233,8 @@ export interface RunContext {
   prerequisite?: (dep: ComputerManifest) => Promise<{ ok: true } | { ok: false; message: string }>;
   /** Free disk in MB where tools land (default: measured). */
   freeMb?: () => number | undefined;
+  /** The person's uid, for a login item's `gui/<uid>` launchd domain (default: this process's). */
+  uid?: number;
 }
 
 /**

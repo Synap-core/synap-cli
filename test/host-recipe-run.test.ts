@@ -212,6 +212,41 @@ describe("a hosted verb on this computer", () => {
     expect(fourth.pod.finishes[0]!.output).toBeDefined();
   });
 
+  it("a recipe reads the installation's settings: {setting:<key>} filled from the lease (a folder's ~ expanded), and a read recipe's JSON answer reaches the pod (choicesFrom)", async () => {
+    // The recorder's `list-apps` shape (backend#1592's fixture): a READ recipe, answer json, that also reads a setting.
+    const LIST = `printf '[{"value":"com.apple.Safari","label":"Safari"},{"value":"%s"}]\\n' "$1"\n`;
+    const listApps = recipe({
+      name: "list-apps",
+      params: {},
+      steps: [{ program: "sh", args: ["{script:list.sh}", "{setting:storage}"] }],
+      scripts: [{ name: "list.sh", sha256: sha(LIST), source: LIST }],
+      effect: "read",
+      answer: "json",
+    });
+    const j = job({
+      recipe: "list-apps",
+      parameters: {},
+      manifest: {
+        placement: { runsOn: ["computer"] },
+        install: { [process.platform]: { steps: [] } },
+        settings: { version: 2, fields: [{ key: "storage", label: "Storage folder", type: "folder", required: true }] },
+        recipes: [listApps],
+      },
+    });
+    j.installation.settings = { storage: "~/Rec" };
+    j.installation.settingsVersion = 2;
+    j.spec = { ...j.spec, effect: "read" };
+    delete j.inputs;
+    const { pod: p, deps } = pod();
+    const out = await runJob(j, deps);
+    expect(out?.status, JSON.stringify(out?.steps)).toBe("done");
+    expect(p.runs[0]![2]).toBe(path.join(os.homedir(), "Rec"));
+    expect(JSON.parse((p.finishes[0]!.output as { stdout: string }).stdout)).toEqual([
+      { value: "com.apple.Safari", label: "Safari" },
+      { value: path.join(os.homedir(), "Rec") },
+    ]);
+  });
+
   it("a write recipe's JSON answer is masked by shape: whole subtrees under credential keys, credential values; a row's key and a title saying Secret are kept", async () => {
     const answer = {
       row: { key: "a".repeat(64), title: "Secret: launch plan", note: "auth Bearer abc.def-123", author: "Antoine" },
