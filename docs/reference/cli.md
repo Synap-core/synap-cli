@@ -57,18 +57,18 @@ Every command also accepts `-h, --help`.
 - [`synap capture`](#synap-capture) — Capture knowledge: smart `capture "<free text>"` (AI structures it). For canonical typed Knowledge, use `create entity --profile=knowledge --props='{"knowledgeForm":"fact\|caution\|convention"}'`.
 - [`synap import`](#synap-import) — Import files, folders, or URLs into the pod (AI capture pipeline, or Superwhisper store-first)
 - [`synap upload`](#synap-upload) — Upload a file to the pod as an entity (>10MB goes direct to storage: video ≤500MB, audio ≤100MB, zip ≤200MB)
-- [`synap record`](#synap-record) — Record the windows of the apps you chose while one is in front (Synap Recorder, macOS), and send the clips to your screen library
-  - [`synap record install`](#synap-record-install) — Download Synap Recorder into ~/Applications and open it (macOS asks to allow Screen Recording)
-  - [`synap record start`](#synap-record-start) — Start the recorder at login and the sender every minute (launchd)
-  - [`synap record stop`](#synap-record-stop) — Stop the recorder (its open clip is finished); the sender keeps emptying the outbox
+- [`synap record`](#synap-record) — Record the windows of the apps you chose while one is in front (Synap Recorder, macOS), and send the clips to your screen library. It installs from Synap (capability screen-recorder); these commands ask the pod
+  - [`synap record install`](#synap-record-install) — Ask the pod to install Synap Recorder on this Mac (capability screen-recorder) with these settings, run the install here, and retire an earlier install's LaunchAgents
+  - [`synap record start`](#synap-record-start) — Turn Synap Recorder back on (its login item, written by Synap); the worker sends its clips every minute
+  - [`synap record stop`](#synap-record-stop) — Turn Synap Recorder off until `start` (as Login Items does; its open clip is finished); clips already recorded are still sent
   - [`synap record status`](#synap-record-status) — What records now, what waits to be sent and why
   - [`synap record apps`](#synap-record-apps) — The apps recorded while in front
     - [`synap record apps list`](#synap-record-apps-list) — List the recorded apps
     - [`synap record apps add`](#synap-record-apps-add) — Record an app, by bundle id, by name (Mail), or default-browser
     - [`synap record apps defaults`](#synap-record-apps-defaults) — Record the suggested apps: Claude, the Synap browser, Mail, and Gmail windows of the default browser
     - [`synap record apps remove`](#synap-record-apps-remove) — Stop recording an app (bundle id or name)
-  - [`synap record config`](#synap-record-config) — Print the recorder's settings (~/.synap/recorder.json)
-    - [`synap record config set`](#synap-record-config-set) — Change one setting by its dotted key (mode buffer, segment.awaySeconds 60, video.codec hevc, destination.libraryId <id>)
+  - [`synap record config`](#synap-record-config) — Print the recorder's settings (the ones Synap wrote for this Mac)
+    - [`synap record config set`](#synap-record-config-set) — Change one setting through the pod (storage, library, apps, windowTitles, mode, bufferMinutes, keepFreeGB, fps, maxHeight); --local: one of the sender's own (podUrl, key.source, keepLocalDays, expireUnsentDays, promoteWorkspaceId)
   - [`synap record keep`](#synap-record-keep) — Buffer mode: keep and send the clips of the last N minutes
   - [`synap record send`](#synap-record-send) — One pass over the outbox: copy each clip to the library and index it; the Mac's copy is deleted only once the pod confirms
   - [`synap record promote`](#synap-record-promote) — Upload a library clip to the pod as a recording (content-asset, kind recording) and mark it promoted
@@ -1063,21 +1063,19 @@ Examples:
 synap record [options] [command]
 ```
 
-Record the windows of the apps you chose while one is in front (Synap Recorder, macOS), and send the clips to your screen library
+Record the windows of the apps you chose while one is in front (Synap Recorder, macOS), and send the clips to your screen library. It installs from Synap (capability screen-recorder); these commands ask the pod
 
 Subcommands: [`install`](#synap-record-install), [`start`](#synap-record-start), [`stop`](#synap-record-stop), [`status`](#synap-record-status), [`apps`](#synap-record-apps), [`config`](#synap-record-config), [`keep`](#synap-record-keep), [`send`](#synap-record-send), [`promote`](#synap-record-promote)
 
 ```text
 Examples:
-  synap record install                 # download the app, check its signature, allow Screen Recording
-  synap record start                   # record at login, send every minute
-  synap record apps defaults           # Claude, Synap, Mail, Gmail windows
+  synap record install --storage "~/Movies/Synap Recorder" --library <library id> --default-apps
   synap record apps add Mail
   synap record apps add default-browser --window Gmail
-  synap record config set destination.sshHost <host>
-  synap record config set destination.path /data/screen-library
-  synap record config set destination.libraryId <id>
+  synap record config set keepFreeGB 10
+  synap record config set storage /Volumes/T7/Recordings
   synap record status
+  synap record stop | start            # turn it off / on at login (Login Items)
 ```
 
 ## `synap record install`
@@ -1086,16 +1084,14 @@ Examples:
 synap record install [options]
 ```
 
-Download Synap Recorder into ~/Applications and open it (macOS asks to allow Screen Recording)
+Ask the pod to install Synap Recorder on this Mac (capability screen-recorder) with these settings, run the install here, and retire an earlier install's LaunchAgents
 
 | Option | Description | Default |
 |---|---|---|
-| `--from <zip\|url>` | Install this SynapRecorder.zip (e.g. the Recorder workflow's artifact) instead of the newest release |  |
-| `--sha256 <hex>` | The zip's sha256, required with --from |  |
-| `--team-id <id>` | The Apple Team ID a Developer ID build must be signed by |  |
-| `--allow-adhoc` | Install a build with no Developer ID signature (macOS asks for Screen Recording again after each update) |  |
-| `--default-apps` | Record the suggested apps without asking |  |
-| `--no-open` | Do not open the app after installing |  |
+| `--storage <folder>` | Where clips wait on this Mac (an external disk works; default ~/Movies/Synap Recorder) |  |
+| `--library <id>` | The library the clips are sent to (e.g. your Screen library's id) |  |
+| `--mode <all\|buffer>` | all: send every clip; buffer: keep the last minutes, send what `keep` saves |  |
+| `--default-apps` | Record the suggested apps: Claude, the Synap browser, Mail, and Gmail windows of the default browser |  |
 
 ## `synap record start`
 
@@ -1103,7 +1099,7 @@ Download Synap Recorder into ~/Applications and open it (macOS asks to allow Scr
 synap record start [options]
 ```
 
-Start the recorder at login and the sender every minute (launchd)
+Turn Synap Recorder back on (its login item, written by Synap); the worker sends its clips every minute
 
 ## `synap record stop`
 
@@ -1111,11 +1107,7 @@ Start the recorder at login and the sender every minute (launchd)
 synap record stop [options]
 ```
 
-Stop the recorder (its open clip is finished); the sender keeps emptying the outbox
-
-| Option | Description | Default |
-|---|---|---|
-| `--all` | Stop the sender too |  |
+Turn Synap Recorder off until `start` (as Login Items does; its open clip is finished); clips already recorded are still sent
 
 ## `synap record status`
 
@@ -1198,7 +1190,7 @@ Stop recording an app (bundle id or name)
 synap record config [options] [command]
 ```
 
-Print the recorder's settings (~/.synap/recorder.json)
+Print the recorder's settings (the ones Synap wrote for this Mac)
 
 | Option | Description | Default |
 |---|---|---|
@@ -1213,12 +1205,16 @@ Subcommands: [`set`](#synap-record-config-set)
 synap record config set [options] <key> <value>
 ```
 
-Change one setting by its dotted key (mode buffer, segment.awaySeconds 60, video.codec hevc, destination.libraryId <id>)
+Change one setting through the pod (storage, library, apps, windowTitles, mode, bufferMinutes, keepFreeGB, fps, maxHeight); --local: one of the sender's own (podUrl, key.source, keepLocalDays, expireUnsentDays, promoteWorkspaceId)
 
 | Argument | Required | Description |
 |---|---|---|
 | `key` | yes |  |
 | `value` | yes |  |
+
+| Option | Description | Default |
+|---|---|---|
+| `--local` | Set the sender's own setting in ~/.synap/recorder.json |  |
 
 ## `synap record keep`
 
@@ -1247,7 +1243,7 @@ One pass over the outbox: copy each clip to the library and index it; the Mac's 
 | Option | Description | Default |
 |---|---|---|
 | `--retry` | Try again the clips the library refused |  |
-| `--quiet` | Only what changed, timestamped (the launchd sender) |  |
+| `--quiet` | Only what changed, timestamped (the worker's sender) |  |
 | `--json` | Output as JSON |  |
 
 ## `synap record promote`

@@ -1842,56 +1842,43 @@
         "path": "synap record",
         "name": "record",
         "usage": "[options] [command]",
-        "description": "Record the windows of the apps you chose while one is in front (Synap Recorder, macOS), and send the clips to your screen library",
+        "description": "Record the windows of the apps you chose while one is in front (Synap Recorder, macOS), and send the clips to your screen library. It installs from Synap (capability screen-recorder); these commands ask the pod",
         "hidden": false,
         "arguments": [],
         "options": [],
-        "helpAfter": "Examples:\n  synap record install                 # download the app, check its signature, allow Screen Recording\n  synap record start                   # record at login, send every minute\n  synap record apps defaults           # Claude, Synap, Mail, Gmail windows\n  synap record apps add Mail\n  synap record apps add default-browser --window Gmail\n  synap record config set destination.sshHost <host>\n  synap record config set destination.path /data/screen-library\n  synap record config set destination.libraryId <id>\n  synap record status",
+        "helpAfter": "Examples:\n  synap record install --storage \"~/Movies/Synap Recorder\" --library <library id> --default-apps\n  synap record apps add Mail\n  synap record apps add default-browser --window Gmail\n  synap record config set keepFreeGB 10\n  synap record config set storage /Volumes/T7/Recordings\n  synap record status\n  synap record stop | start            # turn it off / on at login (Login Items)",
         "subcommands": [
           {
             "path": "synap record install",
             "name": "install",
             "usage": "[options]",
-            "description": "Download Synap Recorder into ~/Applications and open it (macOS asks to allow Screen Recording)",
+            "description": "Ask the pod to install Synap Recorder on this Mac (capability screen-recorder) with these settings, run the install here, and retire an earlier install's LaunchAgents",
             "hidden": false,
             "arguments": [],
             "options": [
               {
-                "flags": "--from <zip|url>",
-                "long": "--from",
-                "description": "Install this SynapRecorder.zip (e.g. the Recorder workflow's artifact) instead of the newest release",
+                "flags": "--storage <folder>",
+                "long": "--storage",
+                "description": "Where clips wait on this Mac (an external disk works; default ~/Movies/Synap Recorder)",
                 "takesValue": "required"
               },
               {
-                "flags": "--sha256 <hex>",
-                "long": "--sha256",
-                "description": "The zip's sha256, required with --from",
+                "flags": "--library <id>",
+                "long": "--library",
+                "description": "The library the clips are sent to (e.g. your Screen library's id)",
                 "takesValue": "required"
               },
               {
-                "flags": "--team-id <id>",
-                "long": "--team-id",
-                "description": "The Apple Team ID a Developer ID build must be signed by",
+                "flags": "--mode <all|buffer>",
+                "long": "--mode",
+                "description": "all: send every clip; buffer: keep the last minutes, send what `keep` saves",
                 "takesValue": "required"
-              },
-              {
-                "flags": "--allow-adhoc",
-                "long": "--allow-adhoc",
-                "description": "Install a build with no Developer ID signature (macOS asks for Screen Recording again after each update)",
-                "takesValue": "none"
               },
               {
                 "flags": "--default-apps",
                 "long": "--default-apps",
-                "description": "Record the suggested apps without asking",
+                "description": "Record the suggested apps: Claude, the Synap browser, Mail, and Gmail windows of the default browser",
                 "takesValue": "none"
-              },
-              {
-                "flags": "--no-open",
-                "long": "--no-open",
-                "description": "Do not open the app after installing",
-                "takesValue": "none",
-                "negate": true
               }
             ],
             "subcommands": []
@@ -1900,7 +1887,7 @@
             "path": "synap record start",
             "name": "start",
             "usage": "[options]",
-            "description": "Start the recorder at login and the sender every minute (launchd)",
+            "description": "Turn Synap Recorder back on (its login item, written by Synap); the worker sends its clips every minute",
             "hidden": false,
             "arguments": [],
             "options": [],
@@ -1910,17 +1897,10 @@
             "path": "synap record stop",
             "name": "stop",
             "usage": "[options]",
-            "description": "Stop the recorder (its open clip is finished); the sender keeps emptying the outbox",
+            "description": "Turn Synap Recorder off until `start` (as Login Items does; its open clip is finished); clips already recorded are still sent",
             "hidden": false,
             "arguments": [],
-            "options": [
-              {
-                "flags": "--all",
-                "long": "--all",
-                "description": "Stop the sender too",
-                "takesValue": "none"
-              }
-            ],
+            "options": [],
             "subcommands": []
           },
           {
@@ -2034,7 +2014,7 @@
             "path": "synap record config",
             "name": "config",
             "usage": "[options] [command]",
-            "description": "Print the recorder's settings (~/.synap/recorder.json)",
+            "description": "Print the recorder's settings (the ones Synap wrote for this Mac)",
             "hidden": false,
             "arguments": [],
             "options": [
@@ -2056,7 +2036,7 @@
                 "path": "synap record config set",
                 "name": "set",
                 "usage": "[options] <key> <value>",
-                "description": "Change one setting by its dotted key (mode buffer, segment.awaySeconds 60, video.codec hevc, destination.libraryId <id>)",
+                "description": "Change one setting through the pod (storage, library, apps, windowTitles, mode, bufferMinutes, keepFreeGB, fps, maxHeight); --local: one of the sender's own (podUrl, key.source, keepLocalDays, expireUnsentDays, promoteWorkspaceId)",
                 "hidden": false,
                 "arguments": [
                   {
@@ -2070,7 +2050,14 @@
                     "variadic": false
                   }
                 ],
-                "options": [],
+                "options": [
+                  {
+                    "flags": "--local",
+                    "long": "--local",
+                    "description": "Set the sender's own setting in ~/.synap/recorder.json",
+                    "takesValue": "none"
+                  }
+                ],
                 "subcommands": []
               }
             ]
@@ -2115,7 +2102,7 @@
               {
                 "flags": "--quiet",
                 "long": "--quiet",
-                "description": "Only what changed, timestamped (the launchd sender)",
+                "description": "Only what changed, timestamped (the worker's sender)",
                 "takesValue": "none"
               },
               {
