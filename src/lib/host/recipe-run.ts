@@ -26,6 +26,7 @@ import { writeSecretFileNoFollow } from "../atomic-file.js";
 import { renderRecipe, findRecipe, type Recipe } from "./recipe.js";
 import { fillPlaceholders, redactSecrets, type PlaceholderValues } from "./tool.js";
 import { onPath, runProcess, toolsHome } from "./tool-run.js";
+import { readSettingsDeclaration } from "./tool-settings.js";
 import { HOST_VERB_MAX_FILES, type FinishStep, type HostHub, type HostJobFile, type LeasedHostJob } from "./wire.js";
 
 /** One step of a recipe runs at most this long (a 4K export is long; a hang is not). */
@@ -187,7 +188,15 @@ export async function runRecipe(job: LeasedHostJob, deps: RecipeRunDeps): Promis
 
     let rendered;
     try {
-      rendered = renderRecipe(recipe, values, { workdir: dir, scripts, bins: pinnedBins(job.installation.manifest ?? {}, deps.os, deps.values) });
+      // `{setting:<key>}` fills from the installation's approved settings (backend#1592).
+      rendered = renderRecipe(recipe, values, {
+        workdir: dir,
+        scripts,
+        bins: pinnedBins(job.installation.manifest ?? {}, deps.os, deps.values),
+        settings: job.installation.settings ?? {},
+        settingsDeclaration: readSettingsDeclaration(job.installation.manifest),
+        ...(deps.values.home ? { home: deps.values.home } : {}),
+      });
     } catch (err) {
       return fail("fill the recipe", (err as Error).message);
     }
