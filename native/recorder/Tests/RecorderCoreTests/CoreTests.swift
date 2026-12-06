@@ -127,8 +127,8 @@ final class LimitTests: XCTestCase {
 final class ClipNameTests: XCTestCase {
     func testNamesAreUniqueAndSafe() {
         let start = Date(timeIntervalSince1970: 1_796_322_011.123)
-        let a = clipName(start: start, app: "Claude", device: "MacBook Pro d’Antoine", nonce: "9f3a")
-        let b = clipName(start: start, app: "Claude", device: "MacBook Pro d’Antoine", nonce: "07c1")
+        let a = clipName(start: start, app: "Claude", device: "MacBook Pro d’Équipe", nonce: "9f3a")
+        let b = clipName(start: start, app: "Claude", device: "MacBook Pro d’Équipe", nonce: "07c1")
         XCTAssertNotEqual(a, b)
         XCTAssertTrue(a.hasPrefix("20261203T"))
         XCTAssertNotNil(a.range(of: #"^[A-Za-z0-9][A-Za-z0-9_-]{0,200}$"#, options: .regularExpression), a)
@@ -139,7 +139,7 @@ final class ClipNameTests: XCTestCase {
 // and state.json (written here, read by the runner). Contract: synap-cli#136.
 final class ToolSettingsTests: XCTestCase {
     let home = "/Users/someone"
-    let library = "580a6bf5-be53-42cd-8409-eb86771c866e"
+    let library = "00000000-0000-4000-8000-000000000001"
 
     func parse(_ json: String) -> Result<ToolConfig, SettingsError> {
         RecorderSettings.parseTool(Data(json.utf8), home: home)
@@ -183,7 +183,7 @@ final class ToolSettingsTests: XCTestCase {
             #"{"version":1,"values":{"storage":"/x/rec","mode":"sometimes"}}"#,
             #"{"version":1,"values":{"storage":"/x/rec","fps":500}}"#,
             #"{"version":1,"values":{"storage":"/x/rec","keepFreeGB":"5"}}"#,
-            #"{"version":1,"values":{"storage":"/x/rec","library":"the devbox"}}"#,
+            #"{"version":1,"values":{"storage":"/x/rec","library":"the server"}}"#,
             #"{"version":1,"values":{"storage":"/x/rec","windowTitles":[{"app":"x"}]}}"#,
         ] {
             if case .success = parse(bad) { XCTFail("\(bad) was read as valid settings") }
@@ -248,5 +248,84 @@ final class AppChoiceTests: XCTestCase {
         XCTAssertEqual(choices.map(\.value), ["default-browser", "com.anthropic.claudefordesktop", "com.apple.mail", "live.synap.browser"])
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: appChoicesJSON(choices)) as? [[String: String]])
         XCTAssertEqual(json.first, ["value": "default-browser", "label": "Your default browser"])
+    }
+}
+
+// ONE rule for apps and window titles, shared with the CLI (test/record-capability.test.ts reads the same file):
+// app-rules.cases.json. Each case: the runner's values → the rules (both suites), then which rule records the front
+// window (here).
+final class SharedAppRuleCases: XCTestCase {
+    struct Case: Decodable {
+        struct Values: Decodable {
+            var apps: [String]?
+            var windowTitles: [[String: String]]?
+        }
+        struct Rule: Decodable, Equatable {
+            var bundleId: String
+            var windowTitle: String?
+        }
+        struct Expect: Decodable {
+            var record: Bool
+            var windowTitle: String?
+            var conflict: Bool?
+        }
+        var name: String
+        var values: Values
+        var rules: [Rule]
+        var defaultBrowser: String?
+        var front: String
+        var title: String
+        var expect: Expect
+    }
+
+    func testEveryCase() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("app-rules.cases.json")
+        let cases = try JSONDecoder().decode([String: [Case]].self, from: Data(contentsOf: file))["cases"] ?? []
+        XCTAssertGreaterThanOrEqual(cases.count, 6, "the shared cases were read")
+        for c in cases {
+            var values: [String: Any] = ["storage": "/x/rec"]
+            if let apps = c.values.apps { values["apps"] = apps }
+            if let titles = c.values.windowTitles { values["windowTitles"] = titles }
+            let data = try JSONSerialization.data(withJSONObject: ["version": 1, "values": values])
+            let config = try RecorderSettings.parseTool(data, home: "/Users/someone").get()
+            XCTAssertEqual(config.settings.apps.map { Case.Rule(bundleId: $0.bundleId, windowTitle: $0.windowTitle) }, c.rules, c.name)
+            let choice = resolveRule(bundleId: c.front, rules: config.settings.apps, defaultBrowser: c.defaultBrowser, title: c.title, appName: "Browser")
+            let records = choice.rule.map { titleMatches($0, title: c.title, appName: "Browser") } ?? false
+            XCTAssertEqual(records, c.expect.record, c.name)
+            if c.expect.record { XCTAssertEqual(choice.rule?.windowTitle, c.expect.windowTitle, c.name) }
+            XCTAssertEqual(choice.conflict != nil, c.expect.conflict ?? false, c.name)
+        }
+    }
+}
+
+final class SenderAndDiskTests: XCTestCase {
+    let now = Date(timeIntervalSince1970: 1_796_400_000)
+    func json(_ o: [String: Any]) -> Data { try! JSONSerialization.data(withJSONObject: o) }
+    func ago(_ s: TimeInterval) -> String { ISO8601DateFormatter().string(from: now.addingTimeInterval(-s)) }
+
+    func testClipsWaitingWithNoRecentPassSayTheSenderIsNotRunning() {
+        XCTAssertNil(senderProblem(nil, now: now, waitingClips: 0))
+        XCTAssertTrue(senderProblem(nil, now: now, waitingClips: 3)!.contains("the sender is not running"))
+        XCTAssertTrue(senderProblem(json(["lastAttemptAt": ago(11 * 60), "lastOkAt": ago(11 * 60)]), now: now, waitingClips: 1)!.contains("not running"))
+        XCTAssertNil(senderProblem(json(["lastAttemptAt": ago(60), "lastOkAt": ago(60)]), now: now, waitingClips: 1))
+    }
+
+    func testARecentProblemOfTheSenderIsSaid() {
+        let p = senderProblem(json(["lastAttemptAt": ago(60), "problem": "library 1234 moved from a to b: not followed"]), now: now, waitingClips: 1)
+        XCTAssertEqual(p, "clips are not sent: library 1234 moved from a to b: not followed")
+        XCTAssertNil(senderProblem(json(["lastAttemptAt": ago(20 * 60), "problem": "old"]), now: now, waitingClips: 0))
+    }
+
+    func testTheStateCarriesANoteWhileRecording() {
+        var c = RecorderConditions()
+        c.senderProblem = "3 clip(s) wait: the sender is not running"
+        XCTAssertEqual(toolState(c).state, .running)
+        XCTAssertEqual(toolState(c).reason, "3 clip(s) wait: the sender is not running")
+    }
+
+    func testTheExternalDiskOfAPath() {
+        XCTAssertEqual(volumeName(of: "/Volumes/T7/Recordings"), "T7")
+        XCTAssertNil(volumeName(of: "/Volumes"))
+        XCTAssertNil(volumeName(of: "/Users/someone/Movies"))
     }
 }

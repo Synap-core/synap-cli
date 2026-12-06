@@ -40,6 +40,8 @@ struct RecorderPaths {
     /// What a crash left half-written: kept, never sent, never deleted by the app.
     var unfinished: URL { clipsRoot.appendingPathComponent("unfinished") }
     var state: URL { appRoot.appendingPathComponent("state.json") }
+    /// The sender's last pass (`synap record send` writes it): read to say when clips are not leaving.
+    var senderStatus: URL { appRoot.appendingPathComponent("sender.json") }
     var log: URL { appRoot.appendingPathComponent("recorder.log") }
     var lock: URL { appRoot.appendingPathComponent("app.lock") }
 
@@ -62,6 +64,13 @@ struct RecorderPaths {
         if let storage {
             guard fm.fileExists(atPath: storage.path, isDirectory: &isDir), isDir.boolValue else {
                 return "the storage folder \(storage.path) is not there (is its disk connected?)"
+            }
+            // A folder left under /Volumes by an unplugged disk sits on the Mac's own disk: not the disk chosen.
+            if let disk = volumeName(of: storage.path) {
+                var volume = stat(), root = stat()
+                if stat("/Volumes/\(disk)", &volume) != 0 || stat("/", &root) != 0 || volume.st_dev == root.st_dev {
+                    return "the disk \(disk) is not connected (the storage folder \(storage.path) is on it)"
+                }
             }
         } else {
             ensureAppRoot()

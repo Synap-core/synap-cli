@@ -1,6 +1,6 @@
 /**
- * Synap Recorder as a capability (decision 8023c577, D4/D5): the pod installs
- * it on this Mac through the one install flow, and Synap's runner writes the
+ * Synap Recorder as a capability (`screen-recorder`): the pod installs it on
+ * this Mac through the one install flow, and Synap's runner writes the
  * settings the person approved to `{tools}/screen-recorder/settings.json`
  * (`{"version", "values"}`, synap-cli#136). The app reads that file; this
  * module is the CLI's reading of it, for the sender and `synap record`.
@@ -25,6 +25,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { readJsonStrict } from "../atomic-file.js";
+import { expandHome } from "../host/tool-settings.js";
+import { settingsFileOf, stateFileOf, toolDataDir } from "../host/tool-setup.js";
+import { localPlaceholders } from "../host/tool-run.js";
 import {
   defaultSettings,
   loadSettings,
@@ -40,12 +43,10 @@ export const RECORDER_CAPABILITY = "screen-recorder";
 /** Its login item, written by Synap's runner (`live.synap.tool.<key>`). */
 export const RECORDER_LOGIN_ITEM = `live.synap.tool.${RECORDER_CAPABILITY}`;
 
-/** `{tools}/screen-recorder/`: `{tools}` is `~/.synap/tools/opt` (the runner's `localPlaceholders`). */
-export function toolDir(home: string = os.homedir()): string {
-  return path.join(home, ".synap", "tools", "opt", RECORDER_CAPABILITY);
-}
-export const toolSettingsFile = (home: string = os.homedir()) => path.join(toolDir(home), "settings.json");
-export const toolStateFile = (home: string = os.homedir()) => path.join(toolDir(home), "state.json");
+/** `{tools}/screen-recorder/`, the runner's own folder for this tool (`toolDataDir`), and its two files. */
+export const toolDir = () => toolDataDir(localPlaceholders(), RECORDER_CAPABILITY);
+export const toolSettingsFile = () => settingsFileOf(localPlaceholders(), RECORDER_CAPABILITY);
+export const toolStateFile = () => stateFileOf(localPlaceholders(), RECORDER_CAPABILITY);
 
 /** The values the capability declares (catalog `settings.fields`). */
 export interface ToolValues {
@@ -76,14 +77,6 @@ export const TOOL_SETTING_KEYS = [
 /** The legacy keys that stay the sender's own (local, never the pod's). */
 export const SENDER_KEYS = ["podUrl", "key", "keepLocalDays", "expireUnsentDays", "promoteWorkspaceId"] as const;
 
-/** `~/x` and `{home}/x` → `<home>/x`, as the runner's `expandHome`. */
-export function expandHome(p: string, home: string): string {
-  if (p === "~" || p === "{home}") return home;
-  if (p.startsWith("~/")) return path.join(home, p.slice(2));
-  if (p.startsWith("{home}/")) return path.join(home, p.slice("{home}/".length));
-  return p;
-}
-
 /**
  * The runner's file: `null` when there is none. A file that is not
  * `{version, values}` THROWS: the sender then sends nothing, as the app
@@ -98,7 +91,11 @@ export function readToolSettings(file: string = toolSettingsFile()): { version: 
   return { version: raw.version as number, values: raw.values as ToolValues };
 }
 
-/** The app's rule list from `apps` + `windowTitles`, the same mapping as the app (`RecorderSettings.parseTool`). */
+/**
+ * The app's rule list from `apps` + `windowTitles`, the same mapping as the app (`RecorderSettings.parseTool`);
+ * both suites read the cases in native/recorder/Tests/RecorderCoreTests/app-rules.cases.json. Which rule records a
+ * window (the default browser resolved first, a conflict recorded as nothing) is the app's (`resolveRule`).
+ */
 export function rulesFromTool(values: ToolValues): AppRule[] {
   const titles = values.windowTitles ?? [];
   const rules: AppRule[] = [];
@@ -130,17 +127,17 @@ export interface RecorderConfig {
  * sender runs: `resolveLibraryLocation`), the pod the CLI's active one when
  * the legacy file names none.
  */
-export function loadRecorderConfig(opts: { home?: string; activePodUrl?: () => string | undefined } = {}): RecorderConfig {
-  const home = opts.home ?? os.homedir();
+export function loadRecorderConfig(opts: { activePodUrl?: () => string | undefined } = {}): RecorderConfig {
+  const home = os.homedir();
   const legacyPaths = recorderPaths(home);
-  const tool = readToolSettings(toolSettingsFile(home));
+  const tool = readToolSettings(toolSettingsFile());
   if (!tool) return { source: "legacy", settings: loadSettings(legacyPaths), paths: legacyPaths };
   const legacy = fs.existsSync(legacyPaths.settings) ? loadSettings(legacyPaths) : defaultSettings();
   const v = tool.values;
-  if (typeof v.storage !== "string" || !v.storage) throw new Error(`${toolSettingsFile(home)}: no storage folder is set`);
+  if (typeof v.storage !== "string" || !v.storage) throw new Error(`${toolSettingsFile()}: no storage folder is set`);
   const storage = expandHome(v.storage, home);
   if (!path.isAbsolute(storage) || storage.split(path.sep).includes("..")) {
-    throw new Error(`${toolSettingsFile(home)}: the storage folder must be a full path (${v.storage})`);
+    throw new Error(`${toolSettingsFile()}: the storage folder must be a full path (${v.storage})`);
   }
   const library = typeof v.library === "string" ? v.library.trim().toLowerCase() : "";
   const settings = parseSettings(
@@ -155,7 +152,7 @@ export function loadRecorderConfig(opts: { home?: string; activePodUrl?: () => s
       // Host and path: the library's location, read from the pod when sending.
       destination: { kind: "library", libraryId: library, sshHost: "", path: "" },
     },
-    toolSettingsFile(home)
+    toolSettingsFile()
   );
   return { source: "tool", settings, paths: clipPaths(legacyPaths, storage), values: v, storage };
 }
@@ -172,7 +169,7 @@ export function clipPaths(base: RecorderPaths, storage: string): RecorderPaths {
   };
 }
 
-/** `devbox:/data/screen-library` → host and path (the pod's `computerLocation` rule). */
+/** `example-server:/srv/screens` → host and path (the pod's `computerLocation` rule). */
 export function parseLocation(location: string | null | undefined): { host: string; path: string } | null {
   const m = /^([^:/\s][^:]*):(\/.*)$/.exec((location ?? "").trim());
   return m ? { host: m[1]!.trim(), path: m[2]! } : null;

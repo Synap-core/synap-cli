@@ -1,7 +1,6 @@
 """screenlib tests: `python3 -m unittest discover -s native/screenlib -v` (synap-cli CI, tests.yml).
 
-Each test gets its own library root under /data/screen-library/_tests/tmp (never the real library, never the root
-disk) and drives bin/screenlib as a program, the way the recipes and the Mac call it.
+Each test gets its own library root under a temporary folder (never a real library) and drives bin/screenlib as a program, the way the recipes and the Mac call it.
 """
 import json
 import os
@@ -27,7 +26,7 @@ class ScreenlibTest(unittest.TestCase):
         TMP_BASE.mkdir(parents=True, exist_ok=True)
         self.root = Path(tempfile.mkdtemp(dir=TMP_BASE))
         (self.root / "_incoming").mkdir()
-        self.env = dict(os.environ, SCREENLIB_ROOT=str(self.root), SCREENLIB_HOST="devbox")
+        self.env = dict(os.environ, SCREENLIB_ROOT=str(self.root), SCREENLIB_HOST="example-server")
 
     def tearDown(self):
         shutil.rmtree(self.root, ignore_errors=True)
@@ -49,7 +48,7 @@ class ScreenlibTest(unittest.TestCase):
     def meta(self, **kw):
         m = {"app": "Claude", "bundleId": "com.anthropic.claudefordesktop", "windowTitle": "Screen recorder plan",
              "startedAt": "2026-12-03T17:40:00Z", "endedAt": "2026-12-03T17:45:00Z", "durationMs": 300000,
-             "device": "MacBook-Pro-de-Antoine", "width": 1512, "height": 982, "fps": 30, "codec": "h264"}
+             "device": "Example-Mac", "width": 1512, "height": 982, "fps": 30, "codec": "h264"}
         m.update(kw)
         return json.dumps(m)
 
@@ -65,7 +64,7 @@ class ScreenlibTest(unittest.TestCase):
         self.assertEqual(row["values"]["asset-kind"], "recording")
         self.assertEqual(row["values"]["app"], "Claude")
         path = row["location"]["path"]
-        self.assertTrue(path.startswith(f"devbox:{self.root}/clips/2026/12/"), path)
+        self.assertTrue(path.startswith(f"example-server:{self.root}/clips/2026/12/"), path)
         clip = Path(path.split(":", 1)[1])
         self.assertTrue(clip.is_file())
         self.assertFalse(src.exists(), "the clip left _incoming")
@@ -104,10 +103,10 @@ class ScreenlibTest(unittest.TestCase):
 
     def test_recipe_add_form_and_wrong_location(self):
         self.drop("r.mp4")
-        _, out = self.run_engine("recipe", "add", f"devbox:{self.root}", "r.mp4", self.meta())
+        _, out = self.run_engine("recipe", "add", f"example-server:{self.root}", "r.mp4", self.meta())
         self.assertTrue(out["added"])
         self.drop("s.mp4", salt=b"s")
-        code, out = self.run_engine("recipe", "add", "devbox:/data/media-library", "s.mp4", self.meta(), ok=False)
+        code, out = self.run_engine("recipe", "add", "example-server:/srv/other-library", "s.mp4", self.meta(), ok=False)
         self.assertNotEqual(code, 0)
         self.assertIn("not this screen library", out["error"])
 
@@ -119,7 +118,7 @@ class ScreenlibTest(unittest.TestCase):
         self.drop("2.mp4", salt=b"2")
         self.run_engine("add", "2.mp4", self.meta(app="Google Chrome", bundleId="com.google.Chrome",
                                                   windowTitle="Gmail - Inbox (3)", startedAt="2026-12-02T09:00:00Z",
-                                                  device="MacBook-Pro-de-Antoine"))
+                                                  device="Example-Mac"))
         self.drop("3.mp4", salt=b"3")
         self.run_engine("add", "3.mp4", self.meta(app="Synap", bundleId="live.synap.browser",
                                                   windowTitle="Pull request review", device="studio-mac",
@@ -146,18 +145,18 @@ class ScreenlibTest(unittest.TestCase):
         self.seed()
         filters = json.dumps([{"field": "properties.app", "operator": "equals", "value": "Claude"},
                               {"field": "startedAt", "operator": "less_than", "value": "2026-12-01"}])
-        _, out = self.run_engine("recipe", "search", f"devbox:{self.root}", "plan", filters, "10")
+        _, out = self.run_engine("recipe", "search", f"example-server:{self.root}", "plan", filters, "10")
         self.assertEqual(out["matched"], 1)
         row = out["rows"][0]
         for k in ("key", "title", "kind", "values", "why", "score", "location"):
             self.assertIn(k, row)
-        self.assertTrue(row["location"]["path"].startswith("devbox:"))
+        self.assertTrue(row["location"]["path"].startswith("example-server:"))
         self.assertNotIn("url", row["location"])
-        code, out = self.run_engine("recipe", "search", f"devbox:{self.root}", "",
+        code, out = self.run_engine("recipe", "search", f"example-server:{self.root}", "",
                                     json.dumps([{"field": "pack", "operator": "equals", "value": "x"}]), "5", ok=False)
         self.assertEqual(code, 0, "a read answers its refusal as JSON, exit 0")
         self.assertIn("windowTitle", out["validFields"])
-        _, out = self.run_engine("recipe", "search", f"devbox:{self.root}", "", json.dumps(
+        _, out = self.run_engine("recipe", "search", f"example-server:{self.root}", "", json.dumps(
             [{"field": "windowTitle", "operator": "contains", "value": "inbox"}]), "5")
         self.assertEqual([r["values"]["app"] for r in out["rows"]], ["Google Chrome"])
 
@@ -229,7 +228,7 @@ class RootFromTheCapabilityTest(unittest.TestCase):
         code, out = self.run_rooted("recipe", "add", f"studio-mac:{self.root}", "c.mp4", meta)
         self.assertEqual(code, 0, out)
         self.assertTrue(out["row"]["location"]["path"].startswith(f"studio-mac:{self.root}/clips/"), out)
-        code, out = self.run_rooted("recipe", "add", "studio-mac:/data/other-library", "c.mp4", meta)
+        code, out = self.run_rooted("recipe", "add", "studio-mac:/srv/other-library", "c.mp4", meta)
         self.assertEqual(code, 2)
         self.assertIn("is not this screen library", out["error"])
 
@@ -244,3 +243,46 @@ class RootFromTheCapabilityTest(unittest.TestCase):
         self.assertRegex(r.stdout, r"^screenlib \d+\.\d+\.\d+")
         r = subprocess.run([str(ENGINE), "list-apps"], capture_output=True, text=True, timeout=60)
         self.assertEqual((r.returncode, json.loads(r.stdout)), (0, []))
+
+    def test_no_root_or_a_missing_one_is_refused(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SCREENLIB_")}
+        r = subprocess.run([str(ENGINE), "stats"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("which library", r.stdout)
+        missing = self.root / "unplugged"
+        r = subprocess.run([str(ENGINE), "--root", str(missing), "recipe", "prune", f"x:{missing}", "60", "yes"],
+                           env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("is not there", r.stdout)
+        self.assertFalse(missing.exists(), "a missing library folder is never created")
+
+    def test_the_recipe_form_takes_literal_meta_and_values_after_the_separator(self):
+        (self.root / "_incoming" / "c.mp4").write_bytes(FAKE_MP4)
+        (self.root / "meta.json").write_text(json.dumps({"app": "Mail", "startedAt": "2026-12-05T10:00:00.000Z"}))
+        code, out = self.run_rooted("recipe", "add", "--", f"x:{self.root}", "c.mp4", f"@{self.root}/meta.json")
+        self.assertEqual(code, 2)
+        self.assertIn("no @file", out["error"])
+        meta = json.dumps({"app": "Mail", "startedAt": "2026-12-05T10:00:00.000Z", "bytes": len(FAKE_MP4)})
+        code, out = self.run_rooted("recipe", "add", "--", f"x:{self.root}", "c.mp4", meta)
+        self.assertEqual(code, 0, out)
+        # A query that starts with "-" is a value, never an option.
+        code, out = self.run_rooted("recipe", "search", "--", f"x:{self.root}", "-mail", "[]", "5")
+        self.assertEqual(code, 0, out)
+        self.assertIn("rows", out)
+
+    def test_a_row_pointing_outside_the_clips_folder_is_never_deleted(self):
+        (self.root / "_incoming" / "c.mp4").write_bytes(FAKE_MP4)
+        meta = json.dumps({"app": "Mail", "startedAt": "2026-12-05T10:00:00.000Z", "bytes": len(FAKE_MP4)})
+        code, out = self.run_rooted("recipe", "add", "--", f"x:{self.root}", "c.mp4", meta)
+        self.assertEqual(code, 0, out)
+        outside = self.root / "keep-me.mp4"
+        outside.write_bytes(b"precious")
+        import sqlite3
+        con = sqlite3.connect(self.root / "_index" / "screens.db")
+        con.execute("UPDATE clips SET path=?", (str(outside),))
+        con.commit()
+        con.close()
+        code, out = self.run_rooted("remove", out["row"]["key"])
+        self.assertEqual(code, 2)
+        self.assertIn("not inside", out["error"])
+        self.assertTrue(outside.exists())

@@ -340,6 +340,10 @@ public struct RecorderConditions: Equatable {
     public var noLibrary = false
     public var diskProblem: String?
     public var userPaused = false
+    /// Not blocking: a browser chosen both whole and only for some windows (nothing recorded in it, `resolveRule`).
+    public var ruleConflict: String?
+    /// Not blocking: the clips are not leaving this Mac (`senderProblem`).
+    public var senderProblem: String?
 
     public init() {}
 }
@@ -357,7 +361,63 @@ public func toolState(_ c: RecorderConditions) -> (state: ToolState, reason: Str
     if c.noLibrary { return (.stopped, "no destination library: choose one in this tool's settings in Synap") }
     if let p = c.diskProblem { return (.stopped, p) }
     if c.userPaused { return (.paused, "paused by you (menu or ⌃⌥⌘P)") }
-    return (.running, nil)
+    // Recording, with what the person should still know.
+    return (.running, c.ruleConflict ?? c.senderProblem)
+}
+
+/// The rule the front app is recorded by, or why none.
+public struct RuleChoice: Equatable {
+    public var rule: AppRule?
+    public var conflict: String?
+}
+
+/// Which rule records this app now. `default-browser` is resolved to the concrete browser FIRST, so a person who
+/// chose the default browser only for its "Gmail" windows AND the same browser whole never gets the whole browser
+/// recorded: that is a conflict, nothing is recorded in it, and the reason says why (fail closed). Among an app's
+/// window-title rules, the one the front window matches is used (two titles on one browser both record).
+public func resolveRule(bundleId: String?, rules: [AppRule], defaultBrowser: String?, title: String?, appName: String?) -> RuleChoice {
+    guard let id = bundleId, !id.isEmpty else { return RuleChoice() }
+    let candidates = rules.filter { rule in
+        rule.bundleId == id || (rule.bundleId == "default-browser" && defaultBrowser != nil && defaultBrowser == id)
+    }
+    if candidates.isEmpty { return RuleChoice() }
+    let whole = candidates.filter { $0.windowTitle == nil }
+    let titled = candidates.filter { $0.windowTitle != nil }
+    if !whole.isEmpty && !titled.isEmpty {
+        let titles = titled.compactMap(\.windowTitle).joined(separator: ", ")
+        return RuleChoice(rule: nil, conflict: "not recording \(appName ?? id): it is chosen whole and only for windows titled \(titles): keep one of the two in this tool's settings")
+    }
+    if let rule = whole.first { return RuleChoice(rule: rule) }
+    return RuleChoice(rule: titled.first { titleMatches($0, title: title, appName: appName) })
+}
+
+/// The sender's last word (`~/.synap/recorder/sender.json`, written by `synap record send`): why clips are not
+/// leaving this Mac, or nil. A problem it reported in the last 15 minutes is said; clips waiting while no pass ran
+/// for 10 minutes means the sender (the Synap worker) is not running.
+public func senderProblem(_ data: Data?, now: Date, waitingClips: Int) -> String? {
+    let obj = data.flatMap { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] }
+    let iso = ISO8601DateFormatter()
+    iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    let plain = ISO8601DateFormatter()
+    func date(_ k: String) -> Date? {
+        guard let s = obj?[k] as? String else { return nil }
+        return iso.date(from: s) ?? plain.date(from: s)
+    }
+    let attempt = date("lastAttemptAt")
+    if let problem = obj?["problem"] as? String, !problem.isEmpty, let attempt, now.timeIntervalSince(attempt) < 15 * 60 {
+        return "clips are not sent: \(problem)"
+    }
+    if waitingClips > 0, attempt.map({ now.timeIntervalSince($0) >= 10 * 60 }) ?? true {
+        return "\(waitingClips) clip(s) wait: the sender is not running (is the Synap worker running on this Mac? synap worker install)"
+    }
+    return nil
+}
+
+/// `/Volumes/T7/Recordings` → `T7`: the external disk a path is on, or nil for the Mac's own disk.
+public func volumeName(of path: String) -> String? {
+    let parts = path.split(separator: "/", omittingEmptySubsequences: true)
+    guard parts.count >= 2, parts[0] == "Volumes" else { return nil }
+    return String(parts[1])
 }
 
 /// The contract's cap on `reason` (`TOOL_STATE_REASON_MAX`, UTF-16 units as the runner counts them).

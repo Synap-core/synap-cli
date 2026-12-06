@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""screenlib: the index of the screen library (screen recorder wave 165be02d, lane L3; plan e9fd2134).
+"""screenlib: the index of a screen library (the Linux half of Synap's capability screen-recorder).
 
-The founder's Mac records the windows of chosen apps; each clip and its info JSON reach <root>/_incoming/, and
+Synap Recorder on a Mac records the windows of chosen apps; each clip and its info JSON reach <root>/_incoming/, and
 `screenlib add` moves the clip into clips/YYYY/MM/, hashes it, indexes it and answers ONE JSON object. Everything
 in _index/screens.db can be rebuilt from the clips and their sidecar JSON files.
 
   screenlib add PATH META_JSON           PATH relative to _incoming/ (never absolute, never ..); META_JSON is the info
-                                         object (or @file, or - for stdin). Idempotent on sha256. Prints
+                                         object (or @file, or - for stdin; the recipe form takes literal JSON only).
+                                         Idempotent on sha256. Prints
                                          {"row": {...}, "itemCount": N, "added": true|false} or {"error": "..."}
   screenlib search [TEXT] [--app A] [--device D] [--bundle B] [--mark M] [--since T] [--until T] [--limit N]
                                          JSON {"rows": [...], "matched": N}: the row shape search_library reads
@@ -27,7 +28,13 @@ all words must match, else any word (said in `note`).
 Filter fields: app, bundleId, windowTitle (title), device, startedAt, endedAt, durationMs, width, height, fps, codec,
 bytes, mark (status), addedAt (createdAt). Operators: the view grammar (equals, not_equals, contains, not_contains,
 in, not_in, greater_than[_or_equal], less_than[_or_equal], is_empty, is_not_empty).
-Rows carry a devbox: path and the sha256, never a URL or the bytes. Python 3 stdlib only.
+Rows carry a <computer>:<path> and the sha256, never a URL or the bytes. Python 3.9+ standard library only (with
+SQLite FTS5: `screenlib --version` checks both).
+
+The library's folder: `--root` (the capability passes the storage folder chosen for this computer), else
+$SCREENLIB_ROOT; there is no default, and a folder that is not there is refused (an unmounted disk is never
+written to). The computer named in rows: the recipe's LOCATION (<computer>:<path>), else $SCREENLIB_HOST, else
+this machine's short host name.
 """
 import argparse
 import fcntl
@@ -36,6 +43,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -48,13 +56,20 @@ from pathlib import Path
 ROOT = HOST = CLIPS = INCOMING = INDEX = DB_PATH = POD_CFG = CARD_DIR = PRUNE_LOG = LOCK = None
 
 
+def default_host():
+    return os.environ.get("SCREENLIB_HOST") or socket.gethostname().split(".")[0] or "localhost"
+
+
 def set_root(root, host=None):
     """The library this run works on. The capability screen-recorder passes `--root {setting:storage}` (the folder
     the person chose for this computer); a recipe's LOCATION must then name that same folder (`check_location`), and
-    the rows say the location's computer name (`devbox:/data/screen-library/...`)."""
+    the rows say the location's computer name (`example-server:/srv/screens/...`)."""
     global ROOT, HOST, CLIPS, INCOMING, INDEX, DB_PATH, POD_CFG, CARD_DIR, PRUNE_LOG, LOCK
-    ROOT = Path(root)
-    HOST = host or os.environ.get("SCREENLIB_HOST", "devbox")
+    ROOT = Path(root) if root else None
+    HOST = host or default_host()
+    if ROOT is None:
+        CLIPS = INCOMING = INDEX = DB_PATH = POD_CFG = CARD_DIR = PRUNE_LOG = LOCK = None
+        return
     CLIPS = ROOT / "clips"
     INCOMING = ROOT / "_incoming"
     INDEX = ROOT / "_index"
@@ -65,7 +80,7 @@ def set_root(root, host=None):
     LOCK = INDEX / ".write.lock"
 
 
-set_root(os.environ.get("SCREENLIB_ROOT", "/data/screen-library"))
+set_root(os.environ.get("SCREENLIB_ROOT") or None)
 SCHEMA_VERSION = 1
 VERSION = "1.1.0"
 ITEM_KIND = "content-asset"
@@ -230,11 +245,15 @@ def safe_incoming(rel):
     return full
 
 
-def load_meta(raw):
+def load_meta(raw, literal=False):
+    """The clip's info: a JSON object, or (direct use only) @file / - for stdin. The recipe form passes
+    `literal=True`: the pod's value is the JSON itself, never a path to read on this computer."""
     if isinstance(raw, dict):
         meta = raw
     else:
         s = str(raw or "").strip()
+        if literal and (s == "-" or s.startswith("@")):
+            raise Refusal("meta must be the JSON object itself (no @file, no -)")
         if s == "-":
             s = sys.stdin.read()
         elif s.startswith("@"):
@@ -502,9 +521,18 @@ def cmd_mark(sha, mark, ref=None):
         return {"row": row_of(r), "mark": r["mark"]}
 
 
+def inside_clips(p):
+    """A clip's file, only when it is inside ROOT/clips (a row edited by hand never deletes elsewhere)."""
+    full = Path(p).resolve()
+    base = CLIPS.resolve()
+    if base not in full.parents:
+        raise Refusal(f"{p} is not inside {CLIPS}: not deleted")
+    return full
+
+
 def delete_clip(con, r):
-    Path(r["path"]).unlink(missing_ok=True)
-    sidecar_path(r["path"]).unlink(missing_ok=True)
+    inside_clips(r["path"]).unlink(missing_ok=True)
+    inside_clips(sidecar_path(r["path"])).unlink(missing_ok=True)
     con.execute("DELETE FROM clips WHERE sha256=?", (r["sha256"],))
     con.execute("DELETE FROM clips_fts WHERE sha256=?", (r["sha256"],))
 
@@ -595,7 +623,7 @@ def card_markdown(con, cfg):
     marks = ", ".join(f"{k} {v}" for k, v in s["byMark"].items()) or "none yet"
     gaps = []
     if s["clips"] == 0:
-        gaps.append("No clip yet: the Mac recorder (lane L1) has not sent any.")
+        gaps.append("No clip yet: no Mac has sent one.")
     if s["incoming"]["files"]:
         gaps.append(f"{s['incoming']['files']} file(s) wait in _incoming/ ({gib(s['incoming']['bytes'])}): "
                     "sent but not added, or refused.")
@@ -607,7 +635,7 @@ def card_markdown(con, cfg):
     return "\n".join([
         "### What is in it",
         "",
-        f"Screen recordings of the founder's own work, one clip per app session: **{s['clips']} clips**, "
+        f"Screen recordings, one clip per app session: **{s['clips']} clips**, "
         f"{s['hours']} h, {gib(s['bytes'])}. Recorded from {s['oldest'] or '-'} to {s['newest'] or '-'}.",
         f"- Apps: {apps}",
         f"- Devices: {devices}",
@@ -624,21 +652,21 @@ def card_markdown(con, cfg):
         f'- `search_library({{library: "{lib}", filters: [{{field: "app", operator: "equals", value: "Claude"}}, '
         '{field: "startedAt", operator: "greater_than_or_equal", value: "2026-12-01"}]})`',
         f'- `search_library({{library: "{lib}", query: "pull request", filters: [{{field: "device", operator: '
-        '"equals", value: "MacBook-Pro-de-Antoine"}]})`',
+        '"equals", value: "Example-Mac"}]})`',
         "",
-        "A row points at its clip by a devbox: path and sha256, never a URL or the bytes. To use a clip in a film, "
+        "A row points at its clip by a <computer>:<path> and sha256, never a URL or the bytes. To use a clip in a film, "
         "promote it (it becomes a content-asset of asset-kind recording in Content OS).",
         "",
         "### Retention and gaps",
         "",
         f"Clips older than {DEFAULT_PRUNE_DAYS} days marked none are deleted daily (screenlib-prune.timer); promoted "
-        "and keep clips are never deleted. Free on /data: " + gib(s["disk"]["free"]) + ".",
+        "and keep clips are never deleted. Free on its disk: " + gib(s["disk"]["free"]) + ".",
         *[f"- {g}" for g in gaps],
         "",
         "### Where",
         "",
-        f"Stored on the devbox: {s['root']} (clips/YYYY/MM/<clip> + <clip>.json sidecar). Engine: screenlib "
-        f"(capability screenlib, recipes library-search, library-add, library-prune). Index {s['db']}. "
+        f"Stored on {HOST}: {s['root']} (clips/YYYY/MM/<clip> + <clip>.json sidecar). Engine: screenlib "
+        f"(capability screen-recorder, recipes library-search, library-add, library-prune). Index {s['db']}. "
         f"Last added {s['lastAdded'] or '-'}. Card written {now_iso()}.",
     ]) + "\n"
 
@@ -657,7 +685,7 @@ def cmd_card(sync=False, show=False, force=False, session=None):
         doc = cfg.get("document")
         if not doc:
             raise Refusal(f"no pod document in {POD_CFG} (key document)")
-        stable = re.sub(r"(Card written|Free on /data:) [^\n.]+(\.\d+Z)?", r"\1 -", body)
+        stable = re.sub(r"(Card written|Free on its disk:) [^\n.]+(\.\d+Z)?", r"\1 -", body)
         digest = hashlib.sha1(stable.encode()).hexdigest()
         state_p = CARD_DIR / ".synced.json"
         state = json.loads(state_p.read_text()) if state_p.is_file() else {}
@@ -690,10 +718,24 @@ def cmd_card(sync=False, show=False, force=False, session=None):
 
 
 # ------------------------------------------------------------------ cli
+def cmd_version():
+    """Print the version only when this computer can run the engine: Python 3.9+ and SQLite with FTS5."""
+    if sys.version_info < (3, 9):
+        print(f"screenlib needs Python 3.9 or later (this is {sys.version.split()[0]})", file=sys.stderr)
+        return 1
+    try:
+        sqlite3.connect(":memory:").execute("CREATE VIRTUAL TABLE t USING fts5(x)")
+    except sqlite3.Error as e:
+        print(f"screenlib needs SQLite with FTS5 ({e})", file=sys.stderr)
+        return 1
+    print(f"screenlib {VERSION}")
+    return 0
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="screenlib", description=__doc__.split("\n\n")[0])
     p.add_argument("--root", help="the library's folder (default: $SCREENLIB_ROOT, else /data/screen-library)")
-    p.add_argument("--version", action="version", version=f"screenlib {VERSION}")
+    p.add_argument("--version", action="store_true", help="the version, once Python 3.9+ and SQLite FTS5 are checked")
     sub = p.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("add")
     a.add_argument("path")
@@ -729,6 +771,10 @@ def main(argv=None):
     c.add_argument("--print", action="store_true")
     c.add_argument("--force", action="store_true")
     c.add_argument("--session")
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv[:1] == ["--version"]:
+        return cmd_version()
     a = p.parse_args(argv)
     if a.root:
         root = os.path.expanduser(a.root)
@@ -736,6 +782,13 @@ def main(argv=None):
             out({"error": f"--root must be a full path: {a.root!r}"})
             return 2
         set_root(root)
+    if a.cmd != "list-apps":
+        if ROOT is None:
+            out({"error": "which library? pass --root <folder> (or set SCREENLIB_ROOT)"})
+            return 2
+        if not ROOT.is_dir():
+            out({"error": f"the library folder {ROOT} is not there (is its disk mounted?)"})
+            return 2
     try:
         if a.cmd == "list-apps":
             out([])
@@ -769,7 +822,7 @@ def main(argv=None):
                     raise Refusal("filters must be a JSON array", VALID_FIELDS)
                 out(search(args[1], filters, int(args[3] or 10)))
             elif a.form == "add":
-                out(cmd_add(args[1], args[2]))
+                out(cmd_add(args[1], load_meta(args[2], literal=True)))
             else:
                 out(cmd_prune(args[1], str(args[2]).lower() in ("yes", "true", "1")))
         elif a.cmd == "stats":

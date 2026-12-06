@@ -171,13 +171,22 @@ while !arguments.isEmpty {
 }
 RecorderPaths.current.ensureAppRoot()
 
-// One recorder at a time: a second copy (opened by hand while launchd runs
-// one) quits before it touches anything. The lock lives as long as this
-// process; the kernel releases it if the process dies.
+// One recorder at a time. The lock lives as long as this process; the kernel
+// releases it if the process dies. A copy that finds it held waits up to 30 s
+// (an earlier install's recorder finishing its clip while it is retired), then
+// quits with a FAILURE code, so launchd (restart on failure) tries again
+// instead of reading a clean exit as "stay stopped".
 let lockFD = open(RecorderPaths.current.lock.path, O_CREAT | O_RDWR, 0o600)
-if lockFD < 0 || flock(lockFD, LOCK_EX | LOCK_NB) != 0 {
-    appendLog("another Synap Recorder is running: this copy quits")
-    exit(0)
+var locked = lockFD >= 0 && flock(lockFD, LOCK_EX | LOCK_NB) == 0
+var lockTries = 0
+while !locked && lockFD >= 0 && lockTries < 30 {
+    sleep(1)
+    lockTries += 1
+    locked = flock(lockFD, LOCK_EX | LOCK_NB) == 0
+}
+if !locked {
+    appendLog("another Synap Recorder is running: this copy quits (exit 75, launchd retries)")
+    exit(75)
 }
 
 let application = NSApplication.shared

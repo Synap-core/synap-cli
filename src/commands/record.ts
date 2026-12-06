@@ -1,8 +1,7 @@
 /**
  * synap record — Synap Recorder, the menu-bar app that records the windows of
- * the apps you chose while one of them is in front, and its sender (plan
- * e9fd2134 L1, decision 28c98429). Since decision 8023c577 the recorder is a
- * capability (`screen-recorder`): the pod installs it on this Mac through the
+ * the apps you chose while one of them is in front, and its sender. The
+ * recorder is a capability (`screen-recorder`): the pod installs it on this Mac through the
  * one install flow, with its settings, and Synap's runner owns its login item
  * (`live.synap.tool.screen-recorder`). These commands are thin doors onto that:
  *
@@ -31,6 +30,7 @@ import { log } from "../utils/logger.js";
 import { hubGet, renderHubError, resolveHubConfig } from "../lib/hub-client.js";
 import { classifyProposalStatus, statusOf } from "./proposals-await.js";
 import { getActivePodConfig } from "../lib/pod.js";
+import { readJsonStrict, writeFileAtomic } from "../lib/atomic-file.js";
 import {
   DEFAULT_APPS,
   DEFAULT_BROWSER,
@@ -301,12 +301,15 @@ export function installSettings(opts: InstallOpts): Record<string, unknown> {
 export async function recordInstall(opts: InstallOpts): Promise<void> {
   requireMac();
   try {
+    // The earlier install's recorder goes FIRST: it holds the app lock, and the runner starts the new login item
+    // during the install below (the new copy waits up to 30 s for the lock, then exits 75 and launchd retries).
+    for (const line of await retireLegacyInstall({ home: os.homedir(), bootout: bootoutLabel })) log.dim(`Earlier install: ${line}`);
     const ok = await askPod("install", installSettings(opts));
     if (!ok) {
       process.exitCode = 1;
       return;
     }
-    for (const line of await retireLegacyInstall({ home: os.homedir(), bootout: bootoutLabel })) log.dim(`Earlier install: ${line}`);
+    if (opts.library) clearLibraryPin(recorderPaths());
     log.blank();
     log.info("First time only: macOS asks to let Synap Recorder record the screen.");
     log.dim("System Settings › Privacy & Security › Screen Recording: turn Synap Recorder on, then reopen it.");
@@ -404,6 +407,7 @@ export async function recordStatus(opts: Common): Promise<void> {
     const expireBefore = Date.now() - settings.expireUnsentDays * 86_400_000;
     const expiring = waiting.filter((w) => w.state?.stage === "refused" || w.state?.stage === "proposed").map((w) => w.name);
     const unfinished = fs.existsSync(paths.unfinished) ? fs.readdirSync(paths.unfinished).length : 0;
+    const sender = readJsonStrict<SenderStatus>(senderStatusFile(paths));
     const report = {
       source: config.source,
       settingsFile: config.source === "tool" ? toolSettingsFile() : paths.settings,
@@ -426,6 +430,8 @@ export async function recordStatus(opts: Common): Promise<void> {
       expiring,
       expireBefore: new Date(expireBefore).toISOString(),
       unfinished,
+      sender,
+      senderRecent: Boolean(sender?.lastAttemptAt && Date.now() - Date.parse(sender.lastAttemptAt) < 10 * 60_000),
     };
     if (opts.json) {
       console.log(JSON.stringify(report, null, 2));
@@ -460,6 +466,10 @@ export async function recordStatus(opts: Common): Promise<void> {
     );
     log.info(`Key: ${key}`);
     log.info(`Sent: ${sent} · waiting: ${waiting.length}`);
+    if (report.sender?.problem) log.warn(`The sender's last pass (${report.sender.lastAttemptAt}): ${report.sender.problem}`);
+    else if (waiting.length && !report.senderRecent) {
+      log.warn(`${waiting.length} clip(s) wait and no send pass ran in 10 min: the sender is not running (synap worker install, or synap record send)`);
+    }
     for (const w of waiting) {
       const s = w.state;
       const why = !s
@@ -618,7 +628,12 @@ export async function recordConfigSet(key: string, value: string, opts: { local?
       log.success(`${key} = ${JSON.stringify(shown)}`);
       return;
     }
-    if (!(await askPod("update", settingsChange(key, value)))) process.exitCode = 1;
+    if (!(await askPod("update", settingsChange(key, value)))) {
+      process.exitCode = 1;
+      return;
+    }
+    // A library named again is the person accepting where it is now (`pinLibraryLocation`).
+    if (key === "library") clearLibraryPin(recorderPaths());
   } catch (e) {
     fail(e);
   }
@@ -667,6 +682,57 @@ export function takeLock(lock: string): (() => void) | null {
   };
 }
 
+/** Where the library's clips went the first time: `~/.synap/recorder/library-pin.json`. */
+export const libraryPinFile = (paths: RecorderPaths) => path.join(paths.root, "library-pin.json");
+
+export function clearLibraryPin(paths: RecorderPaths): void {
+  fs.rmSync(libraryPinFile(paths), { force: true });
+}
+
+/**
+ * Clips go only where they went the first time (lead's default; there is no pod door listing the person's
+ * computers that a computer key may read). The first location read for a library is pinned; a later different one
+ * is REFUSED and reported (sender.json, the recorder's state, `synap record status`), never followed. Naming the
+ * library again (`synap record config set library <id>`, or `install --library`) accepts its new place.
+ */
+export function pinLibraryLocation(file: string, settings: RecorderSettings): void {
+  const d = settings.destination;
+  if (d.kind !== "library" || !d.libraryId) return;
+  const now = { libraryId: d.libraryId, host: d.sshHost, path: d.path };
+  const pinned = readJsonStrict<{ libraryId?: string; host?: string; path?: string }>(file);
+  if (pinned && pinned.libraryId === now.libraryId) {
+    if (pinned.host === now.host && pinned.path === now.path) return;
+    throw new Error(
+      `library ${d.libraryId} moved from ${pinned.host}:${pinned.path} to ${now.host}:${now.path}: not followed. ` +
+        `If that computer is yours, accept it: synap record config set library ${d.libraryId}`
+    );
+  }
+  writeFileAtomic(file, JSON.stringify({ ...now, pinnedAt: new Date().toISOString() }, null, 2) + "\n", { mode: 0o600 });
+}
+
+/** The sender's last pass, read by the recorder app (`senderProblem`) and by `synap record status`. */
+export interface SenderStatus {
+  lastAttemptAt?: string;
+  lastOkAt?: string;
+  problem?: string;
+}
+export const senderStatusFile = (paths: RecorderPaths) => path.join(paths.root, "sender.json");
+
+export function writeSenderStatus(paths: RecorderPaths, outcome: { ok: true } | { problem: string }, now = new Date()): SenderStatus {
+  let before: SenderStatus = {};
+  try {
+    before = readJsonStrict<SenderStatus>(senderStatusFile(paths)) ?? {};
+    // empty-ok: a broken status file is replaced by this pass's own word, which is the point of writing it.
+  } catch {
+    before = {};
+  }
+  const at = now.toISOString();
+  const next: SenderStatus =
+    "ok" in outcome ? { lastAttemptAt: at, lastOkAt: at } : { lastAttemptAt: at, ...(before.lastOkAt ? { lastOkAt: before.lastOkAt } : {}), problem: outcome.problem.slice(0, 300) };
+  writeFileAtomic(senderStatusFile(paths), JSON.stringify(next) + "\n", { mode: 0o600 });
+  return next;
+}
+
 /** `synap_get_entity` through the pod's MCP door, for `withLibraryLocation`. */
 async function getEntityVia(mcp: ReturnType<typeof podMcp>, entityId: string): Promise<unknown> {
   const res = await mcp.call("synap_get_entity", { entityId });
@@ -683,7 +749,7 @@ async function getEntityVia(mcp: ReturnType<typeof podMcp>, entityId: string): P
  * clip to that library's location (`<computer>:<path>`, its `library` role),
  * read from the pod on each pass, so a library moved on the pod is followed.
  * The computer part is the ssh host (the same name the person's ssh knows,
- * e.g. `devbox`). Throws when the library cannot be read or is not on a
+ * e.g. `example-server`). Throws when the library cannot be read or is not on a
  * computer: the clips then wait.
  */
 export async function withLibraryLocation(settings: RecorderSettings, getEntity: (id: string) => Promise<unknown>): Promise<RecorderSettings> {
@@ -776,6 +842,7 @@ export async function recordSend(opts: Common & { retry?: boolean; quiet?: boole
       log.warn(`Deleted ${expired.length} clip(s) refused or never approved within ${settings.expireUnsentDays} days: ${expired.join(", ")}`);
     }
     if (listClips(paths.outbox).clips.length === 0 && !opts.retry) {
+      writeSenderStatus(paths, { ok: true });
       if (!opts.quiet) log.info("Nothing to send.");
       if (opts.json) console.log("[]");
       return;
@@ -791,6 +858,7 @@ export async function recordSend(opts: Common & { retry?: boolean; quiet?: boole
       const { cfg } = await resolveRecorderKey(settings);
       const mcp = podMcp(cfg);
       settings = await withLibraryLocation(settings, (id) => getEntityVia(mcp, id));
+      pinLibraryLocation(libraryPinFile(paths), settings);
     }
     const deps = await buildSendDeps(settings, paths);
     const results = await sendPass(paths.outbox, deps, { retryRefused: opts.retry });
@@ -799,8 +867,13 @@ export async function recordSend(opts: Common & { retry?: boolean; quiet?: boole
     } else {
       for (const r of results) printResult(r, opts.quiet ? stamp() : undefined);
     }
+    writeSenderStatus(paths, { ok: true });
     if (results.some((r) => r.result === "retry")) process.exitCode = 2;
   } catch (e) {
+    try {
+      writeSenderStatus(recorderPaths(), { problem: (e as Error).message ?? String(e) });
+      // empty-ok: the status file is a courtesy; the failure itself is said just below and exits non-zero.
+    } catch {}
     if (opts.quiet) console.error(`${stamp()} ${(e as Error).message}`);
     fail(e);
   } finally {
@@ -909,6 +982,7 @@ export async function recordPromote(ref: string, opts: Common & { workspace?: st
       const { cfg } = await resolveRecorderKey(settings);
       const mcp = podMcp(cfg);
       settings = await withLibraryLocation(settings, (id) => getEntityVia(mcp, id));
+      pinLibraryLocation(libraryPinFile(paths), settings);
     }
     const dest = settings.destination;
     if (dest.kind !== "library") throw new Error("promote reads a clip from the screen library; the destination is the pod already.");
@@ -919,7 +993,7 @@ export async function recordPromote(ref: string, opts: Common & { workspace?: st
     const remoteFile = opts.path ?? libraryPathOf(line?.row);
     const sha = opts.sha ?? line?.sha256;
     if (!remoteFile || !sha) {
-      throw new Error(`No sent clip "${ref}" on this Mac: pass the library path and its sha256 (--path /data/screen-library/clips/... --sha <sha256>)`);
+      throw new Error(`No sent clip "${ref}" on this Mac: pass the library path and its sha256 (--path /srv/screens/clips/... --sha <sha256>)`);
     }
     if (!/^[a-f0-9]{64}$/.test(sha)) throw new Error(`not a sha256: ${sha}`);
     work = fs.mkdtempSync(path.join(os.tmpdir(), "synap-promote-"));

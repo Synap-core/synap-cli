@@ -2,7 +2,7 @@
  * The library write door, as the recorder's sender calls it. ONE place: when
  * the backend's contract moves, this file is the one edit.
  *
- * Contract (backend#1559, lane L2): the pod's MCP door `synap_run_capability`
+ * Contract (backend#1559): the pod's MCP door `synap_run_capability`
  * over `/mcp`, through the CLI's one MCP client (`lib/mcp-call.ts`). The Hub
  * REST `POST /capabilities/execute` is refused for a computer key (it needs a
  * `capability.run` grant, which the AI-style grant lacks by design, decision

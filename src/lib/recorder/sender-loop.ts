@@ -1,5 +1,5 @@
 /**
- * The recorder's sender, run by the worker (decision for W4 of wave 9691b3ee).
+ * The recorder's sender, run by the worker.
  *
  * Before the recorder was a capability, `synap record start` wrote a second
  * LaunchAgent that ran `synap record send` every minute. A capability has ONE
@@ -12,13 +12,18 @@
  *
  * The pass runs as a CHILD process (`<node> <this synap> record send
  * --quiet`): `recordSend` ends a failure with `process.exit`, which must
- * never stop the worker, and a pass that hangs is killed at `timeoutMs`
- * without touching the worker. One pass at a time (the outbox lock
- * `send.lock` also holds across processes).
+ * never stop the worker. The child leads its own process group, so a pass
+ * that hangs is killed at `timeoutMs` WITH its rsync/ssh grandchildren. One
+ * pass at a time (the outbox lock `send.lock` also holds across processes).
+ * What a pass prints reaches the worker's log only when it differs from the
+ * pass before (a broken settings file is said once, not every minute). When
+ * no pass runs at all (the worker is stopped), the recorder app says so from
+ * `sender.json` (`senderProblem`).
  */
 
 import { spawn as nodeSpawn } from "node:child_process";
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import { toolSettingsFile } from "./tool.js";
 
 export interface SenderLoopDeps {
@@ -36,22 +41,56 @@ export interface SenderLoopDeps {
   clearInterval?: (handle: unknown) => void;
 }
 
-export function senderArgv(execPath: string = process.execPath, entry: string = process.argv[1] ?? ""): string[] {
+/**
+ * The synap entry the pass runs: the CLI this module is part of (`dist/index.js`, two folders up), not
+ * `process.argv[1]`, which is whatever started this process (a wrapper, a symlink, npx). The argv entry is the
+ * fallback only when the sibling entry is not there (running from source).
+ */
+export function cliEntry(argv1: string | undefined = process.argv[1], here: string = import.meta.url): string {
+  const sibling = fileURLToPath(new URL("../../index.js", here));
+  if (fs.existsSync(sibling)) return sibling;
+  return argv1 ? fs.realpathSync(argv1) : sibling;
+}
+
+export function senderArgv(execPath: string = process.execPath, entry: string = cliEntry()): string[] {
   return [execPath, entry, "record", "send", "--quiet"];
 }
 
-function spawnPass(argv: string[], timeoutMs: number): Promise<{ code: number | null; stderr: string }> {
+/** Run one pass; on timeout the whole process group gets SIGTERM, then SIGKILL 10 s later. */
+export function spawnPass(argv: string[], timeoutMs: number): Promise<{ code: number | null; stderr: string }> {
   return new Promise((resolve) => {
     // `--quiet` prints only what changed (a clip sent, refused, retried): both streams reach the worker's log.
-    const child = nodeSpawn(argv[0]!, argv.slice(1), { stdio: ["ignore", "pipe", "pipe"], timeout: timeoutMs, killSignal: "SIGTERM" });
-    let stderr = "";
+    const child = nodeSpawn(argv[0]!, argv.slice(1), { stdio: ["ignore", "pipe", "pipe"], detached: true });
+    let output = "";
     const keep = (c: Buffer) => {
-      stderr = (stderr + c.toString()).slice(-4000);
+      output = (output + c.toString()).slice(-4000);
     };
+    const group = (sig: NodeJS.Signals) => {
+      try {
+        if (child.pid) process.kill(-child.pid, sig);
+        // empty-ok: the group is already gone (the pass ended between the timer and the kill).
+      } catch {}
+    };
+    let hard: NodeJS.Timeout | undefined;
+    const timer = setTimeout(() => {
+      output += `\nkilled after ${Math.round(timeoutMs / 1000)} s`;
+      group("SIGTERM");
+      hard = setTimeout(() => group("SIGKILL"), 10_000);
+      hard.unref();
+    }, timeoutMs);
     child.stdout?.on("data", keep);
     child.stderr?.on("data", keep);
-    child.on("error", (err) => resolve({ code: null, stderr: err.message }));
-    child.on("close", (code) => resolve({ code, stderr }));
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      resolve({ code: null, stderr: err.message });
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (hard) clearTimeout(hard);
+      // Whatever the pass left behind in its group goes with it.
+      group("SIGTERM");
+      resolve({ code, stderr: output });
+    });
   });
 }
 
@@ -65,15 +104,20 @@ export function startRecorderSender(deps: SenderLoopDeps): { stop: () => void; t
   const spawn = deps.spawn ?? spawnPass;
   const timeoutMs = deps.timeoutMs ?? 15 * 60_000;
   let running = false;
+  let lastSaid = "";
   const tick = async (): Promise<"ran" | "skipped" | "busy"> => {
     if (running) return "busy";
     if (!fs.existsSync(settingsFile)) return "skipped";
     running = true;
     try {
       const { code, stderr } = await spawn(argv, timeoutMs);
-      // Exit 2: some clips will be retried (said per clip on stderr); anything else non-zero is a failed pass.
-      for (const line of stderr.split("\n").map((l) => l.trim()).filter(Boolean).slice(-10)) deps.log(`recorder: ${line}`);
-      if (code !== 0 && code !== 2) deps.log(`recorder: the send pass ended ${code === null ? "without an exit code (killed or not started)" : `with exit ${code}`}`);
+      // Exit 2: some clips will be retried (said per clip); anything else non-zero is a failed pass.
+      const lines = stderr.split("\n").map((l) => l.trim()).filter(Boolean).slice(-10);
+      if (code !== 0 && code !== 2) lines.push(`the send pass ended ${code === null ? "without an exit code (killed or not started)" : `with exit ${code}`}`);
+      // The same words as the pass before (timestamps aside) are not news.
+      const said = lines.map((l) => l.replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s*/, "")).join("\n");
+      if (said !== lastSaid) for (const line of lines) deps.log(`recorder: ${line}`);
+      lastSaid = said;
       return "ran";
     } finally {
       running = false;
