@@ -3,32 +3,89 @@ import CoreGraphics
 import Foundation
 import RecorderCore
 
-/// Where everything lives. One folder, `~/.synap/recorder`, readable by this
-/// user only (0700; the process umask is 077, so its files are 0600).
+/// Where everything lives.
+///
+/// - The app's own files (`~/.synap/recorder`, 0700): the single-instance
+///   lock, the log and the detailed state `synap record status` reads.
+/// - The clips (`clipsRoot`): the capability's `storage` folder when Synap
+///   installed the recorder, else `~/.synap/recorder` (an install made before
+///   the capability). Under it: recording/, outbox/, buffer/, unfinished/.
+/// - The capability's files (`{tools}/screen-recorder/`, the runner's
+///   contract): settings.json, written by Synap's runner and only read here,
+///   and state.json, written here.
 struct RecorderPaths {
     let home: URL
-    var settings: URL { home.appendingPathComponent(".synap/recorder.json") }
-    var root: URL { home.appendingPathComponent(".synap/recorder") }
+    /// The settings file the login item names (`--settings`), when it names one.
+    var toolSettingsOverride: URL?
+    /// Set from the capability's `storage` setting; nil = the legacy folder.
+    var storage: URL?
+
+    var appRoot: URL { home.appendingPathComponent(".synap/recorder") }
+    /// `~/.synap/recorder.json`: read ONLY when the capability's settings file
+    /// does not exist (a recorder installed by `synap record install` before
+    /// the capability). Never once the capability's file exists, even broken.
+    var legacySettings: URL { home.appendingPathComponent(".synap/recorder.json") }
+    /// `{tools}/screen-recorder/` (`{tools}` = ~/.synap/tools/opt).
+    var toolDir: URL { toolSettingsOverride?.deletingLastPathComponent() ?? home.appendingPathComponent(".synap/tools/opt/\(toolCapabilityKey)") }
+    var toolSettings: URL { toolSettingsOverride ?? toolDir.appendingPathComponent("settings.json") }
+    var toolState: URL { toolDir.appendingPathComponent("state.json") }
+
+    var clipsRoot: URL { storage ?? appRoot }
     /// Clips being written. Never read by the sender.
-    var recording: URL { root.appendingPathComponent("recording") }
-    /// Finished clips waiting for `synap record send` (mode `all`).
-    var outbox: URL { root.appendingPathComponent("outbox") }
+    var recording: URL { clipsRoot.appendingPathComponent("recording") }
+    /// Finished clips waiting for the sender (mode `all`).
+    var outbox: URL { clipsRoot.appendingPathComponent("outbox") }
     /// Finished clips kept only for the last N minutes (mode `buffer`).
-    var buffer: URL { root.appendingPathComponent("buffer") }
+    var buffer: URL { clipsRoot.appendingPathComponent("buffer") }
     /// What a crash left half-written: kept, never sent, never deleted by the app.
-    var unfinished: URL { root.appendingPathComponent("unfinished") }
-    var state: URL { root.appendingPathComponent("state.json") }
-    var log: URL { root.appendingPathComponent("recorder.log") }
-    var lock: URL { root.appendingPathComponent("app.lock") }
+    var unfinished: URL { clipsRoot.appendingPathComponent("unfinished") }
+    var state: URL { appRoot.appendingPathComponent("state.json") }
+    /// The sender's last pass (`synap record send` writes it): read to say when clips are not leaving.
+    var senderStatus: URL { appRoot.appendingPathComponent("sender.json") }
+    var log: URL { appRoot.appendingPathComponent("recorder.log") }
+    var lock: URL { appRoot.appendingPathComponent("app.lock") }
 
-    static let current = RecorderPaths(home: FileManager.default.homeDirectoryForCurrentUser)
+    static var current = RecorderPaths(home: FileManager.default.homeDirectoryForCurrentUser)
 
-    func ensure() {
+    /// The app's own folder (always ours to create).
+    func ensureAppRoot() {
         let fm = FileManager.default
-        for dir in [root, recording, outbox, buffer, unfinished] {
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        try? fm.createDirectory(at: appRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: appRoot.path)
+    }
+
+    /// The clip folders inside `clipsRoot`. The storage folder itself is never
+    /// created here: Synap's runner made it at install; missing now means its
+    /// disk is unplugged, and creating it would fill the Mac's own disk instead.
+    /// Returns why the clips cannot be kept, or nil.
+    func ensureClipFolders() -> String? {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        if let storage {
+            guard fm.fileExists(atPath: storage.path, isDirectory: &isDir), isDir.boolValue else {
+                return "the storage folder \(storage.path) is not there (is its disk connected?)"
+            }
+            // A folder left under /Volumes by an unplugged disk sits on the Mac's own disk: not the disk chosen.
+            if let disk = volumeName(of: storage.path) {
+                var volume = stat(), root = stat()
+                if stat("/Volumes/\(disk)", &volume) != 0 || stat("/", &root) != 0 || volume.st_dev == root.st_dev {
+                    return "the disk \(disk) is not connected (the storage folder \(storage.path) is on it)"
+                }
+            }
+        } else {
+            ensureAppRoot()
         }
+        for dir in [recording, outbox, buffer, unfinished] {
+            do {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            } catch {
+                return "cannot write in the storage folder \(clipsRoot.path): \(error.localizedDescription)"
+            }
+        }
+        guard fm.isWritableFile(atPath: recording.path) else {
+            return "cannot write in the storage folder \(clipsRoot.path)"
+        }
+        return nil
     }
 }
 
@@ -65,6 +122,7 @@ func displayIDFor(pid: pid_t, windows: [WindowInfo]) -> CGDirectDisplayID? {
 
 func appendLog(_ line: String) {
     let paths = RecorderPaths.current
+    paths.ensureAppRoot()
     let stamp = ISO8601DateFormatter().string(from: Date())
     let data = Data("\(stamp) \(line)\n".utf8)
     if let handle = try? FileHandle(forWritingTo: paths.log) {

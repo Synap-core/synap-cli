@@ -1,80 +1,17 @@
 /**
- * `synap record` on the Mac, without touching it: which release `install`
- * picks, the two launchd agents' plists, the remote checks before any
- * rsync/ssh, and how `promote` finds a sent clip in the library.
+ * `synap record` on the Mac, without touching it: the remote checks before
+ * any rsync/ssh, and how `promote` finds a sent clip in the library. (The
+ * app's download, signature check and login item are Synap's runner's since
+ * the recorder is a capability: test/record-capability.test.ts.)
  */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import {
-  APP_LABEL,
-  SENDER_LABEL,
-  appAgentPlist,
-  assertRemote,
-  pickRecorderRelease,
-  plistCliEntry,
-  senderAgentPlist,
-  signatureFacts,
-  signatureRefusal,
-} from "../src/lib/recorder/system.js";
+import { assertRemote } from "../src/lib/recorder/system.js";
 import { spawnSync } from "node:child_process";
 import { findLedgerLine, libraryPathOf, resolveBundleId, takeLock } from "../src/commands/record.js";
 import { parseSettings } from "../src/lib/recorder/settings.js";
-
-const asset = (name: string) => ({ name, browser_download_url: `https://github.com/x/releases/download/t/${name}` });
-
-describe("install picks the newest recorder release", () => {
-  it("skips the CLI's other releases, drafts, and releases without the zip", () => {
-    const picked = pickRecorderRelease([
-      { tag_name: "v1.14.0", assets: [asset("SynapRecorder.zip")] },
-      { tag_name: "recorder-v0.3.0", draft: true, assets: [asset("SynapRecorder.zip")] },
-      { tag_name: "recorder-v0.2.0", assets: [asset("notes.txt")] },
-      { tag_name: "recorder-v0.1.1", assets: [asset("SynapRecorder.zip"), asset("SynapRecorder.zip.sha256")] },
-      { tag_name: "recorder-v0.1.0", assets: [asset("SynapRecorder.zip")] },
-    ]);
-    expect(picked).toEqual({
-      tag: "recorder-v0.1.1",
-      zipUrl: "https://github.com/x/releases/download/t/SynapRecorder.zip",
-      shaUrl: "https://github.com/x/releases/download/t/SynapRecorder.zip.sha256",
-    });
-    expect(pickRecorderRelease([])).toBeNull();
-    expect(() => pickRecorderRelease({ message: "rate limited" })).toThrow(/list of releases/);
-  });
-});
-
-describe("the launchd agents", () => {
-  it("the app runs at login and is restarted only when it did not quit cleanly", () => {
-    const xml = appAgentPlist("/Users/me/Applications/SynapRecorder.app", "/Users/me/.synap/recorder/app.log");
-    expect(xml).toContain(`<string>${APP_LABEL}</string>`);
-    expect(xml).toContain("<string>/Users/me/Applications/SynapRecorder.app/Contents/MacOS/SynapRecorder</string>");
-    expect(xml).toMatch(/<key>KeepAlive<\/key>\s*<dict>\s*<key>SuccessfulExit<\/key>\s*<false\/>/);
-    expect(xml).toMatch(/<key>RunAtLoad<\/key>\s*<true\/>/);
-    expect(xml).toMatch(/<key>Umask<\/key>\s*<integer>63<\/integer>/);
-  });
-
-  it("status reads back which CLI the sender runs", () => {
-    const xml = senderAgentPlist("/opt/node/bin/node", "/usr/local/lib/node_modules/@synap-core/cli/dist/index.js", "/tmp/s.log");
-    expect(plistCliEntry(xml)).toBe("/usr/local/lib/node_modules/@synap-core/cli/dist/index.js");
-    expect(xml).toMatch(/<key>Umask<\/key>\s*<integer>63<\/integer>/);
-    expect(plistCliEntry("<plist/>")).toBeNull();
-  });
-
-  it("the sender runs `record send --quiet` every minute with this node and this CLI, escaped", () => {
-    const xml = senderAgentPlist("/opt/node/bin/node", "/Users/me/<cli>&/index.js", "/tmp/s.log");
-    expect(xml).toContain(`<string>${SENDER_LABEL}</string>`);
-    expect(xml).toMatch(/<key>StartInterval<\/key>\s*<integer>60<\/integer>/);
-    expect(xml).toContain("<string>/Users/me/&lt;cli&gt;&amp;/index.js</string>");
-    const args = xml.split("<key>ProgramArguments</key>")[1]!.split("</array>")[0]!;
-    expect([...args.matchAll(/<string>(.*?)<\/string>/g)].map((m) => m[1])).toEqual([
-      "/opt/node/bin/node",
-      "/Users/me/&lt;cli&gt;&amp;/index.js",
-      "record",
-      "send",
-      "--quiet",
-    ]);
-  });
-});
 
 describe("what may reach a remote shell", () => {
   it("refuses a host or a path a shell could misread", () => {
@@ -158,28 +95,5 @@ describe("one sender at a time", () => {
     const mine = takeLock(lock)!;
     mine();
     expect(fs.existsSync(lock)).toBe(false);
-  });
-});
-
-describe("install checks the app it puts on the Mac", () => {
-  const ADHOC = "Executable=/x/SynapRecorder\nIdentifier=live.synap.recorder\nFormat=app bundle\nCodeDirectory v=20400 size=1 flags=0x20002(adhoc,linker-signed) hashes=1\nSignature=adhoc\nTeamIdentifier=not set\n";
-  const SIGNED = "Identifier=live.synap.recorder\nAuthority=Developer ID Application: Someone (TEAM123456)\nTeamIdentifier=TEAM123456\nRuntime Version=26.0.0\n";
-
-  it("reads codesign's facts", () => {
-    expect(signatureFacts(ADHOC)).toEqual({ identifier: "live.synap.recorder", teamId: null, adhoc: true });
-    expect(signatureFacts(SIGNED)).toEqual({ identifier: "live.synap.recorder", teamId: "TEAM123456", adhoc: false });
-  });
-
-  it("refuses another app, an ad-hoc build without --allow-adhoc, and a Developer ID build from another or unknown team", () => {
-    expect(signatureRefusal(signatureFacts(SIGNED.replace("live.synap.recorder", "com.evil.app")), { expectedTeamId: "TEAM123456" })).toMatch(/com\.evil\.app/);
-    expect(signatureRefusal(signatureFacts(ADHOC), {})).toMatch(/--allow-adhoc/);
-    expect(signatureRefusal(signatureFacts(ADHOC), { allowAdhoc: true })).toBeNull();
-    expect(signatureRefusal(signatureFacts(SIGNED), { expectedTeamId: "OTHER00000" })).toMatch(/not OTHER00000/);
-    expect(signatureRefusal(signatureFacts(SIGNED), {})).toMatch(/not 8H6P3KBBGK/);
-    expect(signatureRefusal(signatureFacts(SIGNED), { expectedTeamId: "TEAM123456" })).toBeNull();
-  });
-
-  it("accepts an official build signed by the recorder's team with no --team-id", () => {
-    expect(signatureRefusal(signatureFacts(SIGNED.replaceAll("TEAM123456", "8H6P3KBBGK")), {})).toBeNull();
   });
 });

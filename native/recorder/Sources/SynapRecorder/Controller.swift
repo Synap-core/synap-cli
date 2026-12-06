@@ -4,7 +4,7 @@ import Foundation
 import RecorderCore
 import ScreenCaptureKit
 
-/// The segment rules (plan e9fd2134, L1):
+/// The segment rules:
 /// - an app on the list comes to the front → a clip starts (or the paused one
 ///   of the same app resumes);
 /// - the person switches to an app that is not on the list → the clip pauses;
@@ -22,8 +22,15 @@ import ScreenCaptureKit
 /// the matching windows before frames are written again.
 ///
 /// Fails closed: settings that do not parse, no app on the list, Screen
-/// Recording not allowed, the outbox at its limit: nothing is recorded, and
-/// the menu says why.
+/// Recording not allowed, the outbox at its limit, the storage folder gone,
+/// no library to send to (a capability install): nothing is recorded, and
+/// the menu AND Synap say why (`{tools}/screen-recorder/state.json`, read by
+/// Synap's runner on every check: the computer page shows the reason).
+///
+/// Settings: the capability's file (`{tools}/screen-recorder/settings.json`,
+/// written by Synap's runner) when it exists; else, for a recorder installed
+/// before the capability, `~/.synap/recorder.json`. Once the capability's
+/// file exists it is the only source, broken or not.
 final class Controller {
     enum Phase: String {
         case idle, recording, paused, off
@@ -31,9 +38,19 @@ final class Controller {
         case settingsError = "settings-error"
         case diskFull = "disk-full"
         case screenLocked = "screen-locked"
+        /// No storage folder, or no library to send to: said in `problem`.
+        case blocked
     }
 
-    private let paths = RecorderPaths.current
+    private var paths = RecorderPaths.current
+    /// The capability's settings, when Synap installed the recorder (nil: legacy file).
+    private(set) var toolConfig: ToolConfig?
+    private var settingsSource: URL?
+    private(set) var storageProblem: String?
+    private var ruleConflict: String?
+    private var senderNote: String?
+    private var lastToolState: (state: ToolState, reason: String?)?
+    private var toolStateSince = Date()
     private(set) var settings = RecorderSettings()
     private var settingsStamp: Date?
     private(set) var settingsProblem: String?
@@ -60,12 +77,15 @@ final class Controller {
     var onChange: (() -> Void)?
 
     var currentApp: String? { clip?.app }
+    /// The folder "Show clips in Finder" opens.
+    var clipsFolder: URL { settings.mode == "buffer" ? paths.buffer : paths.outbox }
     var isUserPaused: Bool { userPaused }
 
     func boot() {
-        paths.ensure()
-        sweepRecording()
+        paths.ensureAppRoot()
         reloadSettings(force: true)
+        storageProblem = paths.ensureClipFolders()
+        if storageProblem == nil { sweepRecording() } else { setPhase(.blocked) }
         let ws = NSWorkspace.shared.notificationCenter
         ws.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] note in
             self?.frontChanged(to: note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
@@ -125,17 +145,31 @@ final class Controller {
         settingsTimer?.invalidate()
         closeClip(reason: "recorder quit") { [weak self] in
             self?.phase = .off
-            self?.writeState(running: false)
+            self?.writeState(running: false, quitting: true)
             exit()
         }
     }
 
-    /// What the menu says when nothing records.
+    /// Everything that keeps the recorder from recording, as Synap reads it.
+    var conditions: RecorderConditions {
+        var c = RecorderConditions()
+        c.settingsProblem = settingsProblem
+        c.storageProblem = storageProblem
+        c.permissionMissing = !CGPreflightScreenCaptureAccess()
+        c.noApps = settingsProblem == nil && settings.apps.isEmpty
+        c.noLibrary = settingsProblem == nil && toolConfig != nil && toolConfig?.library == nil
+        c.diskProblem = diskProblem
+        c.userPaused = userPaused
+        c.ruleConflict = ruleConflict
+        c.senderProblem = senderNote
+        return c
+    }
+
+    /// What the menu says when nothing records (the same words Synap shows).
     var problem: String? {
-        if let settingsProblem { return "Settings: \(settingsProblem)" }
-        if let diskProblem { return "Stopped: \(diskProblem)" }
-        if settings.apps.isEmpty { return "No app on your list (synap record apps defaults)" }
-        return nil
+        let (state, reason) = toolState(conditions)
+        guard state == .stopped, let reason else { return nil }
+        return reason.prefix(1).uppercased() + reason.dropFirst()
     }
 
     // MARK: timers (common modes: they fire while a menu is open too)
@@ -151,30 +185,58 @@ final class Controller {
     private func housekeeping() {
         guard !quitting else { return }
         reloadSettings(force: false)
+        checkStorage()
         checkDisk()
+        // Screen Recording can be turned on or off in System Settings at any time.
+        writeToolState(quitting: false)
         if phase == .needsPermission, CGPreflightScreenCaptureAccess() {
             setPhase(.idle)
             resumeFromFront()
         }
     }
 
+    /// The capability's settings file when it exists, else the legacy one.
+    private func readSettings() -> Result<(RecorderSettings, ToolConfig?), SettingsError> {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: paths.toolSettings.path) {
+            guard let data = try? Data(contentsOf: paths.toolSettings) else {
+                return .failure(SettingsError("cannot read \(paths.toolSettings.path)"))
+            }
+            return RecorderSettings.parseTool(data, home: paths.home.path).map { ($0.settings, $0) }
+        }
+        let data = fm.fileExists(atPath: paths.legacySettings.path) ? try? Data(contentsOf: paths.legacySettings) : nil
+        return RecorderSettings.parse(data).map { ($0, nil) }
+    }
+
     private func reloadSettings(force: Bool) {
-        let stamp = (try? FileManager.default.attributesOfItem(atPath: paths.settings.path)[.modificationDate]) as? Date
-        guard force || stamp != settingsStamp else { return }
+        let fm = FileManager.default
+        let source = fm.fileExists(atPath: paths.toolSettings.path) ? paths.toolSettings : paths.legacySettings
+        let stamp = (try? fm.attributesOfItem(atPath: source.path)[.modificationDate]) as? Date
+        guard force || stamp != settingsStamp || source != settingsSource else { return }
         settingsStamp = stamp
-        let data = FileManager.default.fileExists(atPath: paths.settings.path) ? try? Data(contentsOf: paths.settings) : nil
-        switch RecorderSettings.parse(data) {
+        settingsSource = source
+        switch readSettings() {
         case .failure(let error):
             // Fail closed: never the defaults, never the last good list.
             settingsProblem = error.message
             appendLog("settings refused: \(error.message): recording nothing")
             closeClip(reason: "the settings file is not valid")
             setPhase(.settingsError)
-        case .success(let loaded):
+        case .success(let (loaded, tool)):
             let wasBroken = settingsProblem != nil
             settingsProblem = nil
-            let changed = loaded != settings
+            let changed = loaded != settings || tool != toolConfig
+            let newStorage = tool.map { URL(fileURLWithPath: $0.storage, isDirectory: true) }
+            if newStorage != paths.storage {
+                // The clip being written stays where it started; the next one goes to the new folder.
+                closeClip(reason: "the storage folder changed")
+                paths.storage = newStorage
+                storageProblem = paths.ensureClipFolders()
+                if let tool { appendLog("storage: \(tool.storage)") }
+                if !force { setPhase(storageProblem == nil ? .idle : .blocked) }
+            }
             settings = loaded
+            toolConfig = tool
             if wasBroken { setPhase(.idle) }
             if (changed || wasBroken) && !force {
                 appendLog("settings changed")
@@ -186,6 +248,21 @@ final class Controller {
         }
     }
 
+    /// The storage folder (an external disk can be unplugged at any time).
+    private func checkStorage() {
+        let problem = paths.ensureClipFolders()
+        guard problem != storageProblem else { return }
+        storageProblem = problem
+        if let problem {
+            appendLog("stopped: \(problem)")
+            closeClip(reason: "storage folder gone")
+            setPhase(.blocked)
+        } else {
+            setPhase(.idle)
+            resumeFromFront()
+        }
+    }
+
     private func checkDisk() {
         let fm = FileManager.default
         var bytes: Int64 = 0
@@ -194,9 +271,13 @@ final class Controller {
                 bytes += Int64((try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
             }
         }
-        let free = (try? paths.root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+        // The free space of the disk that holds the clips (the storage folder's, not always the Mac's own).
+        let free = (try? paths.clipsRoot.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
             .volumeAvailableCapacityForImportantUsage
         let reached = limitReached(outboxBytes: bytes, freeBytes: free, maxOutboxGB: settings.maxOutboxGB, minFreeGB: settings.minFreeGB)
+        // The clips leaving this Mac: the sender's last word (written by `synap record send`).
+        let waiting = ((try? fm.contentsOfDirectory(atPath: paths.outbox.path)) ?? []).filter { $0.hasSuffix(".json") }.count
+        senderNote = senderProblem(try? Data(contentsOf: paths.senderStatus), now: Date(), waitingClips: waiting)
         if reached != diskProblem {
             diskProblem = reached
             if let reached {
@@ -214,6 +295,7 @@ final class Controller {
 
     private var canRecord: Bool {
         !userPaused && !quitting && !screenLocked && settingsProblem == nil && diskProblem == nil
+            && storageProblem == nil && !(toolConfig != nil && toolConfig?.library == nil)
     }
 
     private func resumeFromFront() {
@@ -223,9 +305,15 @@ final class Controller {
     private func frontChanged(to app: NSRunningApplication?) {
         guard canRecord else { return }
         guard let app, app.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
-        let rule = ruleFor(bundleId: app.bundleIdentifier, rules: settings.apps, defaultBrowser: defaultBrowserBundleId())
         let title = frontWindow(currentWindows(), pid: app.processIdentifier)?.title
-        guard let rule, titleMatches(rule, title: title, appName: app.localizedName) else {
+        let choice = resolveRule(bundleId: app.bundleIdentifier, rules: settings.apps, defaultBrowser: defaultBrowserBundleId(),
+                                 title: title, appName: app.localizedName)
+        if choice.conflict != ruleConflict {
+            ruleConflict = choice.conflict
+            if let conflict = choice.conflict { appendLog(conflict) }
+            writeState()
+        }
+        guard let rule = choice.rule, titleMatches(rule, title: title, appName: app.localizedName) else {
             awayFromList()
             return
         }
@@ -442,10 +530,13 @@ final class Controller {
         clipWindowIDs = []
         if phase == .recording || phase == .paused { phase = .idle }
         let mode = settings.mode
+        // Where the clip goes is decided now: the storage folder may change before it is finished.
+        let target = mode == "buffer" ? paths.buffer : paths.outbox
+        let recordingDir = paths.recording
         clip.finish(device: device) { [weak self] info in
             guard let self else { return }
             if let info {
-                self.deliver(info: info, video: clip.fileURL, mode: mode)
+                self.deliver(info: info, video: clip.fileURL, target: target, recordingDir: recordingDir)
                 appendLog("closed \(info.name) (\(reason)): \(info.durationMs / 1000) s, \(info.bytes) bytes")
             } else {
                 appendLog("dropped an empty clip (\(reason))")
@@ -462,12 +553,11 @@ final class Controller {
     /// first, then its info file. The sender treats a clip as finished only
     /// once BOTH are there, and a rename in one folder tree is atomic. A name
     /// already taken is never overwritten: the clip goes to `unfinished/`.
-    private func deliver(info: ClipInfo, video: URL, mode: String) {
+    private func deliver(info: ClipInfo, video: URL, target: URL, recordingDir: URL) {
         let fm = FileManager.default
-        let target = mode == "buffer" ? paths.buffer : paths.outbox
         let finalVideo = target.appendingPathComponent("\(info.name).mp4")
         let finalSidecar = target.appendingPathComponent("\(info.name).json")
-        let sidecar = paths.recording.appendingPathComponent("\(info.name).json")
+        let sidecar = recordingDir.appendingPathComponent("\(info.name).json")
         do {
             let data = try JSONSerialization.data(withJSONObject: info.json(), options: [.prettyPrinted, .sortedKeys])
             try data.write(to: sidecar)
@@ -525,7 +615,8 @@ final class Controller {
 
     // MARK: state for `synap record status`
 
-    func writeState(running: Bool = true) {
+    func writeState(running: Bool = true, quitting: Bool = false) {
+        writeToolState(quitting: quitting)
         let iso = ISO8601DateFormatter()
         var state: [String: Any] = [
             "pid": Int(ProcessInfo.processInfo.processIdentifier),
@@ -535,6 +626,8 @@ final class Controller {
             "mode": settings.mode,
             "device": device,
             "permission": CGPreflightScreenCaptureAccess() ? "granted" : "missing",
+            "clipsRoot": paths.clipsRoot.path,
+            "settingsFile": (settingsSource ?? paths.legacySettings).path,
             "updatedAt": iso.string(from: Date()),
         ]
         if let clip {
@@ -550,6 +643,31 @@ final class Controller {
         guard (try? data.write(to: tmp)) != nil else { return }
         if (try? FileManager.default.replaceItemAt(paths.state, withItemAt: tmp)) == nil {
             try? FileManager.default.moveItem(at: tmp, to: paths.state)
+        }
+    }
+
+    /// `{tools}/screen-recorder/state.json`, the runner's contract: written
+    /// only for a capability install, only when the state or its reason
+    /// changes (`since` = when it did), atomically (a temporary file renamed
+    /// over it: the runner never reads half a file).
+    private func writeToolState(quitting: Bool) {
+        guard toolConfig != nil || FileManager.default.fileExists(atPath: paths.toolSettings.path) else { return }
+        var (state, reason) = toolState(conditions)
+        if quitting, state == .running { (state, reason) = (.stopped, "Synap Recorder quit (it starts again at the next login)") }
+        if let last = lastToolState, last.state == state, last.reason == reason { return }
+        if lastToolState == nil || lastToolState?.state != state || lastToolState?.reason != reason { toolStateSince = Date() }
+        lastToolState = (state, reason)
+        let data = toolStateJSON(state: state, reason: reason, since: toolStateSince)
+        let fm = FileManager.default
+        try? fm.createDirectory(at: paths.toolDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let tmp = paths.toolDir.appendingPathComponent(".state.json.\(ProcessInfo.processInfo.processIdentifier).tmp")
+        guard (try? data.write(to: tmp)) != nil else {
+            appendLog("cannot write \(paths.toolState.path)")
+            return
+        }
+        if rename(tmp.path, paths.toolState.path) != 0 {
+            appendLog("cannot write \(paths.toolState.path): \(String(cString: strerror(errno)))")
+            try? fm.removeItem(at: tmp)
         }
     }
 }

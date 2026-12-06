@@ -1,0 +1,218 @@
+{
+  "cases": [
+    {
+      "name": "an app chosen whole records every window",
+      "values": {
+        "apps": [
+          "com.apple.mail"
+        ]
+      },
+      "rules": [
+        {
+          "bundleId": "com.apple.mail"
+        }
+      ],
+      "defaultBrowser": "com.google.Chrome",
+      "front": "com.apple.mail",
+      "title": "Inbox",
+      "expect": {
+        "record": true,
+        "windowTitle": null
+      }
+    },
+    {
+      "name": "the default browser narrowed to Gmail records a Gmail window",
+      "values": {
+        "apps": [
+          "default-browser"
+        ],
+        "windowTitles": [
+          {
+            "app": "default-browser",
+            "title": "Gmail"
+          }
+        ]
+      },
+      "rules": [
+        {
+          "bundleId": "default-browser",
+          "windowTitle": "Gmail"
+        }
+      ],
+      "defaultBrowser": "com.google.Chrome",
+      "front": "com.google.Chrome",
+      "title": "Inbox - someone@example.com - Gmail",
+      "expect": {
+        "record": true,
+        "windowTitle": "Gmail"
+      }
+    },
+    {
+      "name": "the default browser narrowed to Gmail does not record another page",
+      "values": {
+        "apps": [
+          "default-browser"
+        ],
+        "windowTitles": [
+          {
+            "app": "default-browser",
+            "title": "Gmail"
+          }
+        ]
+      },
+      "rules": [
+        {
+          "bundleId": "default-browser",
+          "windowTitle": "Gmail"
+        }
+      ],
+      "defaultBrowser": "com.google.Chrome",
+      "front": "com.google.Chrome",
+      "title": "Bank - Accounts",
+      "expect": {
+        "record": false
+      }
+    },
+    {
+      "name": "the narrowed default browser AND the same browser chosen whole: nothing recorded, said",
+      "values": {
+        "apps": [
+          "com.google.Chrome",
+          "default-browser"
+        ],
+        "windowTitles": [
+          {
+            "app": "default-browser",
+            "title": "Gmail"
+          }
+        ]
+      },
+      "rules": [
+        {
+          "bundleId": "com.google.Chrome"
+        },
+        {
+          "bundleId": "default-browser",
+          "windowTitle": "Gmail"
+        }
+      ],
+      "defaultBrowser": "com.google.Chrome",
+      "front": "com.google.Chrome",
+      "title": "Bank - Accounts",
+      "expect": {
+        "record": false,
+        "conflict": true
+      }
+    },
+    {
+      "name": "the same choices when another browser is the default: Chrome is recorded whole",
+      "values": {
+        "apps": [
+          "com.google.Chrome",
+          "default-browser"
+        ],
+        "windowTitles": [
+          {
+            "app": "default-browser",
+            "title": "Gmail"
+          }
+        ]
+      },
+      "rules": [
+        {
+          "bundleId": "com.google.Chrome"
+        },
+        {
+          "bundleId": "default-browser",
+          "windowTitle": "Gmail"
+        }
+      ],
+      "defaultBrowser": "com.apple.Safari",
+      "front": "com.google.Chrome",
+      "title": "Bank - Accounts",
+      "expect": {
+        "record": true,
+        "windowTitle": null
+      }
+    },
+    {
+      "name": "two titles on one browser: a window of either is recorded",
+      "values": {
+        "apps": [
+          "default-browser"
+        ],
+        "windowTitles": [
+          {
+            "app": "default-browser",
+            "title": "Gmail"
+          },
+          {
+            "app": "default-browser",
+            "title": "Linear"
+          }
+        ]
+      },
+      "rules": [
+        {
+          "bundleId": "default-browser",
+          "windowTitle": "Gmail"
+        },
+        {
+          "bundleId": "default-browser",
+          "windowTitle": "Linear"
+        }
+      ],
+      "defaultBrowser": "com.apple.Safari",
+      "front": "com.apple.Safari",
+      "title": "My issues - Linear",
+      "expect": {
+        "record": true,
+        "windowTitle": "Linear"
+      }
+    },
+    {
+      "name": "a title for an app that is not chosen adds nothing",
+      "values": {
+        "apps": [
+          "com.apple.mail"
+        ],
+        "windowTitles": [
+          {
+            "app": "com.google.Chrome",
+            "title": "Gmail"
+          }
+        ]
+      },
+      "rules": [
+        {
+          "bundleId": "com.apple.mail"
+        }
+      ],
+      "defaultBrowser": "com.google.Chrome",
+      "front": "com.google.Chrome",
+      "title": "Gmail",
+      "expect": {
+        "record": false
+      }
+    },
+    {
+      "name": "no default browser known: the alias records nothing",
+      "values": {
+        "apps": [
+          "default-browser"
+        ]
+      },
+      "rules": [
+        {
+          "bundleId": "default-browser"
+        }
+      ],
+      "defaultBrowser": null,
+      "front": "com.google.Chrome",
+      "title": "x",
+      "expect": {
+        "record": false
+      }
+    }
+  ]
+}

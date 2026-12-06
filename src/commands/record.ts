@@ -1,21 +1,26 @@
 /**
  * synap record — Synap Recorder, the menu-bar app that records the windows of
- * the apps you chose while one of them is in front, and its sender (plan
- * e9fd2134 L1, decision 28c98429).
+ * the apps you chose while one of them is in front, and its sender. The
+ * recorder is a capability (`screen-recorder`): the pod installs it on this Mac through the
+ * one install flow, with its settings, and Synap's runner owns its login item
+ * (`live.synap.tool.screen-recorder`). These commands are thin doors onto that:
  *
- *   synap record install            download the app, open it (grant Screen Recording)
- *   synap record start | stop       the app at login + the sender every minute (launchd)
- *   synap record status             what records, what waits to be sent, and why
- *   synap record apps add|remove|list
- *   synap record config [set <key> <value>]
- *   synap record keep <minutes>     buffer mode: send the last N minutes
- *   synap record send               one pass over the outbox
- *   synap record promote <clip>     a library clip → a pod recording (Content OS)
+ *   synap record install [--storage …] [--library …]   ask the pod to install it here, with settings
+ *   synap record config [set <key> <value>]             the settings: changed through the pod
+ *   synap record start | stop                            turn its login item on / off (Login Items)
+ *   synap record status                                  what records, what waits to be sent, and why
+ *   synap record apps add|remove|list|defaults           the `apps` setting, through the pod
+ *   synap record keep <minutes>                          buffer mode: send the last N minutes
+ *   synap record send                                    one pass over the outbox
+ *   synap record promote <clip>                          a library clip → a pod recording (Content OS)
  *
- * The app writes `~/.synap/recorder/outbox/<name>.{mp4,json}`; `send` copies
- * each clip to `<sshHost>:<path>/_incoming/` (rsync over SSH), asks the pod's
- * `library.add` door to index it, and deletes the Mac's copy only once the
- * pod confirms the row (D7). See src/lib/recorder/*.
+ * The app writes `<storage>/outbox/<name>.{mp4,json}`; `send` copies each
+ * clip to `<host>:<path>/_incoming/` (rsync over SSH; host and path are the
+ * library's location, read from the pod), asks the pod's `library.add` door
+ * to index it, and deletes the Mac's copy only once the pod confirms the row
+ * (D7). The worker (`synap worker`) runs `send` every minute while the
+ * capability is installed (`lib/recorder/sender-loop.ts`). See
+ * src/lib/recorder/*.
  */
 
 import fs from "node:fs";
@@ -25,6 +30,7 @@ import { log } from "../utils/logger.js";
 import { hubGet, renderHubError, resolveHubConfig } from "../lib/hub-client.js";
 import { classifyProposalStatus, statusOf } from "./proposals-await.js";
 import { getActivePodConfig } from "../lib/pod.js";
+import { readJsonStrict, writeFileAtomic } from "../lib/atomic-file.js";
 import {
   DEFAULT_APPS,
   DEFAULT_BROWSER,
@@ -40,6 +46,19 @@ import {
   type RecorderSettings,
 } from "../lib/recorder/settings.js";
 import {
+  RECORDER_CAPABILITY,
+  RECORDER_LOGIN_ITEM,
+  SENDER_KEYS,
+  TOOL_SETTING_KEYS,
+  libraryLocationOf,
+  loadRecorderConfig,
+  parseLocation,
+  toolSettingsFile,
+  toolStateFile,
+  type RecorderConfig,
+  type ToolValues,
+} from "../lib/recorder/tool.js";
+import {
   expireUnsent,
   listClips,
   moveToOutbox,
@@ -54,29 +73,18 @@ import {
 } from "../lib/recorder/outbox.js";
 import { libraryDoor, podMcp } from "../lib/recorder/library-door.js";
 import { resolveRecorderKey } from "../lib/recorder/key.js";
-import { afterRecordingApproval, uploadRecording } from "../lib/recorder/recording-asset.js";
+import { uploadRecording, afterRecordingApproval } from "../lib/recorder/recording-asset.js";
 import {
   APP_LABEL,
   APP_NAME,
   SENDER_LABEL,
-  agentLoaded,
-  appAgentPlist,
-  bootoutAgent,
-  bootstrapAgent,
-  download,
-  findRecorderRelease,
-  globalCliEntry,
   isRecorderProcess,
   launchAgentPath,
-  plistCliEntry,
   rsyncFrom,
   rsyncTo,
   run,
-  senderAgentPlist,
   sha256File,
-  signatureRefusal,
   sshRun,
-  verifyAppSignature,
 } from "../lib/recorder/system.js";
 
 interface Common {
@@ -96,12 +104,9 @@ function requireMac(): void {
   }
 }
 
-function installedApp(paths: RecorderPaths): string | null {
-  for (const dir of [paths.appDir, "/Applications"]) {
-    const app = path.join(dir, APP_NAME);
-    if (fs.existsSync(path.join(app, "Contents", "MacOS", "SynapRecorder"))) return app;
-  }
-  return null;
+/** What the recorder reads: the capability's files when they exist, else the legacy file. */
+function recorderConfig(): RecorderConfig {
+  return loadRecorderConfig({ activePodUrl: () => getActivePodConfig()?.podUrl });
 }
 
 interface RecorderState {
@@ -114,8 +119,10 @@ interface RecorderState {
   lastError?: string;
   updatedAt?: string;
   version?: string;
+  clipsRoot?: string;
 }
 
+/** The app's detailed state (`~/.synap/recorder/state.json`): pid, phase, the clip being written. */
 function readState(paths: RecorderPaths): RecorderState | null {
   if (!fs.existsSync(paths.state)) return null;
   return JSON.parse(fs.readFileSync(paths.state, "utf8")) as RecorderState;
@@ -132,185 +139,244 @@ function alive(pid: number | undefined): boolean {
   }
 }
 
+function domain(): string {
+  return `gui/${process.getuid ? process.getuid() : 501}`;
+}
+
+// ─── the legacy install (before the capability) ───────────────────────────────
+
+export interface LegacyRetireDeps {
+  home: string;
+  /** `launchctl bootout gui/<uid>/<label>`; true when it was loaded. */
+  bootout: (label: string) => Promise<boolean>;
+}
+
+/**
+ * Retire what `synap record install` / `start` set up before the recorder was
+ * a capability: the two LaunchAgents (the app, `live.synap.recorder`, and the
+ * sender every minute, `live.synap.recorder.sender`) are booted out and their
+ * plists deleted, and the app copy in ~/Applications is removed (the runner
+ * keeps its own under `{tools}`; two copies with one bundle id confuse the
+ * Screen Recording permission). Only those exact paths: nothing else is
+ * touched. Returns what it did, one line each.
+ */
+export async function retireLegacyInstall(deps: LegacyRetireDeps): Promise<string[]> {
+  const done: string[] = [];
+  for (const label of [APP_LABEL, SENDER_LABEL]) {
+    // Booted out first, so the app finishes its open clip before its plist goes.
+    if (await deps.bootout(label)) done.push(`stopped ${label}`);
+    const plist = launchAgentPath(label, deps.home);
+    if (fs.existsSync(plist)) {
+      fs.rmSync(plist);
+      done.push(`removed ${plist}`);
+    }
+  }
+  const oldApp = path.join(recorderPaths(deps.home).appDir, APP_NAME);
+  if (fs.existsSync(path.join(oldApp, "Contents", "MacOS", "SynapRecorder"))) {
+    fs.rmSync(oldApp, { recursive: true, force: true });
+    done.push(`removed ${oldApp}`);
+  }
+  return done;
+}
+
+async function bootoutLabel(label: string): Promise<boolean> {
+  try {
+    await run("/bin/launchctl", ["bootout", `${domain()}/${label}`], { timeoutMs: 30_000 });
+    return true;
+  } catch (err) {
+    // `bootout` of an agent that is not loaded is the one expected failure.
+    if (/No such process|Could not find service|not find|113/i.test((err as Error).message)) return false;
+    throw err;
+  }
+}
+
+async function loadedLabel(label: string): Promise<boolean> {
+  try {
+    await run("/bin/launchctl", ["print", `${domain()}/${label}`], { timeoutMs: 30_000 });
+    return true;
+  } catch (err) {
+    if (/Could not find service|not find|113/i.test((err as Error).message)) return false;
+    throw err;
+  }
+}
+
+// ─── settings through the pod ─────────────────────────────────────────────────
+
+/** A value as typed: JSON when it parses (`60`, `true`, `["com.apple.mail"]`), else the plain string. */
+export function parseSettingValue(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * The settings a `config set` sends to the pod: one key of the capability's
+ * (`TOOL_SETTING_KEYS`). A sender knob (`podUrl`, `key`, ...) is local and
+ * answered with where it lives; anything else is refused before the pod is
+ * asked (the pod would refuse it too, strictly).
+ */
+export function settingsChange(key: string, raw: string): Record<string, unknown> {
+  if ((TOOL_SETTING_KEYS as readonly string[]).includes(key)) {
+    const value = parseSettingValue(raw);
+    // `null` clears a setting (the pod then applies its default).
+    return { [key]: value };
+  }
+  const root = key.split(".")[0]!;
+  if ((SENDER_KEYS as readonly string[]).includes(root)) {
+    throw new Error(`${key} is the sender's own setting on this Mac, not the recorder's: it stays in ~/.synap/recorder.json (synap record config set ${key} <value> --local)`);
+  }
+  throw new Error(`${key} is not a recorder setting. Settings: ${TOOL_SETTING_KEYS.join(", ")}`);
+}
+
+/** The `apps` and `windowTitles` after an add (the same app with a window title narrows it to those windows). */
+export function appsAfterAdd(values: ToolValues, bundleId: string, windowTitle?: string): Pick<ToolValues, "apps" | "windowTitles"> {
+  const apps = [...(values.apps ?? [])];
+  if (!apps.includes(bundleId)) apps.push(bundleId);
+  let windowTitles = [...(values.windowTitles ?? [])];
+  if (windowTitle && !windowTitles.some((t) => t.app === bundleId && t.title === windowTitle)) {
+    windowTitles = [...windowTitles, { app: bundleId, title: windowTitle }];
+  }
+  return { apps, windowTitles };
+}
+
+/** The `apps` and `windowTitles` after a remove; null when nothing matched (said, never a silent success). */
+export function appsAfterRemove(values: ToolValues, bundleId: string, windowTitle?: string): Pick<ToolValues, "apps" | "windowTitles"> | null {
+  const apps = values.apps ?? [];
+  const titles = values.windowTitles ?? [];
+  if (windowTitle !== undefined) {
+    const kept = titles.filter((t) => !(t.app === bundleId && t.title === windowTitle));
+    if (kept.length === titles.length) return null;
+    // The app's last title gone: the app goes too (it would otherwise widen to every window).
+    const stillNarrowed = kept.some((t) => t.app === bundleId);
+    return { apps: stillNarrowed ? apps : apps.filter((a) => a !== bundleId), windowTitles: kept };
+  }
+  if (!apps.includes(bundleId)) return null;
+  return { apps: apps.filter((a) => a !== bundleId), windowTitles: titles.filter((t) => t.app !== bundleId) };
+}
+
+/** The suggested apps (DEFAULT_APPS) as the capability's values. */
+export function defaultAppsValues(): Pick<ToolValues, "apps" | "windowTitles"> {
+  let v: ToolValues = { apps: [], windowTitles: [] };
+  for (const a of DEFAULT_APPS) v = { ...v, ...appsAfterAdd(v, a.bundleId, a.windowTitle) };
+  return { apps: v.apps, windowTitles: v.windowTitles };
+}
+
+/** Ask the pod for an action on this Mac's recorder (install / update), with settings; run it here. */
+async function askPod(action: "install" | "update", settings: Record<string, unknown>): Promise<boolean> {
+  const { toolsAction } = await import("./computer-tools.js");
+  return toolsAction(action, RECORDER_CAPABILITY, { settings });
+}
+
 // ─── install ──────────────────────────────────────────────────────────────────
 
 export interface InstallOpts {
-  from?: string;
-  /** The zip's sha256, required with --from (a release carries its own). */
-  sha256?: string;
-  /** The Apple Team ID a Developer ID build must be signed by (default: this CLI's RECORDER_TEAM_ID). */
-  teamId?: string;
-  /** Install an ad-hoc signed build (no Developer ID). */
-  allowAdhoc?: boolean;
-  open?: boolean;
-  /** Record the suggested apps without asking. */
+  /** The storage folder (where clips wait on this Mac). */
+  storage?: string;
+  /** The id of the library the clips are sent to. */
+  library?: string;
+  mode?: string;
+  /** Record the suggested apps. */
   defaultApps?: boolean;
 }
 
-/** Stop a recorder this CLI did not start through launchd (a verified pid only), and wait for it to finish its clip. */
-async function stopLooseRecorder(paths: RecorderPaths): Promise<void> {
-  const pid = readState(paths)?.pid;
-  if (!(await isRecorderProcess(pid))) return;
-  process.kill(pid!, "SIGTERM");
-  const deadline = Date.now() + 15_000;
-  while (alive(pid) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 300));
-  if (alive(pid)) throw new Error(`Synap Recorder (pid ${pid}) did not quit within 15 s: quit it from its menu, then try again.`);
+/** The settings an install asks for: only what the person gave (the pod fills the defaults). */
+export function installSettings(opts: InstallOpts): Record<string, unknown> {
+  return {
+    ...(opts.storage ? { storage: opts.storage } : {}),
+    ...(opts.library ? { library: opts.library } : {}),
+    ...(opts.mode ? { mode: opts.mode } : {}),
+    ...(opts.defaultApps ? defaultAppsValues() : {}),
+  };
 }
 
-/** The suggested apps, recorded only once the person says yes (or passes --default-apps). */
-async function offerDefaultApps(paths: RecorderPaths, yes: boolean | undefined): Promise<void> {
-  const settings = loadSettings(paths);
-  if (settings.apps.length > 0) return;
-  const list = DEFAULT_APPS.map(appLabel).join(", ");
-  let ok = Boolean(yes);
-  if (!ok && process.stdin.isTTY) {
-    const prompts = (await import("prompts")).default;
-    const answer = await prompts({ type: "confirm", name: "ok", message: `Record ${list}?`, initial: true });
-    ok = answer.ok === true;
-  }
-  if (ok) {
-    saveSettings({ ...settings, apps: DEFAULT_APPS }, paths);
-    log.success(`Recording ${list}.`);
-  } else {
-    log.warn("No app is recorded yet: synap record apps defaults, or synap record apps add <app>");
-  }
-}
-
+/**
+ * `synap record install`: ask the pod to install the `screen-recorder`
+ * capability on this Mac with these settings (the one install flow: the pod
+ * records it, the runner downloads the pinned app, checks its signature,
+ * writes its settings and login item). Then retire a recorder set up before
+ * the capability.
+ */
 export async function recordInstall(opts: InstallOpts): Promise<void> {
   requireMac();
-  const paths = recorderPaths();
-  let work = "";
   try {
-    ensureRecorderDirs(paths);
-    const settings = ensureSettings(paths);
-    if (!settings.podUrl) {
-      const podUrl = getActivePodConfig()?.podUrl;
-      if (podUrl) saveSettings({ ...settings, podUrl }, paths);
+    // The earlier install's recorder goes FIRST: it holds the app lock, and the runner starts the new login item
+    // during the install below (the new copy waits up to 30 s for the lock, then exits 75 and launchd retries).
+    for (const line of await retireLegacyInstall({ home: os.homedir(), bootout: bootoutLabel })) log.dim(`Earlier install: ${line}`);
+    const ok = await askPod("install", installSettings(opts));
+    if (!ok) {
+      process.exitCode = 1;
+      return;
     }
-    work = fs.mkdtempSync(path.join(os.tmpdir(), "synap-recorder-"));
-    const zip = path.join(work, "SynapRecorder.zip");
-    let from = "";
-    let want = "";
-    if (opts.from) {
-      // Fail closed: a zip from anywhere else must come with its checksum.
-      if (!opts.sha256 || !/^[a-f0-9]{64}$/i.test(opts.sha256)) {
-        throw new Error("--from needs --sha256 <the zip's sha256> (the Recorder workflow prints it next to the zip)");
-      }
-      want = opts.sha256.toLowerCase();
-      if (fs.existsSync(opts.from)) fs.copyFileSync(opts.from, zip);
-      else await download(opts.from, zip);
-      from = opts.from;
-    } else {
-      const release = await findRecorderRelease();
-      if (!release) {
-        throw new Error(
-          "No Synap Recorder release yet. Download SynapRecorder.zip from the Recorder workflow's artifact " +
-            "(github.com/Synap-core/synap-cli/actions/workflows/recorder.yml) and run: synap record install --from <zip> --sha256 <sha>"
-        );
-      }
-      if (!release.shaUrl) throw new Error(`${release.tag} has no checksum file: nothing installed`);
-      await download(release.zipUrl, zip);
-      await download(release.shaUrl, `${zip}.sha256`);
-      want = fs.readFileSync(`${zip}.sha256`, "utf8").trim().split(/\s+/)[0]!.toLowerCase();
-      from = release.tag;
-    }
-    const got = await sha256File(zip);
-    if (got !== want) throw new Error(`the download does not match its checksum (${got} ≠ ${want}): nothing installed`);
-    await run("ditto", ["-x", "-k", zip, work]);
-    const extracted = path.join(work, APP_NAME);
-    if (!fs.existsSync(extracted)) throw new Error(`${from} holds no ${APP_NAME}`);
-    const facts = await verifyAppSignature(extracted);
-    const refusal = signatureRefusal(facts, { expectedTeamId: opts.teamId, allowAdhoc: opts.allowAdhoc });
-    if (refusal) throw new Error(`${refusal}: nothing installed`);
-
-    // Replace a running copy: stop it first so its clip is finished.
-    const wasLoaded = await agentLoaded(APP_LABEL);
-    if (wasLoaded) await bootoutAgent(APP_LABEL);
-    await stopLooseRecorder(paths);
-
-    fs.mkdirSync(paths.appDir, { recursive: true });
-    const target = path.join(paths.appDir, APP_NAME);
-    fs.rmSync(target, { recursive: true, force: true });
-    fs.renameSync(extracted, target);
-    log.success(`Installed ${target} (${from}, ${facts.teamId ? `team ${facts.teamId}` : "ad-hoc"})`);
-    await offerDefaultApps(paths, opts.defaultApps);
-
-    if (wasLoaded) {
-      await bootstrapAgent(APP_LABEL, launchAgentPath(APP_LABEL));
-      log.dim("Restarted it at login.");
-    } else if (opts.open !== false) {
-      // One recorder at a time: the app holds a lock, and `start` stops this
-      // copy before launchd runs its own.
-      await run("open", [target]);
-    }
+    if (opts.library) clearLibraryPin(recorderPaths());
     log.blank();
     log.info("First time only: macOS asks to let Synap Recorder record the screen.");
-    log.dim("System Settings › Privacy & Security › Screen Recording: turn Synap Recorder on, then Quit & Reopen.");
-    log.info("Then: synap record start   (records at login, sends every minute)");
+    log.dim("System Settings › Privacy & Security › Screen Recording: turn Synap Recorder on, then reopen it.");
+    log.dim("Its state (recording, paused, stopped and why) shows on this computer's page in Synap, and in synap record status.");
   } catch (e) {
     fail(e);
-  } finally {
-    if (work) fs.rmSync(work, { recursive: true, force: true });
   }
 }
 
 // ─── start / stop ─────────────────────────────────────────────────────────────
 
+/**
+ * Start: turn the capability's login item back on (`launchctl enable`, then
+ * `bootstrap` when it is not loaded, `kickstart` when it is loaded but quit).
+ * Synap's runner wrote it at install; this never writes one.
+ */
 export async function recordStart(): Promise<void> {
   requireMac();
-  const paths = recorderPaths();
   try {
-    ensureRecorderDirs(paths);
-    const settings = ensureSettings(paths);
-    const app = installedApp(paths);
-    if (!app) throw new Error("Synap Recorder is not installed: run `synap record install` first.");
-    const cliEntry = (await globalCliEntry()) ?? fs.realpathSync(process.argv[1] ?? "");
-    const appPlist = launchAgentPath(APP_LABEL);
-    const senderPlist = launchAgentPath(SENDER_LABEL);
-    fs.mkdirSync(path.dirname(appPlist), { recursive: true });
-    fs.writeFileSync(appPlist, appAgentPlist(app, path.join(paths.root, "app.log")));
-    fs.writeFileSync(senderPlist, senderAgentPlist(process.execPath, cliEntry, path.join(paths.root, "sender.log")));
-    // One recorder: a copy opened by `install` stops before launchd runs its own.
-    if (!(await agentLoaded(APP_LABEL))) await stopLooseRecorder(paths);
-    await bootstrapAgent(APP_LABEL, appPlist);
-    await bootstrapAgent(SENDER_LABEL, senderPlist);
-    log.success("Synap Recorder starts at login, and its clips are sent every minute.");
-    log.dim(`Sender: ${cliEntry}`);
-    if (settings.apps.length === 0) {
-      log.warn("No app is recorded yet: synap record apps defaults, or synap record apps add <app>");
-    } else {
-      log.dim(`Recording: ${settings.apps.map(appLabel).join(", ")} (mode ${settings.mode})`);
+    const plist = launchAgentPath(RECORDER_LOGIN_ITEM);
+    if (!fs.existsSync(plist)) {
+      throw new Error("Synap Recorder is not installed from Synap on this Mac: run `synap record install` (or install it from this computer's page).");
     }
-    for (const missing of destinationGaps(settings)) log.warn(`${missing}: clips wait in the outbox until it is set.`);
+    for (const line of await retireLegacyInstall({ home: os.homedir(), bootout: bootoutLabel })) log.dim(`Earlier install: ${line}`);
+    await run("/bin/launchctl", ["enable", `${domain()}/${RECORDER_LOGIN_ITEM}`], { timeoutMs: 30_000 });
+    if (await loadedLabel(RECORDER_LOGIN_ITEM)) {
+      // Loaded but quit from its menu (a clean exit is not restarted): start it now.
+      await run("/bin/launchctl", ["kickstart", `${domain()}/${RECORDER_LOGIN_ITEM}`], { timeoutMs: 30_000 });
+    } else {
+      await run("/bin/launchctl", ["bootstrap", domain(), plist], { timeoutMs: 30_000 });
+    }
+    log.success("Synap Recorder runs, and starts at login. The worker on this Mac sends its clips every minute.");
   } catch (e) {
     fail(e);
   }
 }
 
 /** What the sender still needs before it can send (empty: ready). */
-export function destinationGaps(settings: RecorderSettings): string[] {
+export function destinationGaps(settings: RecorderSettings, source: RecorderConfig["source"] = "legacy"): string[] {
   const gaps: string[] = [];
-  if (!settings.podUrl) gaps.push("No pod (synap record config set podUrl <url>)");
+  if (!settings.podUrl) gaps.push("No pod (synap record config set podUrl <url> --local)");
   const d = settings.destination;
   if (d.kind === "library") {
-    if (!d.libraryId) gaps.push("No library (synap record config set destination.libraryId <id>)");
-    if (!d.sshHost) gaps.push("No library host (synap record config set destination.sshHost <host>)");
-    if (!d.path) gaps.push("No library path (synap record config set destination.path </path/on/host>)");
+    if (!d.libraryId) {
+      gaps.push(source === "tool" ? "No library (synap record config set library <id>)" : "No library (synap record config set destination.libraryId <id>)");
+    }
+    if (source === "legacy") {
+      if (!d.sshHost) gaps.push("No library host (synap record config set destination.sshHost <host>)");
+      if (!d.path) gaps.push("No library path (synap record config set destination.path </path/on/host>)");
+    }
   }
   return gaps;
 }
 
-export async function recordStop(opts: { all?: boolean }): Promise<void> {
+/**
+ * Stop: turn the login item off (`launchctl disable` + `bootout`), the way
+ * Login Items does: Synap's runner then reads it as paused ("turned off by
+ * you") and never starts it again on an update. The app finishes its open
+ * clip; the worker keeps sending what is in the outbox.
+ */
+export async function recordStop(): Promise<void> {
   requireMac();
   try {
-    const was = await bootoutAgent(APP_LABEL);
+    await run("/bin/launchctl", ["disable", `${domain()}/${RECORDER_LOGIN_ITEM}`], { timeoutMs: 30_000 });
+    const was = await bootoutLabel(RECORDER_LOGIN_ITEM);
     log.success(was ? "Stopped Synap Recorder (its open clip is finished and sent)." : "Synap Recorder was not running.");
-    if (opts.all) {
-      await bootoutAgent(SENDER_LABEL);
-      log.dim("The sender is stopped too: clips left in the outbox wait for `synap record send`.");
-    } else {
-      log.dim("The sender keeps sending what is in the outbox (stop it too: synap record stop --all).");
-    }
+    log.dim("It stays off at login until `synap record start`. Clips already recorded are still sent.");
   } catch (e) {
     fail(e);
   }
@@ -319,11 +385,13 @@ export async function recordStop(opts: { all?: boolean }): Promise<void> {
 // ─── status ───────────────────────────────────────────────────────────────────
 
 export async function recordStatus(opts: Common): Promise<void> {
-  const paths = recorderPaths();
   try {
-    const settings = loadSettings(paths);
-    const state = readState(paths);
+    const config = recorderConfig();
+    const { settings, paths } = config;
+    const state = readState(recorderPaths());
     const running = alive(state?.pid) && state?.running !== false;
+    const { readToolState } = await import("../lib/host/tool-setup.js");
+    const tool = config.source === "tool" ? readToolState(toolStateFile()) : null;
     const outbox = listClips(paths.outbox);
     const waiting = outbox.clips.map((c) => ({ name: c.name, state: readSendState(c.dir, c.name) }));
     const buffered = listClips(paths.buffer).clips.length;
@@ -334,23 +402,22 @@ export async function recordStatus(opts: Common): Promise<void> {
     } catch (err) {
       key = `none: ${(err as Error).message}`;
     }
-    const agents = process.platform === "darwin"
-      ? { app: await agentLoaded(APP_LABEL), sender: await agentLoaded(SENDER_LABEL) }
-      : { app: false, sender: false };
-    // The sender runs the CLI its plist names: gone, or not the global one any more, it is stale.
-    const senderPlist = launchAgentPath(SENDER_LABEL);
-    const senderCli = fs.existsSync(senderPlist) ? plistCliEntry(fs.readFileSync(senderPlist, "utf8")) : null;
-    const globalCli = process.platform === "darwin" ? await globalCliEntry() : null;
-    const senderStale = Boolean(senderCli && (!fs.existsSync(senderCli) || (globalCli && globalCli !== senderCli)));
+    const loginItem = process.platform === "darwin" ? await loadedLabel(RECORDER_LOGIN_ITEM) : false;
+    const legacyAgents = process.platform === "darwin" ? (await loadedLabel(APP_LABEL)) || (await loadedLabel(SENDER_LABEL)) : false;
     const expireBefore = Date.now() - settings.expireUnsentDays * 86_400_000;
     const expiring = waiting.filter((w) => w.state?.stage === "refused" || w.state?.stage === "proposed").map((w) => w.name);
     const unfinished = fs.existsSync(paths.unfinished) ? fs.readdirSync(paths.unfinished).length : 0;
+    const sender = readJsonStrict<SenderStatus>(senderStatusFile(paths));
     const report = {
-      installed: installedApp(paths),
+      source: config.source,
+      settingsFile: config.source === "tool" ? toolSettingsFile() : paths.settings,
+      toolState: tool?.state ?? null,
+      toolStateProblem: tool?.problem ?? null,
       running,
       state,
-      agents,
-      settingsFile: paths.settings,
+      loginItem,
+      legacyAgents,
+      storage: config.storage ?? paths.root,
       mode: settings.mode,
       apps: settings.apps,
       destination: settings.destination,
@@ -359,27 +426,34 @@ export async function recordStatus(opts: Common): Promise<void> {
       skipped: outbox.skipped,
       buffered,
       sent,
-      senderCli,
-      senderStale,
-      gaps: destinationGaps(settings),
+      gaps: destinationGaps(settings, config.source),
       expiring,
       expireBefore: new Date(expireBefore).toISOString(),
       unfinished,
+      sender,
+      senderRecent: Boolean(sender?.lastAttemptAt && Date.now() - Date.parse(sender.lastAttemptAt) < 10 * 60_000),
     };
     if (opts.json) {
       console.log(JSON.stringify(report, null, 2));
       return;
     }
     log.heading("Synap Recorder");
-    log.info(`App: ${report.installed ?? "not installed (synap record install)"}`);
+    if (config.source === "legacy") {
+      log.warn("Installed before the recorder was a capability: run `synap record install` to move it under Synap's install flow.");
+    }
+    if (tool?.state) {
+      const s = tool.state;
+      log.info(`State: ${s.state}${s.reason ? `: ${s.reason}` : ""}${s.since ? ` (since ${s.since})` : ""}`);
+    } else if (tool?.problem) {
+      log.warn(`State: unreadable (${tool.problem})`);
+    }
     log.info(`Now: ${running ? `${state?.phase ?? "running"}${state?.app ? `, ${state.app}` : ""}` : "not running"}`);
-    if (state?.permission === "missing") log.warn("Screen Recording is not allowed yet: System Settings › Privacy & Security › Screen Recording.");
     if (state?.lastError) log.warn(`Last problem: ${state.lastError}`);
-    log.info(`At login: ${agents.app ? "yes" : "no"} · sender every minute: ${agents.sender ? "yes" : "no"}`);
+    log.info(`At login: ${loginItem ? "yes" : "no"}${legacyAgents ? " (an earlier install's agents are loaded too: synap record install retires them)" : ""}`);
+    log.info(`Storage: ${report.storage}`);
     log.info(`Mode: ${settings.mode}${settings.mode === "buffer" ? ` (last ${settings.bufferMinutes} min, ${buffered} clip(s) kept)` : ""}`);
     log.info(`Apps: ${settings.apps.length ? settings.apps.map(appLabel).join(", ") : "none yet (synap record apps defaults)"}`);
     for (const gap of report.gaps) log.warn(gap);
-    if (senderStale) log.warn(`The sender runs ${senderCli}, which is gone or not the global synap: run synap record start again.`);
     if (unfinished) log.warn(`${unfinished} unfinished file(s) from a crash kept in ${paths.unfinished} (not sent).`);
     if (expiring.length) {
       log.warn(`${expiring.length} clip(s) refused or waiting for approval are deleted ${settings.expireUnsentDays} days after they were recorded.`);
@@ -387,11 +461,15 @@ export async function recordStatus(opts: Common): Promise<void> {
     const dest = settings.destination;
     log.info(
       dest.kind === "library"
-        ? `Destination: ${dest.sshHost}:${dest.path} (library ${dest.libraryId || "not set"})`
+        ? `Destination: library ${dest.libraryId || "not set"}${dest.sshHost ? ` (${dest.sshHost}:${dest.path})` : config.source === "tool" ? " (its location is read from the pod when sending)" : ""}`
         : `Destination: the pod (space ${dest.workspaceId})`
     );
     log.info(`Key: ${key}`);
     log.info(`Sent: ${sent} · waiting: ${waiting.length}`);
+    if (report.sender?.problem) log.warn(`The sender's last pass (${report.sender.lastAttemptAt}): ${report.sender.problem}`);
+    else if (waiting.length && !report.senderRecent) {
+      log.warn(`${waiting.length} clip(s) wait and no send pass ran in 10 min: the sender is not running (synap worker install, or synap record send)`);
+    }
     for (const w of waiting) {
       const s = w.state;
       const why = !s
@@ -420,7 +498,7 @@ function appLabel(a: RecorderSettings["apps"][number]): string {
 
 export function recordAppsList(opts: Common): void {
   try {
-    const settings = loadSettings();
+    const settings = recorderConfig().settings;
     if (opts.json) {
       console.log(JSON.stringify(settings.apps, null, 2));
       return;
@@ -448,6 +526,12 @@ export async function resolveBundleId(idOrName: string): Promise<{ bundleId: str
 export async function recordAppsAdd(idOrName: string, opts: { window?: string; name?: string }): Promise<void> {
   try {
     const resolved = await resolveBundleId(idOrName);
+    const config = recorderConfig();
+    if (config.source === "tool") {
+      const change = appsAfterAdd(config.values ?? {}, resolved.bundleId, opts.window);
+      if (!(await askPod("update", change))) process.exitCode = 1;
+      return;
+    }
     const rule = {
       bundleId: resolved.bundleId,
       ...(opts.name ?? resolved.name ? { name: opts.name ?? resolved.name } : {}),
@@ -460,8 +544,15 @@ export async function recordAppsAdd(idOrName: string, opts: { window?: string; n
   }
 }
 
-export function recordAppsDefaults(): void {
+export async function recordAppsDefaults(): Promise<void> {
   try {
+    const config = recorderConfig();
+    if (config.source === "tool") {
+      let v: ToolValues = config.values ?? {};
+      for (const a of DEFAULT_APPS) v = { ...v, ...appsAfterAdd(v, a.bundleId, a.windowTitle) };
+      if (!(await askPod("update", { apps: v.apps, windowTitles: v.windowTitles }))) process.exitCode = 1;
+      return;
+    }
     let settings = loadSettings();
     for (const rule of DEFAULT_APPS) settings = addApp(settings, rule);
     saveSettings(settings);
@@ -471,8 +562,19 @@ export function recordAppsDefaults(): void {
   }
 }
 
-export function recordAppsRemove(idOrName: string, opts: { window?: string }): void {
+export async function recordAppsRemove(idOrName: string, opts: { window?: string }): Promise<void> {
   try {
+    const config = recorderConfig();
+    if (config.source === "tool") {
+      const { bundleId } = await resolveBundleId(idOrName);
+      const change = appsAfterRemove(config.values ?? {}, bundleId, opts.window);
+      if (!change) {
+        log.error(`No recorded app matches "${idOrName}"${opts.window ? ` with window "${opts.window}"` : ""}: see synap record apps list`);
+        process.exit(1);
+      }
+      if (!(await askPod("update", change))) process.exitCode = 1;
+      return;
+    }
     const { settings, removed } = removeApp(loadSettings(), idOrName, opts.window);
     if (removed.length === 0) {
       log.error(`No recorded app matches "${idOrName}"${opts.window ? ` with window "${opts.window}"` : ""}: see synap record apps list`);
@@ -489,24 +591,49 @@ export function recordAppsRemove(idOrName: string, opts: { window?: string }): v
 
 export function recordConfig(opts: Common & { path?: boolean }): void {
   try {
-    const paths = recorderPaths();
+    const config = recorderConfig();
+    const file = config.source === "tool" ? toolSettingsFile() : config.paths.settings;
     if (opts.path) {
-      console.log(paths.settings);
+      console.log(file);
       return;
     }
-    const settings = ensureSettings(paths);
+    if (config.source === "tool") {
+      console.log(JSON.stringify(config.values, null, 2));
+      if (!opts.json) log.dim(`${file} (written by Synap from the settings you approved) · change one: synap record config set <key> <value>`);
+      return;
+    }
+    const settings = ensureSettings(config.paths);
     console.log(JSON.stringify(settings, null, 2));
-    if (!opts.json) log.dim(`${paths.settings} · change one: synap record config set <key> <value>`);
+    if (!opts.json) log.dim(`${file} · this recorder predates the capability: synap record install moves it to Synap's install flow`);
   } catch (e) {
     fail(e);
   }
 }
 
-export function recordConfigSet(key: string, value: string): void {
+/**
+ * `config set <key> <value>`: a recorder setting is asked of the pod (an
+ * update of this Mac's installation with that one setting; the pod merges it
+ * over the others and the runner rewrites the settings file). `--local` sets
+ * one of the sender's own knobs in ~/.synap/recorder.json, as before.
+ */
+export async function recordConfigSet(key: string, value: string, opts: { local?: boolean } = {}): Promise<void> {
   try {
-    const next = saveSettings(setSetting(ensureSettings(), key, value));
-    const shown = key.split(".").reduce<unknown>((o, k) => (o as Record<string, unknown> | undefined)?.[k], next);
-    log.success(`${key} = ${JSON.stringify(shown)}`);
+    const config = recorderConfig();
+    if (opts.local || config.source === "legacy") {
+      if (config.source === "tool" && !(SENDER_KEYS as readonly string[]).includes(key.split(".")[0]!)) {
+        throw new Error(`${key} is a recorder setting: it changes through Synap (synap record config set ${key} <value>, without --local)`);
+      }
+      const next = saveSettings(setSetting(ensureSettings(), key, value));
+      const shown = key.split(".").reduce<unknown>((o, k) => (o as Record<string, unknown> | undefined)?.[k], next);
+      log.success(`${key} = ${JSON.stringify(shown)}`);
+      return;
+    }
+    if (!(await askPod("update", settingsChange(key, value)))) {
+      process.exitCode = 1;
+      return;
+    }
+    // A library named again is the person accepting where it is now (`pinLibraryLocation`).
+    if (key === "library") clearLibraryPin(recorderPaths());
   } catch (e) {
     fail(e);
   }
@@ -553,6 +680,86 @@ export function takeLock(lock: string): (() => void) | null {
   return () => {
     if (fs.existsSync(lock) && fs.readFileSync(lock, "utf8").trim() === mine) fs.rmSync(lock, { force: true });
   };
+}
+
+/** Where the library's clips went the first time: `~/.synap/recorder/library-pin.json`. */
+export const libraryPinFile = (paths: RecorderPaths) => path.join(paths.root, "library-pin.json");
+
+export function clearLibraryPin(paths: RecorderPaths): void {
+  fs.rmSync(libraryPinFile(paths), { force: true });
+}
+
+/**
+ * Clips go only where they went the first time (lead's default; there is no pod door listing the person's
+ * computers that a computer key may read). The first location read for a library is pinned; a later different one
+ * is REFUSED and reported (sender.json, the recorder's state, `synap record status`), never followed. Naming the
+ * library again (`synap record config set library <id>`, or `install --library`) accepts its new place.
+ */
+export function pinLibraryLocation(file: string, settings: RecorderSettings): void {
+  const d = settings.destination;
+  if (d.kind !== "library" || !d.libraryId) return;
+  const now = { libraryId: d.libraryId, host: d.sshHost, path: d.path };
+  const pinned = readJsonStrict<{ libraryId?: string; host?: string; path?: string }>(file);
+  if (pinned && pinned.libraryId === now.libraryId) {
+    if (pinned.host === now.host && pinned.path === now.path) return;
+    throw new Error(
+      `library ${d.libraryId} moved from ${pinned.host}:${pinned.path} to ${now.host}:${now.path}: not followed. ` +
+        `If that computer is yours, accept it: synap record config set library ${d.libraryId}`
+    );
+  }
+  writeFileAtomic(file, JSON.stringify({ ...now, pinnedAt: new Date().toISOString() }, null, 2) + "\n", { mode: 0o600 });
+}
+
+/** The sender's last pass, read by the recorder app (`senderProblem`) and by `synap record status`. */
+export interface SenderStatus {
+  lastAttemptAt?: string;
+  lastOkAt?: string;
+  problem?: string;
+}
+export const senderStatusFile = (paths: RecorderPaths) => path.join(paths.root, "sender.json");
+
+export function writeSenderStatus(paths: RecorderPaths, outcome: { ok: true } | { problem: string }, now = new Date()): SenderStatus {
+  let before: SenderStatus = {};
+  try {
+    before = readJsonStrict<SenderStatus>(senderStatusFile(paths)) ?? {};
+    // empty-ok: a broken status file is replaced by this pass's own word, which is the point of writing it.
+  } catch {
+    before = {};
+  }
+  const at = now.toISOString();
+  const next: SenderStatus =
+    "ok" in outcome ? { lastAttemptAt: at, lastOkAt: at } : { lastAttemptAt: at, ...(before.lastOkAt ? { lastOkAt: before.lastOkAt } : {}), problem: outcome.problem.slice(0, 300) };
+  writeFileAtomic(senderStatusFile(paths), JSON.stringify(next) + "\n", { mode: 0o600 });
+  return next;
+}
+
+/** `synap_get_entity` through the pod's MCP door, for `withLibraryLocation`. */
+async function getEntityVia(mcp: ReturnType<typeof podMcp>, entityId: string): Promise<unknown> {
+  const res = await mcp.call("synap_get_entity", { entityId });
+  if (res.isError) throw new Error(`the pod did not read library ${entityId}: ${res.text.slice(0, 200)}`);
+  try {
+    return JSON.parse(res.text);
+  } catch {
+    throw new Error(`the pod answered something that is not JSON for library ${entityId}`);
+  }
+}
+
+/**
+ * A capability install names its library by id only; the sender copies the
+ * clip to that library's location (`<computer>:<path>`, its `library` role),
+ * read from the pod on each pass, so a library moved on the pod is followed.
+ * The computer part is the ssh host (the same name the person's ssh knows,
+ * e.g. `example-server`). Throws when the library cannot be read or is not on a
+ * computer: the clips then wait.
+ */
+export async function withLibraryLocation(settings: RecorderSettings, getEntity: (id: string) => Promise<unknown>): Promise<RecorderSettings> {
+  const d = settings.destination;
+  if (d.kind !== "library" || !d.libraryId || (d.sshHost && d.path)) return settings;
+  const found = libraryLocationOf(await getEntity(d.libraryId));
+  if ("problem" in found) throw new Error(`library ${d.libraryId} cannot take clips: ${found.problem}`);
+  const where = parseLocation(found.location);
+  if (!where) throw new Error(`library ${d.libraryId}'s location (${found.location}) is not <computer>:/path`);
+  return { ...settings, destination: { ...d, sshHost: where.host, path: where.path } };
 }
 
 export async function buildSendDeps(settings: RecorderSettings, paths: RecorderPaths): Promise<SendDeps> {
@@ -604,13 +811,26 @@ export async function buildSendDeps(settings: RecorderSettings, paths: RecorderP
   };
 }
 
+/**
+ * The clip folders, created when missing. A capability install's storage
+ * folder itself is never created here: missing means its disk is unplugged
+ * (the runner made it at install), and the clips wait on that disk.
+ */
+export function ensureClipDirs(config: RecorderConfig): void {
+  if (config.source === "tool" && config.storage && !fs.existsSync(config.storage)) {
+    throw new Error(`the storage folder ${config.storage} is not there (is its disk connected?): nothing sent`);
+  }
+  ensureRecorderDirs(config.paths);
+}
+
 export async function recordSend(opts: Common & { retry?: boolean; quiet?: boolean }): Promise<void> {
-  const paths = recorderPaths();
   const stamp = () => new Date().toISOString();
   let release: (() => void) | null = null;
   try {
-    const settings = loadSettings(paths);
-    ensureRecorderDirs(paths);
+    const config = recorderConfig();
+    const { paths } = config;
+    let settings = config.settings;
+    ensureClipDirs(config);
     const now = new Date();
     // Buffer mode keeps the last N minutes; back in mode `all`, nothing stays buffered.
     const window = settings.mode === "buffer" ? settings.bufferMinutes : 0;
@@ -622,6 +842,7 @@ export async function recordSend(opts: Common & { retry?: boolean; quiet?: boole
       log.warn(`Deleted ${expired.length} clip(s) refused or never approved within ${settings.expireUnsentDays} days: ${expired.join(", ")}`);
     }
     if (listClips(paths.outbox).clips.length === 0 && !opts.retry) {
+      writeSenderStatus(paths, { ok: true });
       if (!opts.quiet) log.info("Nothing to send.");
       if (opts.json) console.log("[]");
       return;
@@ -631,6 +852,14 @@ export async function recordSend(opts: Common & { retry?: boolean; quiet?: boole
       if (!opts.quiet) log.info("Another send is running.");
       return;
     }
+    if (config.source === "tool") {
+      const gaps = destinationGaps(settings, "tool");
+      if (gaps.length) throw new Error(`${gaps.join("; ")}: the clips wait in the outbox`);
+      const { cfg } = await resolveRecorderKey(settings);
+      const mcp = podMcp(cfg);
+      settings = await withLibraryLocation(settings, (id) => getEntityVia(mcp, id));
+      pinLibraryLocation(libraryPinFile(paths), settings);
+    }
     const deps = await buildSendDeps(settings, paths);
     const results = await sendPass(paths.outbox, deps, { retryRefused: opts.retry });
     if (opts.json) {
@@ -638,8 +867,13 @@ export async function recordSend(opts: Common & { retry?: boolean; quiet?: boole
     } else {
       for (const r of results) printResult(r, opts.quiet ? stamp() : undefined);
     }
+    writeSenderStatus(paths, { ok: true });
     if (results.some((r) => r.result === "retry")) process.exitCode = 2;
   } catch (e) {
+    try {
+      writeSenderStatus(recorderPaths(), { problem: (e as Error).message ?? String(e) });
+      // empty-ok: the status file is a courtesy; the failure itself is said just below and exits non-zero.
+    } catch {}
     if (opts.quiet) console.error(`${stamp()} ${(e as Error).message}`);
     fail(e);
   } finally {
@@ -679,11 +913,10 @@ function printResult(r: SendResult, stamp?: string): void {
 // ─── keep (buffer mode) ───────────────────────────────────────────────────────
 
 export async function recordKeep(minutesArg: string, opts: Common): Promise<void> {
-  const paths = recorderPaths();
   try {
     const minutes = Number(minutesArg);
     if (!Number.isFinite(minutes) || minutes <= 0) throw new Error(`minutes must be a positive number, got "${minutesArg}"`);
-    const settings = loadSettings(paths);
+    const { settings, paths } = recorderConfig();
     if (settings.mode !== "buffer") {
       throw new Error("The recorder is in mode `all`: every clip is sent already. Buffer mode: synap record config set mode buffer");
     }
@@ -740,20 +973,27 @@ export function findLedgerLine(ledgerFile: string, ref: string): LedgerLine | nu
 }
 
 export async function recordPromote(ref: string, opts: Common & { workspace?: string; path?: string; sha?: string }): Promise<void> {
-  const paths = recorderPaths();
   let work = "";
   try {
-    const settings = loadSettings(paths);
+    const config = recorderConfig();
+    const { paths } = config;
+    let settings = config.settings;
+    if (config.source === "tool") {
+      const { cfg } = await resolveRecorderKey(settings);
+      const mcp = podMcp(cfg);
+      settings = await withLibraryLocation(settings, (id) => getEntityVia(mcp, id));
+      pinLibraryLocation(libraryPinFile(paths), settings);
+    }
     const dest = settings.destination;
     if (dest.kind !== "library") throw new Error("promote reads a clip from the screen library; the destination is the pod already.");
     if (!dest.sshHost || !dest.path) throw new Error("No library host or path is set: synap record config set destination.sshHost <host>");
     const workspaceId = opts.workspace ?? settings.promoteWorkspaceId;
-    if (!workspaceId) throw new Error("Which space? --workspace <id>, or: synap record config set promoteWorkspaceId <id>");
+    if (!workspaceId) throw new Error("Which space? --workspace <id>, or: synap record config set promoteWorkspaceId <id> --local");
     const line = findLedgerLine(paths.ledger, ref);
     const remoteFile = opts.path ?? libraryPathOf(line?.row);
     const sha = opts.sha ?? line?.sha256;
     if (!remoteFile || !sha) {
-      throw new Error(`No sent clip "${ref}" on this Mac: pass the library path and its sha256 (--path /data/screen-library/clips/... --sha <sha256>)`);
+      throw new Error(`No sent clip "${ref}" on this Mac: pass the library path and its sha256 (--path /srv/screens/clips/... --sha <sha256>)`);
     }
     if (!/^[a-f0-9]{64}$/.test(sha)) throw new Error(`not a sha256: ${sha}`);
     work = fs.mkdtempSync(path.join(os.tmpdir(), "synap-promote-"));

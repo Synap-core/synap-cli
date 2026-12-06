@@ -1,9 +1,9 @@
 // swift-tools-version:5.9
 // Synap Recorder: a small menu-bar app that records the windows of the apps
 // the person chose while one of them is in front (ScreenCaptureKit), and
-// writes each clip with an info file into ~/.synap/recorder/outbox for
-// `synap record send`. Built only by .github/workflows/recorder.yml on a
-// macOS runner (the founder's Mac runs no build); `scripts/bundle.sh` wraps
+// writes each clip with an info file into its storage folder's outbox/ for
+// `synap record send`. Built by .github/workflows/recorder.yml on a macOS
+// runner; `scripts/bundle.sh` wraps
 // the binary into SynapRecorder.app.
 //
 // Swift 5 language mode on purpose: the capture callbacks arrive on a serial
@@ -29,6 +29,6 @@ let package = Package(
                 .linkedFramework("ScreenCaptureKit"),
             ]
         ),
-        .testTarget(name: "RecorderCoreTests", dependencies: ["RecorderCore"], path: "Tests/RecorderCoreTests"),
+        .testTarget(name: "RecorderCoreTests", dependencies: ["RecorderCore"], path: "Tests/RecorderCoreTests", exclude: ["app-rules.cases.json"]),
     ]
 )

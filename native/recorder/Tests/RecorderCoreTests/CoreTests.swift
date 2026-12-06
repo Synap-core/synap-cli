@@ -127,10 +127,205 @@ final class LimitTests: XCTestCase {
 final class ClipNameTests: XCTestCase {
     func testNamesAreUniqueAndSafe() {
         let start = Date(timeIntervalSince1970: 1_796_322_011.123)
-        let a = clipName(start: start, app: "Claude", device: "MacBook Pro d’Antoine", nonce: "9f3a")
-        let b = clipName(start: start, app: "Claude", device: "MacBook Pro d’Antoine", nonce: "07c1")
+        let a = clipName(start: start, app: "Claude", device: "MacBook Pro d’Équipe", nonce: "9f3a")
+        let b = clipName(start: start, app: "Claude", device: "MacBook Pro d’Équipe", nonce: "07c1")
         XCTAssertNotEqual(a, b)
         XCTAssertTrue(a.hasPrefix("20261203T"))
         XCTAssertNotNil(a.range(of: #"^[A-Za-z0-9][A-Za-z0-9_-]{0,200}$"#, options: .regularExpression), a)
+    }
+}
+
+// The capability's files: settings.json (written by Synap's runner, read here)
+// and state.json (written here, read by the runner). Contract: synap-cli#136.
+final class ToolSettingsTests: XCTestCase {
+    let home = "/Users/someone"
+    let library = "00000000-0000-4000-8000-000000000001"
+
+    func parse(_ json: String) -> Result<ToolConfig, SettingsError> {
+        RecorderSettings.parseTool(Data(json.utf8), home: home)
+    }
+
+    func testTheRunnersFileIsRead() throws {
+        let json = #"{"version":1,"values":{"apps":["com.apple.mail","default-browser"],"windowTitles":[{"app":"default-browser","title":"Gmail"}],"storage":"~/Movies/Synap","library":"\#(library)","mode":"buffer","bufferMinutes":15,"keepFreeGB":8,"fps":24,"maxHeight":720,"aNewerKey":true}}"#
+        let c = try parse(json).get()
+        XCTAssertEqual(c.storage, "/Users/someone/Movies/Synap")
+        XCTAssertEqual(c.library, library)
+        XCTAssertEqual(c.version, 1)
+        XCTAssertEqual(c.settings.mode, "buffer")
+        XCTAssertEqual(c.settings.bufferMinutes, 15)
+        XCTAssertEqual(c.settings.minFreeGB, 8)
+        XCTAssertEqual(c.settings.fps, 24)
+        XCTAssertEqual(c.settings.maxHeight, 720)
+        // An app with window titles records ONLY its windows so titled.
+        XCTAssertEqual(c.settings.apps, [AppRule(bundleId: "com.apple.mail"), AppRule(bundleId: "default-browser", windowTitle: "Gmail")])
+    }
+
+    func testDefaultsHoldForWhatTheFileLeavesOut() throws {
+        let c = try parse(#"{"version":3,"values":{"storage":"{home}/Recordings","apps":[]}}"#).get()
+        XCTAssertEqual(c.storage, "/Users/someone/Recordings")
+        XCTAssertNil(c.library)
+        XCTAssertEqual(c.settings.apps, [])
+        XCTAssertEqual(c.settings.minFreeGB, 5)
+        XCTAssertEqual(c.settings.mode, "all")
+    }
+
+    func testABrokenOrInvalidFileIsAFailureNeverTheDefaults() {
+        for bad in [
+            "{ not json",
+            "[]",
+            #"{"values":{"storage":"/Volumes/X/rec"}}"#,                         // no version
+            #"{"version":1}"#,                                                     // no values
+            #"{"version":0,"values":{"storage":"/x/rec"}}"#,
+            #"{"version":1,"values":{}}"#,                                         // no storage
+            #"{"version":1,"values":{"storage":"Movies"}}"#,                       // relative
+            #"{"version":1,"values":{"storage":"/x/../etc"}}"#,
+            #"{"version":1,"values":{"storage":"/x/rec","apps":"Mail"}}"#,
+            #"{"version":1,"values":{"storage":"/x/rec","mode":"sometimes"}}"#,
+            #"{"version":1,"values":{"storage":"/x/rec","fps":500}}"#,
+            #"{"version":1,"values":{"storage":"/x/rec","keepFreeGB":"5"}}"#,
+            #"{"version":1,"values":{"storage":"/x/rec","library":"the server"}}"#,
+            #"{"version":1,"values":{"storage":"/x/rec","windowTitles":[{"app":"x"}]}}"#,
+        ] {
+            if case .success = parse(bad) { XCTFail("\(bad) was read as valid settings") }
+        }
+    }
+}
+
+final class ToolStateTests: XCTestCase {
+    func testEachConditionIsSaidAndAPersonsPauseIsPaused() {
+        var c = RecorderConditions()
+        XCTAssertEqual(toolState(c).state, .running)
+        XCTAssertNil(toolState(c).reason)
+        c.userPaused = true
+        XCTAssertEqual(toolState(c).state, .paused)
+        c.diskProblem = limitReached(outboxBytes: 0, freeBytes: 3_006_477_107, maxOutboxGB: 20, minFreeGB: 5)
+        XCTAssertEqual(toolState(c).state, .stopped)
+        XCTAssertEqual(toolState(c).reason, "only 2.8 GB free on this Mac (keeps 5 GB free)")
+        c.noLibrary = true
+        XCTAssertEqual(toolState(c).reason, "no destination library: choose one in this tool's settings in Synap")
+        c.noApps = true
+        XCTAssertTrue(toolState(c).reason!.hasPrefix("no app chosen"))
+        c.permissionMissing = true
+        XCTAssertTrue(toolState(c).reason!.hasPrefix("Screen Recording not allowed"))
+        c.storageProblem = "the storage folder /Volumes/T7/rec is not there (is its disk connected?)"
+        XCTAssertEqual(toolState(c).reason, c.storageProblem)
+        c.settingsProblem = "no storage folder is set"
+        XCTAssertEqual(toolState(c).state, .stopped)
+        XCTAssertEqual(toolState(c).reason, "settings: no storage folder is set")
+    }
+
+    func testStateJsonIsTheContractsShape() throws {
+        let since = Date(timeIntervalSince1970: 1_796_322_011.5)
+        let data = toolStateJSON(state: .stopped, reason: "only 2.8 GB free\non this Mac", since: since)
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(Set(obj.keys), ["state", "reason", "since"])
+        XCTAssertEqual(obj["state"] as? String, "stopped")
+        XCTAssertEqual(obj["reason"] as? String, "only 2.8 GB free on this Mac")
+        XCTAssertEqual(obj["since"] as? String, "2026-12-03T18:20:11Z")
+        XCTAssertLessThan(data.count, 16 * 1024)
+        let running = try XCTUnwrap(JSONSerialization.jsonObject(with: toolStateJSON(state: .running, reason: nil, since: since)) as? [String: Any])
+        XCTAssertEqual(Set(running.keys), ["state", "since"])
+    }
+
+    func testAReasonIsOneLineOfAtMost300() {
+        XCTAssertEqual(oneLineReason("a\tb\r\n\u{0}c  d\u{7f}"), "a b c d")
+        let long = oneLineReason(String(repeating: "é", count: 400) + "\n" + String(repeating: "x", count: 400))
+        XCTAssertEqual(long.utf16.count, 300)
+        XCTAssertTrue(long.hasSuffix("…"))
+        XCTAssertFalse(long.contains("\n"))
+        // Cut by characters, never inside one: an emoji (2 UTF-16 units) is kept whole or dropped.
+        let emoji = oneLineReason(String(repeating: "😀", count: 200))
+        XCTAssertLessThanOrEqual(emoji.utf16.count, 300)
+        XCTAssertEqual(emoji.unicodeScalars.filter { $0.value == 0xFFFD }.count, 0)
+    }
+}
+
+final class AppChoiceTests: XCTestCase {
+    func testTheDefaultBrowserFirstThenEachAppOnceByName() throws {
+        let found = [("com.apple.mail", "Mail"), ("live.synap.browser", "Synap"), ("com.apple.mail", "Mail"),
+                     ("", "Nameless"), ("com.bad\nid", "Bad"), ("com.anthropic.claudefordesktop", "Claude")]
+        let choices = appChoices(found.map { (bundleId: $0.0, name: $0.1) })
+        XCTAssertEqual(choices.map(\.value), ["default-browser", "com.anthropic.claudefordesktop", "com.apple.mail", "live.synap.browser"])
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: appChoicesJSON(choices)) as? [[String: String]])
+        XCTAssertEqual(json.first, ["value": "default-browser", "label": "Your default browser"])
+    }
+}
+
+// ONE rule for apps and window titles, shared with the CLI (test/record-capability.test.ts reads the same file):
+// app-rules.cases.json. Each case: the runner's values → the rules (both suites), then which rule records the front
+// window (here).
+final class SharedAppRuleCases: XCTestCase {
+    struct Case: Decodable {
+        struct Values: Decodable {
+            var apps: [String]?
+            var windowTitles: [[String: String]]?
+        }
+        struct Rule: Decodable, Equatable {
+            var bundleId: String
+            var windowTitle: String?
+        }
+        struct Expect: Decodable {
+            var record: Bool
+            var windowTitle: String?
+            var conflict: Bool?
+        }
+        var name: String
+        var values: Values
+        var rules: [Rule]
+        var defaultBrowser: String?
+        var front: String
+        var title: String
+        var expect: Expect
+    }
+
+    func testEveryCase() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("app-rules.cases.json")
+        let cases = try JSONDecoder().decode([String: [Case]].self, from: Data(contentsOf: file))["cases"] ?? []
+        XCTAssertGreaterThanOrEqual(cases.count, 6, "the shared cases were read")
+        for c in cases {
+            var values: [String: Any] = ["storage": "/x/rec"]
+            if let apps = c.values.apps { values["apps"] = apps }
+            if let titles = c.values.windowTitles { values["windowTitles"] = titles }
+            let data = try JSONSerialization.data(withJSONObject: ["version": 1, "values": values])
+            let config = try RecorderSettings.parseTool(data, home: "/Users/someone").get()
+            XCTAssertEqual(config.settings.apps.map { Case.Rule(bundleId: $0.bundleId, windowTitle: $0.windowTitle) }, c.rules, c.name)
+            let choice = resolveRule(bundleId: c.front, rules: config.settings.apps, defaultBrowser: c.defaultBrowser, title: c.title, appName: "Browser")
+            let records = choice.rule.map { titleMatches($0, title: c.title, appName: "Browser") } ?? false
+            XCTAssertEqual(records, c.expect.record, c.name)
+            if c.expect.record { XCTAssertEqual(choice.rule?.windowTitle, c.expect.windowTitle, c.name) }
+            XCTAssertEqual(choice.conflict != nil, c.expect.conflict ?? false, c.name)
+        }
+    }
+}
+
+final class SenderAndDiskTests: XCTestCase {
+    let now = Date(timeIntervalSince1970: 1_796_400_000)
+    func json(_ o: [String: Any]) -> Data { try! JSONSerialization.data(withJSONObject: o) }
+    func ago(_ s: TimeInterval) -> String { ISO8601DateFormatter().string(from: now.addingTimeInterval(-s)) }
+
+    func testClipsWaitingWithNoRecentPassSayTheSenderIsNotRunning() {
+        XCTAssertNil(senderProblem(nil, now: now, waitingClips: 0))
+        XCTAssertTrue(senderProblem(nil, now: now, waitingClips: 3)!.contains("the sender is not running"))
+        XCTAssertTrue(senderProblem(json(["lastAttemptAt": ago(11 * 60), "lastOkAt": ago(11 * 60)]), now: now, waitingClips: 1)!.contains("not running"))
+        XCTAssertNil(senderProblem(json(["lastAttemptAt": ago(60), "lastOkAt": ago(60)]), now: now, waitingClips: 1))
+    }
+
+    func testARecentProblemOfTheSenderIsSaid() {
+        let p = senderProblem(json(["lastAttemptAt": ago(60), "problem": "library 1234 moved from a to b: not followed"]), now: now, waitingClips: 1)
+        XCTAssertEqual(p, "clips are not sent: library 1234 moved from a to b: not followed")
+        XCTAssertNil(senderProblem(json(["lastAttemptAt": ago(20 * 60), "problem": "old"]), now: now, waitingClips: 0))
+    }
+
+    func testTheStateCarriesANoteWhileRecording() {
+        var c = RecorderConditions()
+        c.senderProblem = "3 clip(s) wait: the sender is not running"
+        XCTAssertEqual(toolState(c).state, .running)
+        XCTAssertEqual(toolState(c).reason, "3 clip(s) wait: the sender is not running")
+    }
+
+    func testTheExternalDiskOfAPath() {
+        XCTAssertEqual(volumeName(of: "/Volumes/T7/Recordings"), "T7")
+        XCTAssertNil(volumeName(of: "/Volumes"))
+        XCTAssertNil(volumeName(of: "/Users/someone/Movies"))
     }
 }
