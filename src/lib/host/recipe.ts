@@ -14,6 +14,8 @@
  * argv of strings, a bare program name, and every value against its type.
  */
 
+import { settingArgument, type SettingsDeclaration } from "./tool-settings.js";
+
 export type RecipeParamType = "file" | "files" | "output" | "string" | "number" | "integer" | "enum" | "color" | "time";
 
 export interface RecipeParam {
@@ -50,6 +52,12 @@ export interface RecipeRunContext {
   scripts?: Record<string, string>;
   /** Pinned programs (`install.<os>.bins`); a program not listed is run by name. */
   bins?: Record<string, string>;
+  /** The installation's settings (`installation.settings` as leased), for `{setting:<key>}`. */
+  settings?: Record<string, unknown>;
+  /** `manifest.settings` of the approved snapshot: which settings exist and which are folders. */
+  settingsDeclaration?: SettingsDeclaration | null;
+  /** The person's home folder: a folder setting's `~` / `{home}` is expanded with it. */
+  home?: string;
 }
 
 export interface RenderedStep {
@@ -116,6 +124,21 @@ export function renderRecipe(recipe: Recipe, values: Record<string, unknown>, ru
   const resolve = (ref: string, whole: boolean): string | string[] => {
     if (ref === "workdir") return run.workdir;
     if (ref.startsWith("bin:")) return run.bins?.[ref.slice("bin:".length)] ?? ref.slice("bin:".length);
+    if (ref.startsWith("setting:")) {
+      const key = ref.slice("setting:".length);
+      // THE fill of a setting (tool-settings.ts): folder expanded, no control character, no leading "-".
+      let text: string;
+      try {
+        text = settingArgument(key, { declaration: run.settingsDeclaration ?? null, values: run.settings ?? {}, ...(run.home !== undefined ? { home: run.home } : {}) });
+      } catch (err) {
+        throw new Error(`recipe ${recipe.name}: ${(err as Error).message}`);
+      }
+      if (!whole && EMBEDDED_UNSAFE.test(text))
+        throw new Error(
+          `recipe ${recipe.name}: the setting ${key} (${JSON.stringify(text)}) is spliced into a larger argument, so it cannot hold spaces, quotes or : , ; = [ ] \\.`
+        );
+      return text;
+    }
     if (ref.startsWith("script:")) {
       const p = run.scripts?.[ref.slice("script:".length)];
       if (!p) throw new Error(`recipe ${recipe.name}: the runner wrote no ${ref.slice("script:".length)}`);

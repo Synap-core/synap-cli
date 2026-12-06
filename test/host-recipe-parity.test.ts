@@ -19,7 +19,10 @@ import { renderRecipe as ported, type Recipe } from "../src/lib/host/recipe.js";
 const source =
   process.env.HOST_RECIPE_SOURCE ?? path.resolve(__dirname, "../../synap-backend/packages/types/src/capability-manifest/recipe.ts");
 const present = fs.existsSync(source);
-if (!present) console.warn(`host-recipe parity: ${source} is absent: skipped`);
+if (!present) {
+  if (process.env.CI) throw new Error(`host-recipe parity: ${source} is absent on CI: the backend checkout is missing`);
+  console.warn(`host-recipe parity: ${source} is absent: skipped`);
+}
 
 const R: Recipe = {
   name: "fixture",
@@ -96,5 +99,70 @@ describe("renderRecipe port: a time given as a number of seconds", () => {
     const args = ported(R, { ...OK, at: 12.5 }, RUN)[0]!.args;
     expect(args).toContain("crop=iw*0.5:ih,fade=c=1A2B3C:st=12.5");
     expect(() => ported(R, { ...OK, at: -2 }, RUN)).toThrow(/at must be a time/);
+  });
+});
+
+// ── `{setting:<key>}` in a recipe's args (backend#1592) ───────────────────────
+
+const withSettings = present && /settingArgument/.test(fs.readFileSync(source, "utf8"));
+if (present && !withSettings) {
+  if (process.env.CI) throw new Error("host-recipe parity: the backend's renderRecipe has no {setting:<key>} on CI (backend#1592 is on main)");
+  console.warn("host-recipe parity: the backend's renderRecipe has no {setting:<key>}: its cases skipped");
+}
+
+const S: Recipe = {
+  name: "settings",
+  description: "Reads the installation's settings.",
+  params: {},
+  steps: [{ program: "recorder", args: ["--spool", "{setting:storage}", "--limit={setting:limit}", "{setting:mode}"] }],
+  gotchas: ["g"],
+};
+const DECL = {
+  fields: [
+    { key: "storage", label: "Storage", type: "folder", required: true },
+    { key: "limit", label: "Limit", type: "number", default: 5000 },
+    { key: "mode", label: "Mode", type: "choice", default: "all" },
+    { key: "apps", label: "Apps", type: "list", items: { type: "choice" } },
+  ],
+};
+const SRUN = (settings: Record<string, unknown>, over: Record<string, unknown> = {}) => ({ workdir: "/w", bins: { recorder: "/opt/rec" }, settings, settingsDeclaration: DECL, home: "/Users/p", ...over });
+const SCASES: Array<[string, Recipe, ReturnType<typeof SRUN>]> = [
+  ["a folder in ~, defaults", S, SRUN({ storage: "~/Rec" })],
+  ["a folder with spaces as a whole argument", S, SRUN({ storage: "/Volumes/Rec Disk/clips" })],
+  ["a value spliced into a larger argument with a space", { ...S, steps: [{ program: "x", args: ["--to={setting:storage}"] }] }, SRUN({ storage: "/a b" })],
+  ["no home to expand ~", S, SRUN({ storage: "~/Rec" }, { home: undefined })],
+  ["a leading -", S, SRUN({ storage: "/x", mode: "-x" })],
+  ["a control character", S, SRUN({ storage: "/x\ny" })],
+  ["a required setting with no value", S, SRUN({})],
+  ["a list", { ...S, steps: [{ program: "x", args: ["{setting:apps}"] }] }, SRUN({ storage: "/x", apps: ["a"] })],
+  ["no declaration", S, SRUN({ storage: "/x" }, { settingsDeclaration: null })],
+];
+
+describe.skipIf(!withSettings)("renderRecipe port = backend renderRecipe, {setting:<key>}", () => {
+  it("the same argv, or the same refusal, for every fixture", async () => {
+    const backend = (await import(source)) as { renderRecipe: typeof ported };
+    let refusals = 0;
+    for (const [label, recipe, run] of SCASES) {
+      const mine = outcome(() => ported(recipe, {}, run as never));
+      const theirs = outcome(() => backend.renderRecipe(recipe as never, {}, run as never));
+      expect(mine, label).toEqual(theirs);
+      if ("error" in mine) refusals += 1;
+    }
+    expect(refusals).toBeGreaterThanOrEqual(5);
+    expect(SCASES.length - refusals).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe("renderRecipe port: {setting:<key>} fills through settingArgument", () => {
+  it("a folder expanded with the home, defaults applied, a whole argument kept whole", () => {
+    expect(ported(S, {}, SRUN({ storage: "~/Rec Disk" }) as never)[0]).toEqual({
+      program: "/opt/rec",
+      args: ["--spool", "/Users/p/Rec Disk", "--limit=5000", "all"],
+    });
+  });
+  it("refuses a leading -, a control character, and a spliced value with a space", () => {
+    expect(() => ported(S, {}, SRUN({ storage: "/x", mode: "-x" }) as never)).toThrow(/recipe settings: .*starts with "-"/);
+    expect(() => ported(S, {}, SRUN({ storage: "/x\ny" }) as never)).toThrow(/control character/);
+    expect(() => ported({ ...S, steps: [{ program: "x", args: ["--to={setting:storage}"] }] }, {}, SRUN({ storage: "/a b" }) as never)).toThrow(/spliced into a larger argument/);
   });
 });
