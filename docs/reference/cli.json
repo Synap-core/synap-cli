@@ -1846,7 +1846,7 @@
         "hidden": false,
         "arguments": [],
         "options": [],
-        "helpAfter": "Examples:\n  synap record install --storage \"~/Movies/Synap Recorder\" --library <library id> --default-apps\n  synap record apps add Mail\n  synap record apps add default-browser --window Gmail\n  synap record config set keepFreeGB 10\n  synap record config set storage /Volumes/T7/Recordings\n  synap record status\n  synap record stop | start            # turn it off / on at login (Login Items)",
+        "helpAfter": "Examples:\n  synap record install --storage \"~/Synap/Recordings\" --library <library id> --default-apps\n  synap record apps add Mail\n  synap record apps add default-browser --window Gmail\n  synap record config set keepFreeGB 10\n  synap record config set storage /Volumes/T7/Recordings\n  synap record status\n  synap record stop | start            # turn it off / on at login (Login Items)",
         "subcommands": [
           {
             "path": "synap record install",
@@ -1859,7 +1859,7 @@
               {
                 "flags": "--storage <folder>",
                 "long": "--storage",
-                "description": "Where clips wait on this Mac (an external disk works; default ~/Movies/Synap Recorder)",
+                "description": "Where clips wait on this Mac (an external disk works; default ~/Synap/Recordings)",
                 "takesValue": "required"
               },
               {
