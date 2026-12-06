@@ -841,7 +841,7 @@ const record = program
   .description("Record the windows of the apps you chose while one is in front (Synap Recorder, macOS), and send the clips to your screen library. It installs from Synap (capability screen-recorder); these commands ask the pod")
   .addHelpText("after", `
 Examples:
-  synap record install --storage "~/Movies/Synap Recorder" --library <library id> --default-apps
+  synap record install --storage "~/Synap/Recordings" --library <library id> --default-apps
   synap record apps add Mail
   synap record apps add default-browser --window Gmail
   synap record config set keepFreeGB 10
@@ -853,7 +853,7 @@ Examples:
 record
   .command("install")
   .description("Ask the pod to install Synap Recorder on this Mac (capability screen-recorder) with these settings, run the install here, and retire an earlier install's LaunchAgents")
-  .option("--storage <folder>", "Where clips wait on this Mac (an external disk works; default ~/Movies/Synap Recorder)")
+  .option("--storage <folder>", "Where clips wait on this Mac (an external disk works; default ~/Synap/Recordings)")
   .option("--library <id>", "The library the clips are sent to (e.g. your Screen library's id)")
   .option("--mode <all|buffer>", "all: send every clip; buffer: keep the last minutes, send what `keep` saves")
   .option("--default-apps", "Record the suggested apps: Claude, the Synap browser, Mail, and Gmail windows of the default browser")

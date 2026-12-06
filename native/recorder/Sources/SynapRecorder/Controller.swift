@@ -4,7 +4,7 @@ import Foundation
 import RecorderCore
 import ScreenCaptureKit
 
-/// The segment rules (plan e9fd2134, L1):
+/// The segment rules:
 /// - an app on the list comes to the front → a clip starts (or the paused one
 ///   of the same app resumes);
 /// - the person switches to an app that is not on the list → the clip pauses;
@@ -47,6 +47,8 @@ final class Controller {
     private(set) var toolConfig: ToolConfig?
     private var settingsSource: URL?
     private(set) var storageProblem: String?
+    private var ruleConflict: String?
+    private var senderNote: String?
     private var lastToolState: (state: ToolState, reason: String?)?
     private var toolStateSince = Date()
     private(set) var settings = RecorderSettings()
@@ -158,6 +160,8 @@ final class Controller {
         c.noLibrary = settingsProblem == nil && toolConfig != nil && toolConfig?.library == nil
         c.diskProblem = diskProblem
         c.userPaused = userPaused
+        c.ruleConflict = ruleConflict
+        c.senderProblem = senderNote
         return c
     }
 
@@ -271,6 +275,9 @@ final class Controller {
         let free = (try? paths.clipsRoot.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
             .volumeAvailableCapacityForImportantUsage
         let reached = limitReached(outboxBytes: bytes, freeBytes: free, maxOutboxGB: settings.maxOutboxGB, minFreeGB: settings.minFreeGB)
+        // The clips leaving this Mac: the sender's last word (written by `synap record send`).
+        let waiting = ((try? fm.contentsOfDirectory(atPath: paths.outbox.path)) ?? []).filter { $0.hasSuffix(".json") }.count
+        senderNote = senderProblem(try? Data(contentsOf: paths.senderStatus), now: Date(), waitingClips: waiting)
         if reached != diskProblem {
             diskProblem = reached
             if let reached {
@@ -298,9 +305,15 @@ final class Controller {
     private func frontChanged(to app: NSRunningApplication?) {
         guard canRecord else { return }
         guard let app, app.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
-        let rule = ruleFor(bundleId: app.bundleIdentifier, rules: settings.apps, defaultBrowser: defaultBrowserBundleId())
         let title = frontWindow(currentWindows(), pid: app.processIdentifier)?.title
-        guard let rule, titleMatches(rule, title: title, appName: app.localizedName) else {
+        let choice = resolveRule(bundleId: app.bundleIdentifier, rules: settings.apps, defaultBrowser: defaultBrowserBundleId(),
+                                 title: title, appName: app.localizedName)
+        if choice.conflict != ruleConflict {
+            ruleConflict = choice.conflict
+            if let conflict = choice.conflict { appendLog(conflict) }
+            writeState()
+        }
+        guard let rule = choice.rule, titleMatches(rule, title: title, appName: app.localizedName) else {
             awayFromList()
             return
         }

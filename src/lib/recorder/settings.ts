@@ -1,6 +1,6 @@
 /**
- * Synap Recorder's settings: `~/.synap/recorder.json`, the ONE schema (plan
- * e9fd2134 L1, decision 28c98429). The CLI writes the file validated; the
+ * Synap Recorder's settings before it was a capability: `~/.synap/recorder.json`
+ * (a capability install reads `lib/recorder/tool.ts` instead). The CLI writes the file validated; the
  * menu-bar app (`native/recorder/Sources/SynapRecorder/Settings.swift`) reads
  * it and falls back to these same defaults for a missing key.
  *
@@ -154,7 +154,7 @@ export const recorderSettingsSchema = z
      * which would delete an unsent clip on its first refusal.
      */
     expireUnsentDays: z.number().positive().max(365).default(14),
-    /** The space `synap record promote` files a recording in (Content OS on the founder's pod). */
+    /** The space `synap record promote` files a recording in (e.g. a content space). */
     promoteWorkspaceId: z.string().default(""),
   })
   .strict();
@@ -255,7 +255,7 @@ export function setSetting(settings: RecorderSettings, dotted: string, rawValue:
   try {
     value = JSON.parse(rawValue);
   } catch {
-    // Not JSON: the value is the plain string (`hevc`, `devbox`).
+    // Not JSON: the value is the plain string (`hevc`, `example-server`).
     value = rawValue;
   }
   const next = JSON.parse(JSON.stringify(settings)) as Record<string, unknown>;

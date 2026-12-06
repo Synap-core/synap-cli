@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 /**
  * recorder-catalog-bump: point the catalog's `screen-recorder` capability at a
- * new Synap Recorder release (decision 8023c577, D5: a recorder release opens
- * the catalog bump). Run by .github/workflows/recorder.yml after it publishes
+ * new Synap Recorder release (a recorder release opens the catalog bump). Run by .github/workflows/recorder.yml after it publishes
  * `recorder-v<VERSION>`; by hand with the same arguments when the workflow
  * cannot push to synap-app (see that workflow's "catalog bump" step).
  *

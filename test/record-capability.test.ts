@@ -31,24 +31,34 @@ import {
   appsAfterRemove,
   defaultAppsValues,
   installSettings,
+  pinLibraryLocation,
   retireLegacyInstall,
   settingsChange,
   withLibraryLocation,
+  writeSenderStatus,
+  senderStatusFile,
 } from "../src/commands/record.js";
 import { toolViaPod, type InstallationsDoor, type PassDeps, type ToolsEnv } from "../src/commands/computer-tools.js";
-import { startRecorderSender } from "../src/lib/recorder/sender-loop.js";
+import { cliEntry, spawnPass, startRecorderSender } from "../src/lib/recorder/sender-loop.js";
 import { bumpRecorderCapability, codeRequirement } from "../scripts/recorder-catalog-bump.mjs";
 
-const LIB = "580a6bf5-be53-42cd-8409-eb86771c866e";
+const LIB = "00000000-0000-4000-8000-000000000001";
 let home: string;
+let homeBefore: string | undefined;
 
+// Every path here is under the HOME of this test (os.homedir() follows it: test/setup/temp-home.ts).
 beforeEach(() => {
+  homeBefore = process.env.HOME;
   home = fs.mkdtempSync(path.join(os.tmpdir(), "rec-cap-"));
+  process.env.HOME = home;
 });
-afterEach(() => fs.rmSync(home, { recursive: true, force: true }));
+afterEach(() => {
+  process.env.HOME = homeBefore;
+  fs.rmSync(home, { recursive: true, force: true });
+});
 
 function writeTool(values: Record<string, unknown>, version = 1): string {
-  const file = toolSettingsFile(home);
+  const file = toolSettingsFile();
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify({ version, values }));
   return file;
@@ -66,7 +76,7 @@ describe("the runner's settings file is the recorder's settings", () => {
       keepFreeGB: 9,
       fps: 24,
     });
-    const c = loadRecorderConfig({ home });
+    const c = loadRecorderConfig();
     expect(c.source).toBe("tool");
     expect(c.storage).toBe(path.join(home, "Movies", "Synap Recorder"));
     // What is recorded: the capability's, never the earlier file's (mode buffer, com.old.app).
@@ -85,7 +95,7 @@ describe("the runner's settings file is the recorder's settings", () => {
 
   it("falls back to ~/.synap/recorder.json only when the capability's file does not exist", () => {
     saveSettings({ ...defaultSettings(), mode: "buffer" }, recorderPaths(home));
-    const c = loadRecorderConfig({ home });
+    const c = loadRecorderConfig();
     expect(c.source).toBe("legacy");
     expect(c.settings.mode).toBe("buffer");
     expect(c.paths.outbox).toBe(recorderPaths(home).outbox);
@@ -94,17 +104,17 @@ describe("the runner's settings file is the recorder's settings", () => {
   it("a broken capability file is an error, never the earlier file (fail closed)", () => {
     saveSettings({ ...defaultSettings(), mode: "buffer" }, recorderPaths(home));
     for (const bad of ["{ not json", JSON.stringify({ values: { storage: "/x" } }), JSON.stringify({ version: 1 }), JSON.stringify({ version: 1, values: {} })]) {
-      fs.mkdirSync(path.dirname(toolSettingsFile(home)), { recursive: true });
-      fs.writeFileSync(toolSettingsFile(home), bad);
-      expect(() => loadRecorderConfig({ home }), bad).toThrow();
+      fs.mkdirSync(path.dirname(toolSettingsFile()), { recursive: true });
+      fs.writeFileSync(toolSettingsFile(), bad);
+      expect(() => loadRecorderConfig(), bad).toThrow();
     }
     writeTool({ storage: "Movies" });
-    expect(() => loadRecorderConfig({ home })).toThrow(/full path/);
+    expect(() => loadRecorderConfig()).toThrow(/full path/);
   });
 
   it("the pod is the CLI's active one when the earlier file names none", () => {
     writeTool({ storage: "/Volumes/T7/rec" });
-    expect(loadRecorderConfig({ home, activePodUrl: () => "https://active.example" }).settings.podUrl).toBe("https://active.example");
+    expect(loadRecorderConfig({ activePodUrl: () => "https://active.example" }).settings.podUrl).toBe("https://active.example");
   });
 
   it("maps apps and window titles as the app does: a titled app records only those windows", () => {
@@ -126,10 +136,10 @@ describe("the library the sender copies to is read from the pod", () => {
     const asked: string[] = [];
     const next = await withLibraryLocation(settings, async (id) => {
       asked.push(id);
-      return entity({ storage: "computer", location: "devbox:/data/screen-library" });
+      return entity({ storage: "computer", location: "example-server:/srv/screens" });
     });
     expect(asked).toEqual([LIB]);
-    expect(next.destination).toEqual({ kind: "library", libraryId: LIB, sshHost: "devbox", path: "/data/screen-library" });
+    expect(next.destination).toEqual({ kind: "library", libraryId: LIB, sshHost: "example-server", path: "/srv/screens" });
   });
 
   it("a library that is not on a computer, has no location, or is no library is refused (the clips wait)", async () => {
@@ -144,7 +154,7 @@ describe("the library the sender copies to is read from the pod", () => {
 
   function loadSettingsWithLibrary() {
     writeTool({ storage: "/Volumes/T7/rec", library: LIB });
-    return loadRecorderConfig({ home, activePodUrl: () => "https://pod.example" }).settings;
+    return loadRecorderConfig({ activePodUrl: () => "https://pod.example" }).settings;
   }
 });
 
@@ -313,5 +323,81 @@ describe("a recorder release bumps the catalog capability (D5)", () => {
     const other = manifest() as any;
     other.spec.key = "media-ffmpeg";
     expect(() => bumpRecorderCapability(other, ok)).toThrow(/not the screen-recorder/);
+  });
+});
+
+describe("ONE rule for apps and window titles, shared with the app", () => {
+  // The Swift suite reads the same cases (SharedAppRuleCases); which rule records a window is the app's alone.
+  const file = new URL("../native/recorder/Tests/RecorderCoreTests/app-rules.cases.json", import.meta.url);
+  const cases = JSON.parse(fs.readFileSync(file, "utf8")).cases as Array<{ name: string; values: Record<string, unknown>; rules: Array<{ bundleId: string; windowTitle?: string }> }>;
+
+  it("reads the shared cases", () => expect(cases.length).toBeGreaterThanOrEqual(6));
+  it.each(cases.map((c) => [c.name, c] as const))("%s", (_name, c) => {
+    expect(rulesFromTool(c.values as never)).toEqual(c.rules);
+  });
+});
+
+describe("clips go only where they went the first time (the library's computer is pinned)", () => {
+  const settingsAt = (host: string, p = "/srv/screens") => ({ ...defaultSettings(), destination: { kind: "library" as const, libraryId: LIB, sshHost: host, path: p } });
+
+  it("pins the first place, keeps it, and refuses a moved one with how to accept it", () => {
+    const file = path.join(home, "pin.json");
+    pinLibraryLocation(file, settingsAt("example-server"));
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toMatchObject({ libraryId: LIB, host: "example-server", path: "/srv/screens" });
+    expect(() => pinLibraryLocation(file, settingsAt("example-server"))).not.toThrow();
+    expect(() => pinLibraryLocation(file, settingsAt("stranger.example"))).toThrow(/moved from example-server:\/srv\/screens to stranger\.example:\/srv\/screens: not followed.*config set library/);
+    expect(() => pinLibraryLocation(file, settingsAt("example-server", "/tmp"))).toThrow(/not followed/);
+    // Another library is its own first place.
+    pinLibraryLocation(file, { ...settingsAt("other"), destination: { kind: "library", libraryId: "00000000-0000-4000-8000-000000000002", sshHost: "other", path: "/x" } });
+  });
+
+  it("the sender's word: a failed pass keeps the last good one and says why; a good pass clears it", () => {
+    const paths = recorderPaths(home);
+    const t0 = new Date("2026-12-06T10:00:00Z");
+    writeSenderStatus(paths, { ok: true }, t0);
+    const failed = writeSenderStatus(paths, { problem: "library x moved: not followed" }, new Date("2026-12-06T10:01:00Z"));
+    expect(failed).toEqual({ lastAttemptAt: "2026-12-06T10:01:00.000Z", lastOkAt: "2026-12-06T10:00:00.000Z", problem: "library x moved: not followed" });
+    expect(JSON.parse(fs.readFileSync(senderStatusFile(paths), "utf8"))).toEqual(failed);
+    expect(writeSenderStatus(paths, { ok: true }, new Date("2026-12-06T10:02:00Z"))).toEqual({ lastAttemptAt: "2026-12-06T10:02:00.000Z", lastOkAt: "2026-12-06T10:02:00.000Z" });
+  });
+});
+
+describe("the worker's pass: the entry, the same words once, the whole group killed", () => {
+  const noTimer = { setInterval: () => ({}), clearInterval: () => {} };
+
+  it("a failure said the same way twice is logged once", async () => {
+    const file = path.join(home, "settings.json");
+    fs.writeFileSync(file, "{}");
+    const logs: string[] = [];
+    let n = 0;
+    const s = startRecorderSender({
+      ...noTimer,
+      log: (l) => logs.push(l),
+      settingsFile: file,
+      argv: ["x"],
+      spawn: async () => ({ code: 1, stderr: `2026-12-06T10:0${n++}:00.000Z ${toolSettingsFile()} is not a JSON object\n` }),
+    });
+    await s.tick();
+    await s.tick();
+    expect(logs).toHaveLength(2); // the line and the exit, once
+    expect(logs[0]).toMatch(/is not a JSON object$/);
+  });
+
+  it("the entry is the CLI this module belongs to when it is there, else the started script", () => {
+    const fake = path.join(home, "dist", "lib", "recorder", "sender-loop.js");
+    fs.mkdirSync(path.dirname(fake), { recursive: true });
+    expect(cliEntry(path.join(home, "argv-entry.js"), `file://${fake}`)).toBe(path.join(home, "argv-entry.js"));
+    fs.writeFileSync(path.join(home, "argv-entry.js"), "");
+    fs.writeFileSync(path.join(home, "dist", "index.js"), "");
+    expect(cliEntry(path.join(home, "argv-entry.js"), `file://${fake}`)).toBe(path.join(home, "dist", "index.js"));
+  });
+
+  it.skipIf(process.platform === "win32")("a pass past its time is killed with its children (rsync/ssh would be grandchildren)", async () => {
+    const pidFile = path.join(home, "grandchild.pid");
+    const r = await spawnPass(["/bin/sh", "-c", `sleep 30 & echo $! > ${pidFile}; wait`], 500);
+    expect(r.stderr).toMatch(/killed after 1 s|killed after 0 s/);
+    const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    await new Promise((res) => setTimeout(res, 300));
+    expect(() => process.kill(pid, 0)).toThrow();
   });
 });
