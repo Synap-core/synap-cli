@@ -49,7 +49,7 @@ export interface SenderLoopDeps {
 export function cliEntry(argv1: string | undefined = process.argv[1], here: string = import.meta.url): string {
   const sibling = fileURLToPath(new URL("../../index.js", here));
   if (fs.existsSync(sibling)) return sibling;
-  return argv1 ? fs.realpathSync(argv1) : sibling;
+  return argv1 && fs.existsSync(argv1) ? fs.realpathSync(argv1) : (argv1 ?? sibling);
 }
 
 export function senderArgv(execPath: string = process.execPath, entry: string = cliEntry()): string[] {

@@ -386,8 +386,8 @@ describe("the worker's pass: the entry, the same words once, the whole group kil
   it("the entry is the CLI this module belongs to when it is there, else the started script", () => {
     const fake = path.join(home, "dist", "lib", "recorder", "sender-loop.js");
     fs.mkdirSync(path.dirname(fake), { recursive: true });
-    expect(cliEntry(path.join(home, "argv-entry.js"), `file://${fake}`)).toBe(path.join(home, "argv-entry.js"));
     fs.writeFileSync(path.join(home, "argv-entry.js"), "");
+    expect(cliEntry(path.join(home, "argv-entry.js"), `file://${fake}`)).toBe(fs.realpathSync(path.join(home, "argv-entry.js")));
     fs.writeFileSync(path.join(home, "dist", "index.js"), "");
     expect(cliEntry(path.join(home, "argv-entry.js"), `file://${fake}`)).toBe(path.join(home, "dist", "index.js"));
   });
