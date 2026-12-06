@@ -35,10 +35,7 @@ neg "the timeout kills only the child" src/lib/recorder/sender-loop.ts 'if (chil
 neg "argv[1] before the CLI's own entry" src/lib/recorder/sender-loop.ts 'if (fs.existsSync(sibling)) return sibling;' '' $C
 neg "a personal name in native/ unseen" native/recorder/Tests/RecorderCoreTests/CoreTests.swift 'device: "MacBook Pro d’Équipe", nonce: "9f3a"' 'device: "MacBook Pro d’Antoine", nonce: "9f3a"' test/recorder-public-scrub.test.ts
 neg "a plan id in native/ unseen" native/screenlib/screenlib '"""screenlib: the index of a screen library' '"""screenlib (plan e9fd2134): the index of a screen library' test/recorder-public-scrub.test.ts
-neg "the shared app cases unread" native/recorder/Tests/RecorderCoreTests/app-rules.cases.json '"rules": [
-        {
-          "bundleId": "com.google.Chrome"
-        },' '"rules": [' $C
+neg "the shared app cases unread" native/recorder/Tests/RecorderCoreTests/app-rules.cases.json '"windowTitle": "Linear"' '"windowTitle": "Lineaz"' $C
 pneg "a default library root" 'set_root(os.environ.get("SCREENLIB_ROOT") or None)' 'set_root(os.environ.get("SCREENLIB_ROOT") or "/srv/screens")'
 pneg "a missing library folder used" '        if not ROOT.is_dir():' '        if False:'
 pneg "@file meta in the recipe form" '        if literal and (s == "-" or s.startswith("@")):' '        if False:'
