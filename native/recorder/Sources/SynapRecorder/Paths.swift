@@ -11,8 +11,8 @@ import RecorderCore
 ///   installed the recorder, else `~/.synap/recorder` (an install made before
 ///   the capability). Under it: recording/, outbox/, buffer/, unfinished/.
 /// - The capability's files (`{tools}/screen-recorder/`, the runner's
-///   contract): settings.json, written by Synap's runner and only read here,
-///   and state.json, written here.
+///   contract): settings.json and locations.json, written by Synap's runner
+///   and only read here, and state.json, written here.
 struct RecorderPaths {
     let home: URL
     /// The settings file the login item names (`--settings`), when it names one.
@@ -29,6 +29,8 @@ struct RecorderPaths {
     var toolDir: URL { toolSettingsOverride?.deletingLastPathComponent() ?? home.appendingPathComponent(".synap/tools/opt/\(toolCapabilityKey)") }
     var toolSettings: URL { toolSettingsOverride ?? toolDir.appendingPathComponent("settings.json") }
     var toolState: URL { toolDir.appendingPathComponent("state.json") }
+    /// Where the clips go (`storeOn`) as the runner wrote it (backend#1680); absent from an older runner.
+    var toolLocations: URL { toolDir.appendingPathComponent("locations.json") }
 
     var clipsRoot: URL { storage ?? appRoot }
     /// Clips being written. Never read by the sender.

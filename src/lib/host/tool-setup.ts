@@ -12,6 +12,13 @@
  *       runner on install, update and verify when its content changed
  *       (atomic, mode 0600), removed on uninstall and when the capability no
  *       longer declares settings. The tool reads it; it never writes it.
+ *   {tools}/<capabilityKey>/locations.json
+ *       `{ <setting key>: { computerId, computerName, path, location,
+ *       libraryId } }`, the installation's `location` settings as the pod
+ *       resolved them at the lease (backend#1680): where the tool's data
+ *       lives and the library kept there. Same rules as settings.json
+ *       (atomic, 0600, written when its content changed), removed on
+ *       uninstall and when the lease names no location.
  *   {tools}/<capabilityKey>/state.json
  *       `{ "state": "running" | "paused" | "stopped", "reason"?: string,
  *       "since"?: ISO 8601 date-time }`, written by the TOOL whenever its
@@ -81,7 +88,7 @@ import {
   type ComputerFillContext,
   type SettingsDeclaration,
 } from "./tool-settings.js";
-import { TOOL_STATE_REASON_MAX, TOOL_STATES, type FinishStep, type HostToolState } from "./wire.js";
+import { TOOL_STATE_REASON_MAX, TOOL_STATES, type FinishStep, type HostToolState, type LeasedLocation } from "./wire.js";
 
 /** What the lease says about the installation. */
 export interface ToolSetupInput {
@@ -91,6 +98,8 @@ export interface ToolSetupInput {
   /** `installation.settings` as leased; absent from a pod older than backend#1592. */
   settings?: Record<string, unknown>;
   settingsVersion?: number | null;
+  /** `installation.locations` as leased (backend#1680); absent when it names no location. */
+  locations?: Record<string, LeasedLocation>;
 }
 
 export interface ToolSetupContext {
@@ -113,6 +122,7 @@ export function toolDataDir(values: PlaceholderValues, capabilityKey: string): s
 }
 export const settingsFileOf = (values: PlaceholderValues, key: string) => path.join(toolDataDir(values, key), "settings.json");
 export const stateFileOf = (values: PlaceholderValues, key: string) => path.join(toolDataDir(values, key), "state.json");
+export const locationsFileOf = (values: PlaceholderValues, key: string) => path.join(toolDataDir(values, key), "locations.json");
 
 /** The login item's place for this capability on this computer, or null (Windows, a key that names none). */
 export function loginTargetOf(input: Pick<ToolSetupInput, "capabilityKey">, ctx: Pick<ToolSetupContext, "os" | "values">): LoginItemTarget | null {
@@ -137,7 +147,13 @@ const lexists = (p: string) => {
 export function hasToolSetup(input: ToolSetupInput, ctx: Pick<ToolSetupContext, "os" | "values">): boolean {
   const b = computerBlocks(input.manifest);
   if (b.settings != null || b.loginItem != null) return true;
-  if (ctx.values.tools && capabilityKeyOk(input.capabilityKey) && lexists(settingsFileOf(ctx.values, input.capabilityKey))) return true;
+  if (input.locations && Object.keys(input.locations).length > 0) return true;
+  if (
+    ctx.values.tools &&
+    capabilityKeyOk(input.capabilityKey) &&
+    (lexists(settingsFileOf(ctx.values, input.capabilityKey)) || lexists(locationsFileOf(ctx.values, input.capabilityKey)))
+  )
+    return true;
   const t = loginTargetOf(input, ctx);
   return !!t && lexists(t.file);
 }
@@ -147,6 +163,9 @@ export interface ToolSetupPlan {
   settingsFile: string;
   /** `{version, values}`; null when the manifest declares no settings (a stale file is removed). */
   settingsBody: { version: number; values: Record<string, unknown> } | null;
+  locationsFile: string;
+  /** `installation.locations` as leased (each entry's known fields only); null when none (a stale file is removed). */
+  locationsBody: Record<string, LeasedLocation> | null;
   folders: Array<{ path: string; setting: string; access: "r" | "rw" }>;
   loginItem: LoginItemPlan | null;
   /** Where a login item of this capability lives here (null on an OS without one). */
@@ -247,7 +266,45 @@ export function planToolSetup(input: ToolSetupInput, ctx: ToolSetupContext): Too
   }
   // A file at the login item's path that Synap did not write: refused now, before any step.
   if (loginTarget) ownedFile(loginTarget);
-  return { settingsFile: settingsFileOf(ctx.values, input.capabilityKey), settingsBody, folders, loginItem, loginTarget };
+  return {
+    settingsFile: settingsFileOf(ctx.values, input.capabilityKey),
+    settingsBody,
+    locationsFile: locationsFileOf(ctx.values, input.capabilityKey),
+    locationsBody: locationsBodyOf(input.locations),
+    folders,
+    loginItem,
+    loginTarget,
+  };
+}
+
+const SETTING_KEY_RE = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+
+/**
+ * The lease's locations as the tool reads them: each entry with exactly the
+ * fields of the contract (`LeasedLocation`), a key that is a setting key;
+ * null when there are none. An entry the runner cannot read is refused (the
+ * job fails before anything runs), never written half.
+ */
+export function locationsBodyOf(locations: Record<string, LeasedLocation> | undefined): Record<string, LeasedLocation> | null {
+  if (locations === undefined || locations === null) return null;
+  if (typeof locations !== "object" || Array.isArray(locations)) throw new Error("the lease's locations are not an object: refused");
+  const out: Record<string, LeasedLocation> = {};
+  const strOrNull = (v: unknown) => v === null || typeof v === "string";
+  for (const [key, raw] of Object.entries(locations)) {
+    const v = raw as unknown as Record<string, unknown> | null;
+    if (!SETTING_KEY_RE.test(key) || !v || typeof v !== "object") throw new Error(`the lease's location ${JSON.stringify(key)} cannot be read: refused`);
+    if (typeof v.computerId !== "string" || typeof v.path !== "string" || !strOrNull(v.computerName) || !strOrNull(v.location) || !strOrNull(v.libraryId)) {
+      throw new Error(`the lease's location ${key} is not {computerId, computerName, path, location, libraryId}: refused`);
+    }
+    out[key] = {
+      computerId: v.computerId,
+      computerName: (v.computerName as string | null) ?? null,
+      path: v.path,
+      location: (v.location as string | null) ?? null,
+      libraryId: (v.libraryId as string | null) ?? null,
+    };
+  }
+  return Object.keys(out).length > 0 ? out : null;
 }
 
 /**
@@ -330,6 +387,25 @@ async function writeSettings(plan: ToolSetupPlan, steps: FinishStep[]): Promise<
     await stepOf(steps, "settings: remove settings.json (no settings declared)", () => fs.rmSync(plan.settingsFile, { force: true }), () => plan.settingsFile);
 }
 
+/** locations.json as leased: written only when its content (or its 0600 mode) differs; removed when there is none. */
+async function writeLocations(plan: ToolSetupPlan, steps: FinishStep[]): Promise<void> {
+  if (plan.locationsBody) {
+    const text = `${JSON.stringify(plan.locationsBody, null, 2)}\n`;
+    let same = false;
+    try {
+      const st = fs.lstatSync(plan.locationsFile);
+      same = st.isFile() && (st.mode & 0o777) === 0o600 && fs.readFileSync(plan.locationsFile, "utf8") === text;
+    } catch {
+      /* not there: write it */
+    }
+    if (same) return;
+    await stepOf(steps, "settings: write locations.json", () => writeFileAtomic(plan.locationsFile, text, { mode: 0o600 }), () => plan.locationsFile);
+    return;
+  }
+  if (lexists(plan.locationsFile))
+    await stepOf(steps, "settings: remove locations.json (no location)", () => fs.rmSync(plan.locationsFile, { force: true }), () => plan.locationsFile);
+}
+
 async function prepareFolders(plan: ToolSetupPlan, ctx: ToolSetupContext, steps: FinishStep[]): Promise<void> {
   for (const f of plan.folders) {
     await stepOf(
@@ -363,6 +439,7 @@ export interface SetupApplied {
 export async function applyToolSetup(plan: ToolSetupPlan, ctx: ToolSetupContext, steps: FinishStep[]): Promise<SetupApplied> {
   await prepareFolders(plan, ctx, steps);
   await writeSettings(plan, steps);
+  await writeLocations(plan, steps);
   const deps = loginDeps(ctx);
   if (plan.loginItem) {
     const item = plan.loginItem;
@@ -394,6 +471,7 @@ export async function applyToolSetup(plan: ToolSetupPlan, ctx: ToolSetupContext,
 export async function verifyToolSetup(plan: ToolSetupPlan, ctx: ToolSetupContext, steps: FinishStep[]): Promise<{ problem: string | null; turnedOff?: boolean }> {
   await prepareFolders(plan, ctx, steps);
   await writeSettings(plan, steps);
+  await writeLocations(plan, steps);
   if (!plan.loginItem) return { problem: null };
   const item = plan.loginItem;
   const deps = loginDeps(ctx);
@@ -434,10 +512,14 @@ export async function stopToolLoginItem(input: ToolSetupInput, ctx: ToolSetupCon
   await stepOf(steps, `login item ${target.name}: stop and remove`, () => removeLoginItem(target, loginDeps(ctx)), (s) => s.name);
 }
 
-/** After a remove: the settings file and the tool's last state go with it. */
+/** After a remove: the settings file, the locations and the tool's last state go with it. */
 export function removeToolFiles(input: ToolSetupInput, ctx: Pick<ToolSetupContext, "values">, steps: FinishStep[]): void {
   if (!capabilityKeyOk(input.capabilityKey)) return;
-  for (const file of [settingsFileOf(ctx.values, input.capabilityKey), stateFileOf(ctx.values, input.capabilityKey)]) {
+  for (const file of [
+    settingsFileOf(ctx.values, input.capabilityKey),
+    locationsFileOf(ctx.values, input.capabilityKey),
+    stateFileOf(ctx.values, input.capabilityKey),
+  ]) {
     if (!lexists(file)) continue;
     fs.rmSync(file, { force: true });
     steps.push({ name: `remove ${path.basename(file)}`, ok: true, detail: file });

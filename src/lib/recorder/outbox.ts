@@ -1,29 +1,44 @@
 /**
  * The recorder's outbox and its sender (`synap record send`, run every minute
- * by a launchd agent): each finished clip (`<name>.mp4` + `<name>.json`,
- * written by the menu-bar app) goes to its destination, and its local copy is
- * deleted ONLY once the pod confirms the row (decision D7). A failed send is
- * retried later and never deleted.
+ * by the worker): each finished clip (`<name>.mp4` + `<name>.json`, written
+ * by the menu-bar app) goes to its destination, and its local copy is
+ * deleted ONLY once the pod confirms the row for THESE bytes (decision D7).
+ * A failed send is retried later and never deleted.
+ *
+ * The bytes travel through the pod (backend#1680, founder decision
+ * 0cdd4dff): the clip is stored as a pod file, then `library.add` names that
+ * file; the library's computer downloads it and its engine files it, and the
+ * pod deletes its copy once the engine confirmed the row. No computer reaches
+ * another (the rsync over SSH this replaced is gone).
  *
  * One clip's progress lives beside it in `<name>.send.json`:
  *
- *   pending ──copy the video (rsync to <host>:<path>/_incoming/)──▶ copied
- *   copied  ──library.add──▶ added (finalize) | running | proposed | refused
- *   running ──poll the host job──▶ the same answers
- *   proposed ──the person approved──▶ copied again, the door asked again ──▶ the same answers
- *            ──the person rejected──▶ refused
+ *   pending  ──store the clip as a pod file──▶ uploaded {fileId} | proposed (the file) | refused (too big)
+ *   uploaded ──library.add {source: fileId}──▶ added (finalize) | running | proposed (the add) | refused
+ *   running  ──poll the host job──▶ the same answers
+ *   proposed ──approved: the file's ──▶ uploaded (its id read from the proposal)
+ *            ──approved: the add's ──▶ pending again: the pod deleted its copy once the approved add
+ *              confirmed it, so the bytes go again and the add answers the row it holds (screenlib is
+ *              idempotent on sha256)
+ *            ──rejected──▶ refused
  *   any step that THROWS: the stage stays, attempts+1, retried after a backoff
  *
- * `refused` is never retried by itself (it says why in `synap record status`);
- * `synap record send --retry` puts it back to `pending` (copied again).
+ * A host job that failed is not polled forever: the next round adds AGAIN,
+ * with the same pod file while the pod still keeps it (it does for 7 days
+ * after an add it did not confirm), else with a new upload. A refusal of an
+ * add that reused a file is tried once with a fresh upload (the copy may be
+ * gone) before it counts as refused.
  *
- * Every effect goes through `SendDeps`, so the machine is tested with the copy
- * and the door mocked (test/record-outbox.test.ts).
+ * `refused` is never retried by itself (it says why in `synap record status`);
+ * `synap record send --retry` puts it back to `pending` (uploaded again).
+ *
+ * Every effect goes through `SendDeps`, so the machine is tested with the
+ * upload and the doors mocked (test/record-outbox.test.ts).
  */
 
 import fs from "node:fs";
 import path from "node:path";
-import type { AddOutcome } from "./library-door.js";
+import type { AddOutcome, UploadOutcome } from "./library-door.js";
 import { writeFileAtomic } from "../atomic-file.js";
 
 /** A clip's name: what the app writes (`20261203T182011Z_claude_macbook-pro`). No dots, so never `..`. */
@@ -61,7 +76,10 @@ export interface Clip {
   sidecar: ClipSidecar;
 }
 
-export type SendStage = "pending" | "copied" | "running" | "proposed" | "refused";
+export type SendStage = "pending" | "uploaded" | "running" | "proposed" | "refused";
+
+/** A pod file a failed add kept is used again this long after its upload (the pod keeps it 7 days after its latest add). */
+export const RELAY_REUSE_DAYS = 6;
 
 export interface SendState {
   name: string;
@@ -70,6 +88,11 @@ export interface SendState {
   nextAttemptAt?: string;
   lastError?: string;
   sha256?: string;
+  /** The clip as a pod file (`uploaded`), and when it was stored. */
+  fileId?: string;
+  uploadedAt?: string;
+  /** This add uses a pod file an earlier, failed add already used. */
+  fileReused?: boolean;
   hostJobId?: string;
   /**
    * Which add this is: a new round after a host job that failed, or a
@@ -79,30 +102,36 @@ export interface SendState {
   round?: number;
   proposalId?: string;
   reviewUrl?: string;
+  /** What the proposal is for: storing the file, or the library add. */
+  proposalFor?: "upload" | "add";
+  /** The add's proposal the person approved: the next add says so in its idempotency key. */
+  afterProposalId?: string;
   updatedAt: string;
 }
 
 export type ProposalOutcome = "approved" | "rejected" | "pending" | "unknown";
 
-/** Where a clip goes. `library`: copied over SSH first, then indexed by the door. */
+/**
+ * Where a clip goes. `library`: stored as a pod file first (`upload`), then
+ * added by the door. `pod`: no upload step, `add` stores it itself.
+ */
 export interface Deliverer {
-  /** True: the bytes are copied to the library's `_incoming/` before `add`. */
-  copiesFirst: boolean;
-  add(clip: Clip, sha256: string, round: number): Promise<AddOutcome>;
+  /** Store the clip as a pod file before `add` (a library destination). */
+  upload?(clip: Clip, sha256: string): Promise<UploadOutcome>;
+  /** The person approved the file's proposal: the file's id (throws while the pod cannot say yet). */
+  uploadApproved?(proposalId: string): Promise<string>;
+  /** `fileId`: the clip as a pod file (`upload`); `afterProposalId`: the add the person approved before. */
+  add(clip: Clip, sha256: string, round: number, fileId?: string, afterProposalId?: string): Promise<AddOutcome>;
   poll(hostJobId: string): Promise<AddOutcome>;
-  /** The person approved the add's proposal: what does the pod say now? */
+  /** No upload step: the person approved the add's proposal: what does the pod say now? */
   afterApproval(clip: Clip, sha256: string, proposalId: string): Promise<AddOutcome>;
 }
 
 export interface SendDeps {
   now: () => Date;
   sha256: (file: string) => Promise<string>;
-  /** Copy local files into `<host>:<remoteDir>/` (rsync over SSH). Throws on failure. */
-  copy: (files: string[], host: string, remoteDir: string) => Promise<void>;
   deliverer: Deliverer;
   proposalOutcome: (proposalId: string) => Promise<ProposalOutcome>;
-  /** Where the copy goes, for a `library` destination. */
-  remote?: { host: string; incomingDir: string };
   /** Days to keep a sent clip in `sent/` (0: delete it once confirmed). */
   keepLocalDays: number;
   sentDir: string;
@@ -156,7 +185,10 @@ export function listClips(dir: string): { clips: Clip[]; skipped: SendResult[] }
 export function readSendState(dir: string, name: string): SendState | null {
   const file = stateFile(dir, name);
   if (!fs.existsSync(file)) return null;
-  return JSON.parse(fs.readFileSync(file, "utf8")) as SendState;
+  const state = JSON.parse(fs.readFileSync(file, "utf8")) as SendState;
+  // `copied`: an earlier sender's rsync to a library's _incoming/. That copy is not a pod file: send it again.
+  if ((state.stage as string) === "copied") return { ...state, stage: "pending" };
+  return state;
 }
 
 function writeSendState(dir: string, state: SendState): void {
@@ -195,8 +227,8 @@ export async function sendClip(clip: Clip, deps: SendDeps, opts: { retryRefused?
 
   if (state.stage === "refused") {
     if (!opts.retryRefused) return { name: clip.name, result: "refused", reason: state.lastError ?? "refused" };
-    // From the copy again: a refused add may have left nothing in _incoming.
-    state = { ...state, stage: "pending", round: (state.round ?? 0) + 1, lastError: undefined, nextAttemptAt: undefined, attempts: 0 };
+    // From the upload again: the pod may no longer keep the file a refused add named.
+    state = { ...state, ...FRESH, stage: "pending", round: (state.round ?? 0) + 1, attempts: 0 };
   }
   if (state.nextAttemptAt && Date.parse(state.nextAttemptAt) > now.getTime()) {
     return { name: clip.name, result: "waiting", until: state.nextAttemptAt, ...(state.lastError ? { lastError: state.lastError } : {}) };
@@ -206,22 +238,14 @@ export async function sendClip(clip: Clip, deps: SendDeps, opts: { retryRefused?
     state = { ...state, ...next, updatedAt: stamp() };
     writeSendState(clip.dir, state);
   };
+  const { deliverer } = deps;
 
   try {
     if (!state.sha256) save({ sha256: await deps.sha256(clip.video) });
     const sha = state.sha256!;
 
-    if (state.stage === "pending") {
-      await copyToIncoming(clip, deps);
-      save({ stage: "copied" });
-    }
-
     let outcome: AddOutcome | null = null;
-    if (state.stage === "copied") {
-      outcome = await deps.deliverer.add(clip, sha, state.round ?? 0);
-    } else if (state.stage === "running") {
-      outcome = await deps.deliverer.poll(state.hostJobId!);
-    } else if (state.stage === "proposed") {
+    if (state.stage === "proposed") {
       const decided = await deps.proposalOutcome(state.proposalId!);
       if (decided === "pending" || decided === "unknown") {
         return { name: clip.name, result: "proposed", proposalId: state.proposalId!, ...(state.reviewUrl ? { reviewUrl: state.reviewUrl } : {}) };
@@ -230,11 +254,40 @@ export async function sendClip(clip: Clip, deps: SendDeps, opts: { retryRefused?
         save({ stage: "refused", lastError: `the person declined proposal ${state.proposalId}` });
         return { name: clip.name, result: "refused", reason: state.lastError! };
       }
-      // The approved add moved the clip out of _incoming. Copy it again: the
-      // library keys clips by sha256, so adding the same bytes answers the
-      // row it already holds (screenlib `add` is idempotent on sha256).
-      await copyToIncoming(clip, deps);
-      outcome = await deps.deliverer.afterApproval(clip, sha, state.proposalId!);
+      const approved = state.proposalId!;
+      if (state.proposalFor === "upload" && deliverer.uploadApproved) {
+        const fileId = await deliverer.uploadApproved(approved);
+        save({ stage: "uploaded", fileId, uploadedAt: stamp(), fileReused: false, proposalId: undefined, reviewUrl: undefined, proposalFor: undefined });
+      } else if (deliverer.upload) {
+        // The approved add ran with the pod file, which the pod deleted once its row was confirmed. The same
+        // bytes go again: the library answers the row it holds for them (or adds them, if that run failed).
+        save({ ...FRESH, stage: "pending", round: (state.round ?? 0) + 1, afterProposalId: approved, proposalId: undefined, reviewUrl: undefined, proposalFor: undefined });
+      } else {
+        outcome = await deliverer.afterApproval(clip, sha, approved);
+      }
+    }
+
+    if (!outcome && state.stage === "pending") {
+      if (!deliverer.upload) {
+        save({ stage: "uploaded" });
+      } else {
+        const up = await deliverer.upload(clip, sha);
+        if (up.kind === "refused") {
+          save({ stage: "refused", lastError: up.reason });
+          return { name: clip.name, result: "refused", reason: up.reason };
+        }
+        if (up.kind === "proposed") {
+          save({ stage: "proposed", proposalFor: "upload", proposalId: up.proposalId, ...(up.reviewUrl ? { reviewUrl: up.reviewUrl } : {}), attempts: 0, lastError: undefined, nextAttemptAt: undefined });
+          return { name: clip.name, result: "proposed", proposalId: up.proposalId, ...(up.reviewUrl ? { reviewUrl: up.reviewUrl } : {}) };
+        }
+        save({ stage: "uploaded", fileId: up.fileId, uploadedAt: stamp(), fileReused: false });
+      }
+    }
+
+    if (!outcome && state.stage === "uploaded") {
+      outcome = await deliverer.add(clip, sha, state.round ?? 0, state.fileId, state.afterProposalId);
+    } else if (!outcome && state.stage === "running") {
+      outcome = await deliverer.poll(state.hostJobId!);
     }
     if (!outcome) throw new Error(`clip in an unknown stage "${state.stage}"`);
 
@@ -258,6 +311,7 @@ export async function sendClip(clip: Clip, deps: SendDeps, opts: { retryRefused?
       case "proposed":
         save({
           stage: "proposed",
+          proposalFor: "add",
           proposalId: outcome.proposalId,
           ...(outcome.reviewUrl ? { reviewUrl: outcome.reviewUrl } : {}),
           attempts: 0,
@@ -265,18 +319,36 @@ export async function sendClip(clip: Clip, deps: SendDeps, opts: { retryRefused?
           nextAttemptAt: undefined,
         });
         return { name: clip.name, result: "proposed", proposalId: outcome.proposalId, ...(outcome.reviewUrl ? { reviewUrl: outcome.reviewUrl } : {}) };
-      default:
+      default: {
+        if (state.fileReused) {
+          // The add reused a pod file a failed add kept: it may be gone. Once more with a fresh upload.
+          const attempts = state.attempts + 1;
+          const nextAttemptAt = new Date(now.getTime() + backoffMinutes(attempts) * 60_000).toISOString();
+          const error = `${outcome.reason} (the pod file was used before: uploaded again)`.slice(0, 500);
+          save({ ...FRESH, stage: "pending", round: (state.round ?? 0) + 1, attempts, nextAttemptAt, lastError: error });
+          return { name: clip.name, result: "retry", error, nextAttemptAt };
+        }
         save({ stage: "refused", lastError: outcome.reason });
         return { name: clip.name, result: "refused", reason: outcome.reason };
+      }
     }
   } catch (err) {
     const attempts = state.attempts + 1;
     const nextAttemptAt = new Date(now.getTime() + backoffMinutes(attempts) * 60_000).toISOString();
     const error = (err as Error).message.slice(0, 500);
     if (state.stage === "running") {
-      // The host job failed (or could not be read): the next try is a NEW add,
-      // copied again, never the same failed job polled forever.
-      save({ stage: "pending", round: (state.round ?? 0) + 1, hostJobId: undefined, attempts, nextAttemptAt, lastError: error });
+      // The host job failed (or could not be read): the next try is a NEW add round, never the same failed job
+      // polled forever. The pod keeps the file of an add it did not confirm: used again while it is recent.
+      const uploaded = state.uploadedAt ? Date.parse(state.uploadedAt) : NaN;
+      const reuse = !!state.fileId && Number.isFinite(uploaded) && now.getTime() - uploaded < RELAY_REUSE_DAYS * 86_400_000;
+      save({
+        ...(reuse ? { stage: "uploaded" as const, fileReused: true } : { ...FRESH, stage: "pending" as const }),
+        round: (state.round ?? 0) + 1,
+        hostJobId: undefined,
+        attempts,
+        nextAttemptAt,
+        lastError: error,
+      });
       return { name: clip.name, result: "retry", error, nextAttemptAt };
     }
     save({ attempts, nextAttemptAt, lastError: error });
@@ -284,16 +356,15 @@ export async function sendClip(clip: Clip, deps: SendDeps, opts: { retryRefused?
   }
 }
 
-/**
- * Copy the video into the library's `_incoming/`. Only the video: its facts
- * travel as the add's `meta`, and the library writes its own info file next
- * to the clip it files (a copied sidecar would stay behind in `_incoming/`).
- */
-async function copyToIncoming(clip: Clip, deps: SendDeps): Promise<void> {
-  if (!deps.deliverer.copiesFirst) return;
-  if (!deps.remote) throw new Error("no library host is set (destination.sshHost / destination.path)");
-  await deps.copy([clip.video], deps.remote.host, deps.remote.incomingDir);
-}
+/** What a fresh upload clears: no pod file, no reuse, no approved proposal still pending its re-add. */
+const FRESH: Partial<SendState> = {
+  fileId: undefined,
+  uploadedAt: undefined,
+  fileReused: false,
+  hostJobId: undefined,
+  lastError: undefined,
+  nextAttemptAt: undefined,
+};
 
 /**
  * The pod confirmed the row: write the ledger line, then remove the local

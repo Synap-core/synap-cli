@@ -153,7 +153,14 @@ if arguments.first == "--root" || arguments.first == "recipe" {
     exit(2)
 }
 if arguments.first == "list-apps" || arguments.first == "--list-apps" {
-    FileHandle.standardOutput.write(appChoicesJSON(appChoices(installedApps())))
+    let found = installedApps()
+    let icons = Dictionary(found.map { ($0.bundleId, $0.path) }, uniquingKeysWith: { first, _ in first })
+    let choices = appChoices(found.map { (bundleId: $0.bundleId, name: $0.name) }).map { c -> AppChoice in
+        var c = c
+        if let p = icons[c.value] { c.icon = appIcon(atPath: p) }
+        return c
+    }
+    FileHandle.standardOutput.write(appChoicesJSON(choices))
     FileHandle.standardOutput.write(Data("\n".utf8))
     exit(0)
 }
@@ -195,20 +202,38 @@ application.delegate = appDelegate
 application.setActivationPolicy(.accessory)
 application.run()
 
+/// An app's icon as the contract's small picture: 32×32 PNG, `data:image/png;base64,…`
+/// (about 1 to 3 KB each; `appChoicesJSON` keeps the whole list under the runner's 64 KB).
+func appIcon(atPath path: String) -> String? {
+    let source = NSWorkspace.shared.icon(forFile: path)
+    guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 32, pixelsHigh: 32, bitsPerSample: 8,
+                                     samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                     colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else { return nil }
+    rep.size = NSSize(width: 32, height: 32)
+    NSGraphicsContext.saveGraphicsState()
+    defer { NSGraphicsContext.restoreGraphicsState() }
+    guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+    NSGraphicsContext.current = ctx
+    source.draw(in: NSRect(x: 0, y: 0, width: 32, height: 32), from: .zero, operation: .copy, fraction: 1)
+    ctx.flushGraphics()
+    guard let png = rep.representation(using: .png, properties: [:]) else { return nil }
+    return "data:image/png;base64," + png.base64EncodedString()
+}
+
 /// The apps in /Applications, /Applications/Utilities, /System/Applications
-/// (and its Utilities) and ~/Applications: their bundle id and name.
-func installedApps() -> [(bundleId: String, name: String)] {
+/// (and its Utilities) and ~/Applications: their bundle id, name and bundle path.
+func installedApps() -> [(bundleId: String, name: String, path: String)] {
     let fm = FileManager.default
     let dirs = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities",
                 fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
-    var found: [(bundleId: String, name: String)] = []
+    var found: [(bundleId: String, name: String, path: String)] = []
     for dir in dirs {
         for item in (try? fm.contentsOfDirectory(atPath: dir)) ?? [] where item.hasSuffix(".app") {
             guard let bundle = Bundle(path: "\(dir)/\(item)"), let id = bundle.bundleIdentifier else { continue }
             let name = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
                 ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
                 ?? String(item.dropLast(4))
-            found.append((id, name))
+            found.append((id, name, "\(dir)/\(item)"))
         }
     }
     return found

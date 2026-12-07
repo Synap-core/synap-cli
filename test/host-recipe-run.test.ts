@@ -417,3 +417,51 @@ describe("a hosted verb on this computer", () => {
     expect(paths[0]?.split(path.delimiter)[0]).toBe(full);
   });
 });
+
+describe("library.add from a pod file (backend#1680): the runner downloads it, the engine files it", () => {
+  const SCREENLIB = path.resolve(__dirname, "../native/screenlib/screenlib");
+  // The catalog's `library-add` with a `file` param (the pod passes the pod file's id; the runner its local copy).
+  const libraryAdd = {
+    name: "library-add",
+    description: "File a clip in the library.",
+    params: {
+      location: { type: "string", description: "The library's location.", required: true },
+      file: { type: "file", description: "The clip, a pod file.", required: true },
+      meta: { type: "string", description: "The clip's info.", required: true },
+    },
+    steps: [{ program: "recorder", args: ["--root", "{setting:storage}", "recipe", "add", "--", "{location}", "{file}", "{meta}"] }],
+    gotchas: ["None."],
+    effect: "write",
+    answer: "json",
+  };
+
+  it("the downloaded file's path is one screenlib takes: copied into the library, its row the JSON answer, the job folder gone", async () => {
+    const lib = path.join(root, "library");
+    fs.mkdirSync(lib);
+    const j = job({
+      recipe: "library-add",
+      parameters: { location: `devbox:${lib}`, file: FILE_ID, meta: JSON.stringify({ app: "Mail", startedAt: "2026-12-07T10:00:00Z", bytes: 5 }) },
+      manifest: {
+        placement: { runsOn: ["computer"] },
+        install: { [process.platform]: { steps: [], bins: { recorder: SCREENLIB } } },
+        settings: { version: 1, fields: [{ key: "storage", label: "Storage folder", type: "folder", required: true }] },
+        recipes: [libraryAdd],
+      },
+    });
+    j.installation.settings = { storage: lib };
+    j.spec = { ...j.spec, answer: "json", libraryAdd: "lib-1", relayFile: FILE_ID };
+    j.inputs = { file: [{ fileEntityId: FILE_ID, url: INPUT_URL, expiresAt: "", name: "0-clip.mp4", mimeType: "video/mp4", size: 5 }] };
+    const { pod: p, deps } = pod();
+    const out = await runJob(j, deps);
+    expect(out?.status, JSON.stringify(out?.steps)).toBe("done");
+    // The engine was handed the runner's download (<work>/job-<id>/in/<name>), never a path the pod chose.
+    expect(p.runs[0]!.at(-2)).toBe(path.join(root, "work", `job-${j.id}`, "in", "0-clip.mp4"));
+    const answer = JSON.parse((p.finishes[0]!.output as { stdout: string }).stdout) as { added: boolean; row: { key: string; location: { path: string } } };
+    expect(answer.added).toBe(true);
+    expect(answer.row.key).toBe(sha("hello"));
+    const filed = answer.row.location.path.replace(/^devbox:/, "");
+    expect(fs.readFileSync(filed, "utf8")).toBe("hello");
+    expect(filed.startsWith(path.join(lib, "clips"))).toBe(true);
+    expect(fs.readdirSync(path.join(root, "work"))).toEqual([]);
+  });
+});

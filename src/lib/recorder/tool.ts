@@ -9,7 +9,11 @@
  *
  * - the capability's file, when it exists: apps, window titles, storage
  *   folder, library, mode, buffer, keep-free, fps, max height. Changed only
- *   through the pod (`synap record config set`, the computer page);
+ *   through the pod (`synap record config set`, the computer page). Where the
+ *   clips GO is the `storeOn` location (backend#1680): the runner writes it,
+ *   as the pod resolved it, to `{tools}/screen-recorder/locations.json`
+ *   (`readToolLocations`), with the id of the library kept there; an older
+ *   manifest's `library` setting (a library id) is read when there is none;
  * - `~/.synap/recorder.json` (an install made before the capability) when it
  *   does not. Once the capability's file exists the legacy file is read ONLY
  *   for the sender's own knobs, which are not the recorder's: `podUrl`,
@@ -17,6 +21,9 @@
  *
  * Where the clips are: the capability's `storage` folder (recording/,
  * outbox/, buffer/, unfinished/, sent/ under it), else `~/.synap/recorder`.
+ * It is only the BUFFER: each clip leaves it through the pod for the library
+ * (`library.add` with a pod file, `outbox.ts`), and the recorder stops while
+ * its disk has less than `keepFreeGB` free.
  * The sender's own files (send.lock, sent.jsonl, the app's detailed
  * state.json and log) stay in `~/.synap/recorder` whatever the storage.
  */
@@ -26,7 +33,8 @@ import os from "node:os";
 import path from "node:path";
 import { readJsonStrict } from "../atomic-file.js";
 import { expandHome } from "../host/tool-settings.js";
-import { settingsFileOf, stateFileOf, toolDataDir } from "../host/tool-setup.js";
+import { locationsFileOf, settingsFileOf, stateFileOf, toolDataDir } from "../host/tool-setup.js";
+import type { LeasedLocation } from "../host/wire.js";
 import { localPlaceholders } from "../host/tool-run.js";
 import {
   defaultSettings,
@@ -47,15 +55,23 @@ export const RECORDER_LOGIN_ITEM = `live.synap.tool.${RECORDER_CAPABILITY}`;
 export const toolDir = () => toolDataDir(localPlaceholders(), RECORDER_CAPABILITY);
 export const toolSettingsFile = () => settingsFileOf(localPlaceholders(), RECORDER_CAPABILITY);
 export const toolStateFile = () => stateFileOf(localPlaceholders(), RECORDER_CAPABILITY);
+export const toolLocationsFile = () => locationsFileOf(localPlaceholders(), RECORDER_CAPABILITY);
+
+/** The `location` setting the clips go to (`storeOn`: one of the person's computers and a folder on it). */
+export const STORE_ON = "storeOn";
 
 /** The values the capability declares (catalog `settings.fields`). */
 export interface ToolValues {
   apps?: string[];
   windowTitles?: Array<{ app: string; title: string }>;
   storage?: string;
+  /** An older manifest's library id; a newer one names a location (`storeOn`). */
   library?: string | null;
+  /** Where the clips go: `{computerId, path}` (its library is in locations.json). */
+  storeOn?: { computerId: string; path: string } | null;
   mode?: "all" | "buffer";
   bufferMinutes?: number;
+  /** Free space to keep on the storage folder's disk: a size in BYTES (a newer manifest), or GB (an older one, at most 10,000). */
   keepFreeGB?: number;
   fps?: number;
   maxHeight?: number;
@@ -67,6 +83,7 @@ export const TOOL_SETTING_KEYS = [
   "windowTitles",
   "storage",
   "library",
+  "storeOn",
   "mode",
   "bufferMinutes",
   "keepFreeGB",
@@ -89,6 +106,54 @@ export function readToolSettings(file: string = toolSettingsFile()): { version: 
   if (!Number.isInteger(raw.version) || (raw.version as number) < 1) throw new Error(`${file} has no version`);
   if (!raw.values || typeof raw.values !== "object" || Array.isArray(raw.values)) throw new Error(`${file} has no values`);
   return { version: raw.version as number, values: raw.values as ToolValues };
+}
+
+/**
+ * The runner's locations file (`locations.json`): `null` when there is none
+ * (no location named, or a runner older than backend#1680). A file that is
+ * not an object of locations THROWS, like the settings file: the sender then
+ * sends nothing.
+ */
+export function readToolLocations(file: string = toolLocationsFile()): Record<string, LeasedLocation> | null {
+  if (!fs.existsSync(file)) return null;
+  const raw = readJsonStrict(file) as Record<string, unknown> | null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error(`${file} is not a JSON object`);
+  for (const [key, v] of Object.entries(raw)) {
+    const loc = v as Record<string, unknown> | null;
+    if (!loc || typeof loc !== "object" || typeof loc.computerId !== "string" || typeof loc.path !== "string") {
+      throw new Error(`${file}: the location ${key} is not {computerId, path, ...}`);
+    }
+  }
+  return raw as Record<string, LeasedLocation>;
+}
+
+/** The old keep-free bound: GB, at most 10,000. A larger value is a size in bytes. */
+export const KEEP_FREE_GB_MAX = 10_000;
+
+/**
+ * `keepFreeGB` in GB. A newer manifest declares it a `size` (bytes, backend#1680):
+ * a value above {@link KEEP_FREE_GB_MAX} is bytes (decimal GB, as the pod's
+ * size units are); one at or below it is the older manifest's GB. The app
+ * reads the same rule (`RecorderSettings.parseTool`).
+ */
+export function keepFreeGBOf(value: number): number {
+  return value > KEEP_FREE_GB_MAX ? value / 1e9 : value;
+}
+
+/**
+ * The library the clips go to: the one the pod keeps at the `storeOn`
+ * location (locations.json), else an older manifest's `library` id. `null`
+ * with a reason when there is none yet.
+ */
+export function libraryOf(values: ToolValues, locations: Record<string, LeasedLocation> | null): { libraryId: string } | { none: string } {
+  const loc = locations?.[STORE_ON];
+  if (loc) {
+    if (loc.libraryId) return { libraryId: loc.libraryId.trim().toLowerCase() };
+    return { none: `the pod has not prepared the library at ${loc.location ?? loc.path} yet (it does at the next install or check)` };
+  }
+  if (values.storeOn) return { none: "the location chosen for the clips is not on this computer yet (the next check of the recorder writes it)" };
+  const legacy = typeof values.library === "string" ? values.library.trim().toLowerCase() : "";
+  return legacy ? { libraryId: legacy } : { none: "no place is chosen for the clips (storeOn)" };
 }
 
 /**
@@ -118,6 +183,8 @@ export interface RecorderConfig {
   values?: ToolValues;
   /** The capability's storage folder, expanded (tool source only). */
   storage?: string;
+  /** Why there is no library to send to yet (tool source only). */
+  noLibrary?: string;
 }
 
 /**
@@ -139,7 +206,8 @@ export function loadRecorderConfig(opts: { activePodUrl?: () => string | undefin
   if (!path.isAbsolute(storage) || storage.split(path.sep).includes("..")) {
     throw new Error(`${toolSettingsFile()}: the storage folder must be a full path (${v.storage})`);
   }
-  const library = typeof v.library === "string" ? v.library.trim().toLowerCase() : "";
+  const lib = libraryOf(v, readToolLocations(toolLocationsFile()));
+  const library = "libraryId" in lib ? lib.libraryId : "";
   const settings = parseSettings(
     {
       ...legacy,
@@ -148,13 +216,13 @@ export function loadRecorderConfig(opts: { activePodUrl?: () => string | undefin
       bufferMinutes: v.bufferMinutes ?? legacy.bufferMinutes,
       apps: rulesFromTool(v),
       video: { ...legacy.video, ...(v.fps !== undefined ? { fps: v.fps } : {}), ...(v.maxHeight !== undefined ? { maxHeight: v.maxHeight } : {}) },
-      limits: { ...legacy.limits, ...(v.keepFreeGB !== undefined ? { minFreeGB: v.keepFreeGB } : {}) },
-      // Host and path: the library's location, read from the pod when sending.
+      limits: { ...legacy.limits, ...(typeof v.keepFreeGB === "number" ? { minFreeGB: keepFreeGBOf(v.keepFreeGB) } : {}) },
+      // The clips travel through the pod (library.add with a pod file): no host, no path.
       destination: { kind: "library", libraryId: library, sshHost: "", path: "" },
     },
     toolSettingsFile()
   );
-  return { source: "tool", settings, paths: clipPaths(legacyPaths, storage), values: v, storage };
+  return { source: "tool", settings, paths: clipPaths(legacyPaths, storage), values: v, storage, ...("none" in lib ? { noLibrary: lib.none } : {}) };
 }
 
 /** The clip folders under the storage folder; the sender's own files stay where they were. */

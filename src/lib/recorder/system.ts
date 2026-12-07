@@ -1,5 +1,7 @@
 /**
- * What the recorder commands do to this Mac: run rsync/ssh and hash a clip.
+ * What the recorder commands do to this Mac: hash a clip, and, for `synap
+ * record promote` only, fetch one over SSH (the sender sends through the pod
+ * since backend#1680: it runs no rsync and reaches no computer).
  * Every program runs through `execFile` (no shell), with arguments that
  * passed the settings' checks (`SSH_HOST_RE`, `REMOTE_PATH_RE`,
  * `isSafeClipName`). The app's download, signature check and login item are
@@ -34,15 +36,6 @@ const SSH = "ssh -o BatchMode=yes -o ConnectTimeout=15";
 export function assertRemote(host: string, dir: string): void {
   if (!SSH_HOST_RE.test(host)) throw new Error(`not a host name: ${host}`);
   if (!REMOTE_PATH_RE.test(dir) || dir.split("/").includes("..")) throw new Error(`not a safe remote path: ${dir}`);
-}
-
-/**
- * Copy files into `<host>:<dir>/`. rsync writes each file under a temporary
- * name and renames it once whole, so the library never sees half a clip.
- */
-export async function rsyncTo(files: string[], host: string, dir: string): Promise<void> {
-  assertRemote(host, dir);
-  await run("rsync", ["-t", "-e", SSH, ...files, `${host}:${dir.replace(/\/?$/, "/")}`]);
 }
 
 /** Copy one remote file down. */

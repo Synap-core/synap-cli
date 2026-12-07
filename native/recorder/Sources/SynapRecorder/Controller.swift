@@ -202,7 +202,14 @@ final class Controller {
             guard let data = try? Data(contentsOf: paths.toolSettings) else {
                 return .failure(SettingsError("cannot read \(paths.toolSettings.path)"))
             }
-            return RecorderSettings.parseTool(data, home: paths.home.path).map { ($0.settings, $0) }
+            var locations: Data?
+            if fm.fileExists(atPath: paths.toolLocations.path) {
+                guard let l = try? Data(contentsOf: paths.toolLocations) else {
+                    return .failure(SettingsError("cannot read \(paths.toolLocations.path)"))
+                }
+                locations = l
+            }
+            return RecorderSettings.parseTool(data, home: paths.home.path, locations: locations).map { ($0.settings, $0) }
         }
         let data = fm.fileExists(atPath: paths.legacySettings.path) ? try? Data(contentsOf: paths.legacySettings) : nil
         return RecorderSettings.parse(data).map { ($0, nil) }
@@ -211,7 +218,10 @@ final class Controller {
     private func reloadSettings(force: Bool) {
         let fm = FileManager.default
         let source = fm.fileExists(atPath: paths.toolSettings.path) ? paths.toolSettings : paths.legacySettings
-        let stamp = (try? fm.attributesOfItem(atPath: source.path)[.modificationDate]) as? Date
+        // The locations file changes on its own (the pod made the library): it is read again then too.
+        let stamp = [source, paths.toolLocations]
+            .compactMap { (try? fm.attributesOfItem(atPath: $0.path)[.modificationDate]) as? Date }
+            .max()
         guard force || stamp != settingsStamp || source != settingsSource else { return }
         settingsStamp = stamp
         settingsSource = source

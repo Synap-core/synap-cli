@@ -12,7 +12,9 @@ in _index/screens.db can be rebuilt from the clips and their sidecar JSON files.
   screenlib search [TEXT] [--app A] [--device D] [--bundle B] [--mark M] [--since T] [--until T] [--limit N]
                                          JSON {"rows": [...], "matched": N}: the row shape search_library reads
   screenlib recipe search LOCATION QUERY FILTERS_JSON LIMIT     the pod's library-search recipe form
-  screenlib recipe add LOCATION PATH META_JSON                  the pod's library-add recipe form
+  screenlib recipe add LOCATION PATH META_JSON                  the pod's library-add recipe form: PATH relative to
+                                         _incoming/ (moved), or the file Synap's runner downloaded from the pod for
+                                         this job (<work>/job-<id>/in/<name>, absolute: COPIED, never moved or deleted)
   screenlib recipe prune LOCATION DAYS DRY_RUN(yes|no)          the pod's library-prune recipe form
   screenlib stats                        counts, bytes, apps, devices, marks, incoming, free disk (JSON)
   screenlib show SHA                     one clip, every field
@@ -45,6 +47,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -82,7 +85,7 @@ def set_root(root, host=None):
 
 set_root(os.environ.get("SCREENLIB_ROOT") or None)
 SCHEMA_VERSION = 1
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 ITEM_KIND = "content-asset"
 MARKS = ("promoted", "keep", "none")
 DEFAULT_PRUNE_DAYS = 60
@@ -245,6 +248,26 @@ def safe_incoming(rel):
     return full
 
 
+# The folder layout of a hosted verb's downloaded input (synap-cli src/lib/host/recipe-run.ts): <work>/job-<id>/in/<name>.
+DOWNLOADED = re.compile(r"^/(?:[^/\x00]+/)*job-[A-Za-z0-9-]{1,80}/in/[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")
+
+
+def downloaded_file(p):
+    """A file Synap's runner downloaded from the pod for THIS job (library.add with a pod file): an absolute path in
+    a job's in/ folder, a regular file (never a link), nothing else. It is copied into the library and left where it
+    is (the runner removes its job folder)."""
+    p = str(p or "").strip()
+    if not DOWNLOADED.match(p) or any(seg in (".", "..") for seg in p.split("/")):
+        raise Refusal(f"an absolute path must be the file Synap downloaded for this job (<work>/job-<id>/in/<name>): {p!r}")
+    try:
+        st = os.lstat(p)
+    except OSError:
+        raise Refusal(f"no file at {p}")
+    if not stat.S_ISREG(st.st_mode):
+        raise Refusal(f"{p} is not a regular file")
+    return Path(p)
+
+
 def load_meta(raw, literal=False):
     """The clip's info: a JSON object, or (direct use only) @file / - for stdin. The recipe form passes
     `literal=True`: the pod's value is the JSON itself, never a path to read on this computer."""
@@ -280,8 +303,11 @@ def load_meta(raw, literal=False):
     return meta
 
 
-def cmd_add(rel, meta_raw):
-    src = safe_incoming(rel)
+def cmd_add(rel, meta_raw, allow_download=False):
+    """Add one clip. `rel` is relative to _incoming/ (moved into the library), or, from the recipe form only
+    (`allow_download`), the absolute path of the file Synap's runner downloaded from the pod (copied)."""
+    downloaded = allow_download and str(rel or "").strip().startswith("/")
+    src = downloaded_file(rel) if downloaded else safe_incoming(rel)
     meta = load_meta(meta_raw)
     started = parse_time(meta["startedAt"], "meta.startedAt")
     ended = parse_time(meta["endedAt"], "meta.endedAt") if meta.get("endedAt") else None
@@ -295,7 +321,7 @@ def cmd_add(rel, meta_raw):
         con = connect()
         old = con.execute("SELECT * FROM clips WHERE sha256=?", (sha,)).fetchone()
         if old and Path(old["path"]).is_file():
-            if src.resolve() != Path(old["path"]).resolve():
+            if not downloaded and src.resolve() != Path(old["path"]).resolve():
                 src.unlink()  # the same bytes are already in the library
             return {"row": row_of(old), "itemCount": item_count(con), "added": False}
         ext = src.suffix.lower() if re.fullmatch(r"\.[A-Za-z0-9]{1,8}", src.suffix or "") else ".bin"
@@ -322,13 +348,30 @@ def cmd_add(rel, meta_raw):
         cols = ",".join(rec)
         con.execute(f"INSERT INTO clips ({cols}) VALUES ({','.join('?' * len(rec))})", list(rec.values()))
         fts_put(con, sha, rec)
-        os.replace(src, dest)  # same filesystem (/data): an atomic rename
+        if downloaded:
+            # Another disk (the runner's work folder): copied under a temporary name in the clip's folder, checked,
+            # then renamed, so the library never holds half a clip. The download stays the runner's.
+            part = folder / f".{stem}{ext}.part"
+            try:
+                shutil.copyfile(src, part)
+                if sha256_file(part) != sha:
+                    raise Refusal(f"the copy of {src} into the library does not match its sha256: nothing added")
+                os.replace(part, dest)
+            except BaseException:
+                con.rollback()
+                part.unlink(missing_ok=True)
+                raise
+        else:
+            os.replace(src, dest)  # same filesystem (/data): an atomic rename
         try:
             write_sidecar(dest, sidecar, rec, meta)
             con.commit()
         except BaseException:
             con.rollback()
-            os.replace(dest, src)
+            if downloaded:
+                dest.unlink(missing_ok=True)
+            else:
+                os.replace(dest, src)
             sidecar.unlink(missing_ok=True)
             raise
         r = con.execute("SELECT * FROM clips WHERE sha256=?", (sha,)).fetchone()
@@ -822,7 +865,7 @@ def main(argv=None):
                     raise Refusal("filters must be a JSON array", VALID_FIELDS)
                 out(search(args[1], filters, int(args[3] or 10)))
             elif a.form == "add":
-                out(cmd_add(args[1], load_meta(args[2], literal=True)))
+                out(cmd_add(args[1], load_meta(args[2], literal=True), allow_download=True))
             else:
                 out(cmd_prune(args[1], str(args[2]).lower() in ("yes", "true", "1")))
         elif a.cmd == "stats":

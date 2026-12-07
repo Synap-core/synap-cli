@@ -185,9 +185,41 @@ final class ToolSettingsTests: XCTestCase {
             #"{"version":1,"values":{"storage":"/x/rec","keepFreeGB":"5"}}"#,
             #"{"version":1,"values":{"storage":"/x/rec","library":"the server"}}"#,
             #"{"version":1,"values":{"storage":"/x/rec","windowTitles":[{"app":"x"}]}}"#,
+            #"{"version":1,"values":{"storage":"/x/rec","keepFreeGB":-1}}"#,
+            #"{"version":1,"values":{"storage":"/x/rec","keepFreeGB":20000000000000}}"#, // 20,000 GB: over the bound
         ] {
             if case .success = parse(bad) { XCTFail("\(bad) was read as valid settings") }
         }
+    }
+
+    // backend#1680: where the clips go is the `storeOn` location; the runner writes its library to locations.json.
+    let other = "00000000-0000-4000-8000-0000000000aa"
+    func parse(_ json: String, locations: String) -> Result<ToolConfig, SettingsError> {
+        RecorderSettings.parseTool(Data(json.utf8), home: home, locations: Data(locations.utf8))
+    }
+
+    func testTheLibraryAtTheLocationWinsOverAnOlderLibrarySetting() throws {
+        let values = #"{"version":2,"values":{"storage":"/x/rec","library":"\#(library)","storeOn":{"computerId":"c","path":"/data/lib"}}}"#
+        let at = #"{"storeOn":{"computerId":"c","computerName":"devbox","path":"/data/lib","location":"devbox:/data/lib","libraryId":"\#(other.uppercased())"}}"#
+        XCTAssertEqual(try parse(values, locations: at).get().library, other)
+        // Its library not made yet: no library (the recorder stops and says so), never the older setting.
+        let notYet = #"{"storeOn":{"computerId":"c","path":"/data/lib","libraryId":null}}"#
+        XCTAssertNil(try parse(values, locations: notYet).get().library)
+        // No locations file: the older setting.
+        XCTAssertEqual(try parse(values).get().library, library)
+    }
+
+    func testALocationsFileItCannotReadIsAFailure() {
+        for bad in ["{ not json", "[]", #"{"storeOn":"devbox:/data"}"#, #"{"storeOn":{"path":"/data"}}"#] {
+            if case .success = parse(#"{"version":1,"values":{"storage":"/x/rec"}}"#, locations: bad) { XCTFail("\(bad) was read") }
+        }
+    }
+
+    func testKeepFreeIsGBOrANewerManifestsBytes() throws {
+        XCTAssertEqual(try parse(#"{"version":1,"values":{"storage":"/x/rec","keepFreeGB":9}}"#).get().settings.minFreeGB, 9)
+        XCTAssertEqual(try parse(#"{"version":2,"values":{"storage":"/x/rec","keepFreeGB":8000000000}}"#).get().settings.minFreeGB, 8)
+        XCTAssertEqual(keepFreeGB(12_500_000_000), 12.5)
+        XCTAssertEqual(keepFreeGB(10_000), 10_000)
     }
 }
 
@@ -248,6 +280,34 @@ final class AppChoiceTests: XCTestCase {
         XCTAssertEqual(choices.map(\.value), ["default-browser", "com.anthropic.claudefordesktop", "com.apple.mail", "live.synap.browser"])
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: appChoicesJSON(choices)) as? [[String: String]])
         XCTAssertEqual(json.first, ["value": "default-browser", "label": "Your default browser"])
+    }
+
+    /// A 32 px PNG of an app icon is 1 to 3 KB as a data URI; a Mac holds 50 to 150 apps.
+    func testEveryAppIsListedAndTheWholeStaysUnderTheRunnersCap() throws {
+        let icon = "data:image/png;base64," + String(repeating: "A", count: 3_000)
+        let choices = (0..<150).map { AppChoice(value: "com.example.app\($0)", label: "App \($0)", icon: icon) }
+        let data = appChoicesJSON(choices)
+        XCTAssertLessThanOrEqual(data.count, appChoicesBudget)
+        XCTAssertLessThan(appChoicesBudget, 64 * 1024)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: String]])
+        XCTAssertEqual(json.map { $0["value"]! }, choices.map(\.value), "every app is listed, icon or not")
+        let withIcon = json.filter { $0["icon"] != nil }.count
+        XCTAssertGreaterThan(withIcon, 10)
+        XCTAssertLessThan(withIcon, 150)
+        // The icons go to the first apps of the list, in order.
+        XCTAssertEqual(json.prefix(withIcon).filter { $0["icon"] == icon }.count, withIcon)
+    }
+
+    func testOnlyASmallPictureIsSentAsAnIcon() throws {
+        let ok = "data:image/png;base64,iVBORw0KGgo="
+        let choices = [
+            AppChoice(value: "a.ok", label: "OK", icon: ok),
+            AppChoice(value: "b.big", label: "Big", icon: "data:image/png;base64," + String(repeating: "A", count: appIconMax)),
+            AppChoice(value: "c.svg", label: "Svg", icon: "data:image/svg+xml;base64,PHN2Zz4="),
+            AppChoice(value: "d.none", label: "None"),
+        ]
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: appChoicesJSON(choices)) as? [[String: String]])
+        XCTAssertEqual(json.map { $0["icon"] }, [ok, nil, nil, nil])
     }
 }
 

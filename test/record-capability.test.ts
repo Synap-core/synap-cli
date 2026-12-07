@@ -21,8 +21,10 @@ import {
   libraryLocationOf,
   loadRecorderConfig,
   parseLocation,
+  keepFreeGBOf,
   readToolSettings,
   rulesFromTool,
+  toolLocationsFile,
   toolSettingsFile,
 } from "../src/lib/recorder/tool.js";
 import { recorderPaths, saveSettings, defaultSettings } from "../src/lib/recorder/settings.js";
@@ -84,7 +86,7 @@ describe("the runner's settings file is the recorder's settings", () => {
     expect(c.settings.apps).toEqual([{ bundleId: "com.apple.mail" }, { bundleId: "default-browser", windowTitle: "Gmail" }]);
     expect(c.settings.limits.minFreeGB).toBe(9);
     expect(c.settings.video.fps).toBe(24);
-    // Where it goes: the library by id; its host and path come from the pod when sending.
+    // Where it goes: the library by id (an older manifest's `library`); the clip travels through the pod.
     expect(c.settings.destination).toEqual({ kind: "library", libraryId: LIB, sshHost: "", path: "" });
     // The sender's own: kept from the earlier file.
     expect([c.settings.podUrl, c.settings.keepLocalDays]).toEqual(["https://pod.example", 3]);
@@ -94,6 +96,7 @@ describe("the runner's settings file is the recorder's settings", () => {
   });
 
   it("falls back to ~/.synap/recorder.json only when the capability's file does not exist", () => {
+    expect(fs.existsSync(toolLocationsFile())).toBe(false);
     saveSettings({ ...defaultSettings(), mode: "buffer" }, recorderPaths(home));
     const c = loadRecorderConfig();
     expect(c.source).toBe("legacy");
@@ -128,7 +131,51 @@ describe("the runner's settings file is the recorder's settings", () => {
   });
 });
 
-describe("the library the sender copies to is read from the pod", () => {
+describe("where the clips go: the storeOn location the runner wrote (backend#1680)", () => {
+  const LIB2 = "00000000-0000-4000-8000-0000000000aa";
+  const writeLocations = (body: unknown) => {
+    fs.mkdirSync(path.dirname(toolLocationsFile()), { recursive: true });
+    fs.writeFileSync(toolLocationsFile(), JSON.stringify(body));
+  };
+  const at = (libraryId: string | null) => ({
+    storeOn: { computerId: "c-1", computerName: "devbox", path: "/data/screen-library", location: "devbox:/data/screen-library", libraryId },
+  });
+
+  it("the library kept at the location wins over an older manifest's library id", () => {
+    writeTool({ storage: "~/Synap/Recordings", library: LIB, storeOn: { computerId: "c-1", path: "/data/screen-library" } });
+    writeLocations(at(LIB2.toUpperCase()));
+    const c = loadRecorderConfig();
+    expect(c.settings.destination).toEqual({ kind: "library", libraryId: LIB2, sshHost: "", path: "" });
+    expect(c.noLibrary).toBeUndefined();
+  });
+
+  it("a location whose library the pod has not prepared yet, or not written here yet, sends nothing and says why", () => {
+    writeTool({ storage: "~/Synap/Recordings", storeOn: { computerId: "c-1", path: "/data/screen-library" } });
+    let c = loadRecorderConfig();
+    expect(c.settings.destination).toMatchObject({ libraryId: "" });
+    expect(c.noLibrary).toMatch(/not on this computer yet/);
+    writeLocations(at(null));
+    c = loadRecorderConfig();
+    expect(c.settings.destination).toMatchObject({ libraryId: "" });
+    expect(c.noLibrary).toMatch(/not prepared the library at devbox:\/data\/screen-library/);
+  });
+
+  it("a locations file the CLI cannot read fails closed, like the settings file", () => {
+    writeTool({ storage: "~/Synap/Recordings" });
+    for (const bad of [[], { storeOn: { path: "/x" } }, { storeOn: "devbox:/x" }]) {
+      writeLocations(bad);
+      expect(() => loadRecorderConfig(), JSON.stringify(bad)).toThrow(/locations\.json/);
+    }
+  });
+
+  it("keepFreeGB: a newer manifest's size in bytes, an older one's GB", () => {
+    expect([keepFreeGBOf(5), keepFreeGBOf(10_000), keepFreeGBOf(5e9), keepFreeGBOf(12_500_000_000)]).toEqual([5, 10_000, 5, 12.5]);
+    writeTool({ storage: "/Volumes/T7/rec", keepFreeGB: 8_000_000_000 });
+    expect(loadRecorderConfig().settings.limits.minFreeGB).toBe(8);
+  });
+});
+
+describe("the library promote reads from is read from the pod", () => {
   const entity = (props: Record<string, unknown>, slug = "library") => ({ facets: [{ profile: { slug }, facet: { properties: props } }] });
 
   it("its location becomes the ssh host and path", async () => {

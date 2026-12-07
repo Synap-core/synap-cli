@@ -31,6 +31,7 @@
 
 import { findRecipe } from "./recipe.js";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   planInstallation,
@@ -69,7 +70,9 @@ import {
 } from "./tool-setup.js";
 import { capabilityKeyOk } from "./tool-settings.js";
 import { runRecipe, type RecipeRunDeps } from "./recipe-run.js";
+import { computerFilesRecipeOf, runComputerFiles } from "./computer-files.js";
 import {
+  COMPUTER_FILES_CAPABILITY,
   fitFinishBody,
   HOST_LEASE_WAIT_SECONDS,
   HOST_VERB_STDOUT_CAP,
@@ -388,6 +391,7 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
           manifest: job.installation.manifest ?? {},
           ...(job.installation.settings !== undefined ? { settings: job.installation.settings } : {}),
           ...(job.installation.settingsVersion !== undefined ? { settingsVersion: job.installation.settingsVersion } : {}),
+          ...(job.installation.locations !== undefined ? { locations: job.installation.locations } : {}),
         };
         const setupCtx: ToolSetupContext = { os: tctx.os, values: tctx.values, run: tctx.run ?? runProcess, ...(tctx.uid !== undefined ? { uid: tctx.uid } : {}) };
         let setup: ToolSetupPlan | null = null;
@@ -597,9 +601,25 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
         }
 
         case "verb": {
+          const tctx: RunContext = deps.toolContext?.() ?? defaultContext({ interactive: false });
+          // A BUILT-IN capability (backend#1680): run here, natively, never a
+          // manifest recipe or a program. Its answer is one JSON object.
+          if (job.spec?.builtin !== undefined) {
+            if (job.spec.builtin !== COMPUTER_FILES_CAPABILITY) throw new StepFailure(`this runner has no built-in capability ${JSON.stringify(job.spec.builtin)}: update synap`);
+            const recipe = await step("check the built-in job", async () => computerFilesRecipeOf(job));
+            await goRunning();
+            const r = await step(`computer-files ${recipe}`, async () => {
+              const out = runComputerFiles(job, { home: tctx.values.home ?? os.homedir(), os: tctx.os });
+              deps.log(`job ${job.id}: ${out.detail}`);
+              return out;
+            });
+            const last = steps[steps.length - 1];
+            if (last) last.detail = r.detail.slice(0, 1000);
+            contractOutput = readRecipeOutput(JSON.stringify(r.answer));
+            break;
+          }
           // A recipe of a tool installed here (recipe-run.ts): the RUNNING
           // heartbeat comes once the inputs are down and before the first step.
-          const tctx: RunContext = deps.toolContext?.() ?? defaultContext({ interactive: false });
           // The tool's prerequisites' pinned programs come first on PATH (a
           // recipe step that calls a bare `ffmpeg` gets the approved one).
           const approved = readComputerManifest(job.installation.manifest ?? {}, job.installation.capabilityKey);

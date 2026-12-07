@@ -224,9 +224,17 @@ public struct ToolConfig: Equatable {
     public var settings: RecorderSettings
     /// Where this Mac keeps its clips (the `storage` folder setting), `~` expanded.
     public var storage: String
-    /// The id of the library the clips are sent to (the `library` setting), or nil.
+    /// The id of the library the clips are sent to: the one the pod keeps at the
+    /// `storeOn` location (locations.json, backend#1680), else an older
+    /// manifest's `library` setting; nil when there is none yet.
     public var library: String?
     public var version: Int
+}
+
+/// `keepFreeGB` in GB: at most 10,000 is GB (an older manifest); above, a size in
+/// bytes, decimal GB as the pod's size units are (the CLI's `keepFreeGBOf`).
+public func keepFreeGB(_ value: Double) -> Double {
+    value > 10_000 ? value / 1e9 : value
 }
 
 /// The capability's key: `{tools}/<key>/` and the login item `live.synap.tool.<key>`.
@@ -250,9 +258,14 @@ extension RecorderSettings {
     ///
     /// values: apps [bundle id | "default-browser"], windowTitles [{app, title}]
     /// (narrows that app to its windows so titled), storage (folder), library
-    /// (a library id), mode (all | buffer), bufferMinutes, keepFreeGB, fps,
-    /// maxHeight.
-    public static func parseTool(_ data: Data, home: String) -> Result<ToolConfig, SettingsError> {
+    /// (a library id, an older manifest), mode (all | buffer), bufferMinutes,
+    /// keepFreeGB (GB up to 10,000; above, a size in bytes: a newer manifest
+    /// declares it a `size`), fps, maxHeight.
+    ///
+    /// `locations`: the runner's `locations.json` beside it, when there is one
+    /// (`{"storeOn": {computerId, path, libraryId, ...}}`): its `storeOn`
+    /// library wins over `library`. One that cannot be read is a FAILURE.
+    public static func parseTool(_ data: Data, home: String, locations: Data? = nil) -> Result<ToolConfig, SettingsError> {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return .failure(SettingsError("the capability's settings file is not a JSON object"))
         }
@@ -288,7 +301,25 @@ extension RecorderSettings {
                 s.mode = mode
             }
             if let x = try number(values["bufferMinutes"], "bufferMinutes", 1...1440) { s.bufferMinutes = x }
-            if let x = try number(values["keepFreeGB"], "keepFreeGB", 0...10_000) { s.minFreeGB = x }
+            if let raw = try number(values["keepFreeGB"], "keepFreeGB", 0...1e16) {
+                let gb = keepFreeGB(raw)
+                guard gb <= 10_000 else { throw SettingsError("keepFreeGB must be at most 10000 GB") }
+                s.minFreeGB = gb
+            }
+            if let locations {
+                guard let all = (try? JSONSerialization.jsonObject(with: locations)) as? [String: Any] else {
+                    throw SettingsError("the capability's locations file is not a JSON object")
+                }
+                if let raw = all["storeOn"], !(raw is NSNull) {
+                    guard let loc = raw as? [String: Any], loc["computerId"] is String, loc["path"] is String else {
+                        throw SettingsError("the location storeOn is not {computerId, path, ...}")
+                    }
+                    library = nil
+                    if let id = loc["libraryId"] as? String, id.range(of: uuidPattern, options: .regularExpression) != nil {
+                        library = id.lowercased()
+                    }
+                }
+            }
             if let x = try number(values["fps"], "fps", 1...60) { s.fps = Int(x) }
             if let x = try number(values["maxHeight"], "maxHeight", 240...4320) { s.maxHeight = Int(x) }
             var titles: [(app: String, title: String)] = []
@@ -467,11 +498,20 @@ public func toolStateJSON(state: ToolState, reason: String?, since: Date) -> Dat
 public struct AppChoice: Equatable {
     public var value: String
     public var label: String
-    public init(value: String, label: String) {
+    /// A small picture of the app, `data:image/png;base64,…` (the contract's app icon), or nil.
+    public var icon: String?
+    public init(value: String, label: String, icon: String? = nil) {
         self.value = value
         self.label = label
+        self.icon = icon
     }
 }
+
+/// The runner sends at most 64 KB of a recipe's answer (`HOST_VERB_STDOUT_CAP`):
+/// a cut answer is no answer. The list stays under this, icons included.
+public let appChoicesBudget = 60_000
+/// The contract's longest icon (`SETTING_ICON_MAX`).
+public let appIconMax = 16_384
 
 /// The `list-apps` answer: the default browser first, then each installed
 /// app once (by bundle id), by name. A value the settings would refuse
@@ -490,7 +530,25 @@ public func appChoices(_ found: [(bundleId: String, name: String)]) -> [AppChoic
     return [AppChoice(value: "default-browser", label: "Your default browser")] + apps.filter { $0.value != "default-browser" }
 }
 
-public func appChoicesJSON(_ choices: [AppChoice]) -> Data {
-    let list = choices.map { ["value": $0.value, "label": $0.label] }
-    return (try? JSONSerialization.data(withJSONObject: list, options: [.sortedKeys])) ?? Data("[]".utf8)
+/// The list as the `list-apps` recipe prints it. Every app is listed; icons are
+/// added in the list's order while the whole stays within `budget` bytes (an
+/// app past it is listed without one), and only a valid small picture is sent.
+public func appChoicesJSON(_ choices: [AppChoice], budget: Int = appChoicesBudget) -> Data {
+    let encode: ([[String: String]]) -> Data = { list in
+        (try? JSONSerialization.data(withJSONObject: list, options: [.sortedKeys])) ?? Data("[]".utf8)
+    }
+    var list = choices.map { ["value": $0.value, "label": $0.label] }
+    var size = encode(list).count
+    for (i, c) in choices.enumerated() {
+        guard let icon = c.icon, icon.utf8.count <= appIconMax,
+              icon.hasPrefix("data:image/png;base64,") || icon.hasPrefix("data:image/jpeg;base64,") else { continue }
+        // `,"icon":"<icon>"`: base64 needs no escaping.
+        let cost = icon.utf8.count + 10
+        if size + cost > budget { continue }
+        list[i]["icon"] = icon
+        size += cost
+    }
+    let out = encode(list)
+    // The estimate is exact for base64; if it ever is not, the list goes without icons rather than cut.
+    return out.count <= budget ? out : encode(choices.map { ["value": $0.value, "label": $0.label] })
 }
