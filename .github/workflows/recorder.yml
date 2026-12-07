@@ -127,7 +127,8 @@ jobs:
           # backend#1680: where the clips go (locations.json), keep-free as a size, list-apps under the runner's cap.
           mutate "the storeOn library ignored" 'if let locations {' 'if let locations, false {'
           mutate "keep-free bytes read as GB" 'value > 10_000 ? value / 1e9 : value' 'value'
-          mutate "icons past the runner's cap" 'if size + cost > budget { continue }' ''
+          mutate "the icons' bytes miscounted (slashes escaped)" '.sortedKeys, .withoutEscapingSlashes]' '.sortedKeys]'
+          mutate "icons past the runner's cap" 'while out.count > budget, let last = withIcon.popLast() {' 'while false, let last = withIcon.popLast() {'
 
       - name: Build (release, arm64 + x86_64)
         run: swift build -c release --arch arm64 --arch x86_64

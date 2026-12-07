@@ -534,21 +534,28 @@ public func appChoices(_ found: [(bundleId: String, name: String)]) -> [AppChoic
 /// added in the list's order while the whole stays within `budget` bytes (an
 /// app past it is listed without one), and only a valid small picture is sent.
 public func appChoicesJSON(_ choices: [AppChoice], budget: Int = appChoicesBudget) -> Data {
+    // Slashes unescaped: base64 is full of "/", and an escaped one would cost two bytes the estimate does not see.
     let encode: ([[String: String]]) -> Data = { list in
-        (try? JSONSerialization.data(withJSONObject: list, options: [.sortedKeys])) ?? Data("[]".utf8)
+        (try? JSONSerialization.data(withJSONObject: list, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("[]".utf8)
     }
     var list = choices.map { ["value": $0.value, "label": $0.label] }
     var size = encode(list).count
+    var withIcon: [Int] = []
     for (i, c) in choices.enumerated() {
         guard let icon = c.icon, icon.utf8.count <= appIconMax,
               icon.hasPrefix("data:image/png;base64,") || icon.hasPrefix("data:image/jpeg;base64,") else { continue }
-        // `,"icon":"<icon>"`: base64 needs no escaping.
+        // `,"icon":"<icon>"`: base64 needs no other escaping.
         let cost = icon.utf8.count + 10
         if size + cost > budget { continue }
         list[i]["icon"] = icon
+        withIcon.append(i)
         size += cost
     }
-    let out = encode(list)
-    // The estimate is exact for base64; if it ever is not, the list goes without icons rather than cut.
-    return out.count <= budget ? out : encode(choices.map { ["value": $0.value, "label": $0.label] })
+    var out = encode(list)
+    // Never over the cap: if the estimate was short, the last icons go first, never the apps.
+    while out.count > budget, let last = withIcon.popLast() {
+        list[last]["icon"] = nil
+        out = encode(list)
+    }
+    return out
 }

@@ -284,18 +284,32 @@ final class AppChoiceTests: XCTestCase {
 
     /// A 32 px PNG of an app icon is 1 to 3 KB as a data URI; a Mac holds 50 to 150 apps.
     func testEveryAppIsListedAndTheWholeStaysUnderTheRunnersCap() throws {
-        let icon = "data:image/png;base64," + String(repeating: "A", count: 3_000)
+        // Real base64 is full of "/" (JSON may escape it): the budget must count what is printed.
+        let icon = "data:image/png;base64," + String(repeating: "A/b+", count: 750)
         let choices = (0..<150).map { AppChoice(value: "com.example.app\($0)", label: "App \($0)", icon: icon) }
         let data = appChoicesJSON(choices)
         XCTAssertLessThanOrEqual(data.count, appChoicesBudget)
         XCTAssertLessThan(appChoicesBudget, 64 * 1024)
+        // The budget is used exactly: as many icons as fit in what is PRINTED (a byte the count misses shows here).
+        let bare = appChoicesJSON(choices.map { AppChoice(value: $0.value, label: $0.label) }).count
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: String]])
         XCTAssertEqual(json.map { $0["value"]! }, choices.map(\.value), "every app is listed, icon or not")
         let withIcon = json.filter { $0["icon"] != nil }.count
+        XCTAssertEqual(withIcon, (appChoicesBudget - bare) / (icon.utf8.count + 10))
         XCTAssertGreaterThan(withIcon, 10)
         XCTAssertLessThan(withIcon, 150)
         // The icons go to the first apps of the list, in order.
         XCTAssertEqual(json.prefix(withIcon).filter { $0["icon"] == icon }.count, withIcon)
+    }
+
+    func testAnIconPrintedLongerThanCountedNeverPushesTheListPastTheCap() throws {
+        // Quotes are escaped when printed (two bytes each): the count is short, the cap still holds.
+        let icon = "data:image/png;base64," + String(repeating: "\"", count: 3_000)
+        let choices = (0..<60).map { AppChoice(value: "com.example.app\($0)", label: "App \($0)", icon: icon) }
+        let data = appChoicesJSON(choices)
+        XCTAssertLessThanOrEqual(data.count, appChoicesBudget)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [[String: String]])
+        XCTAssertEqual(json.count, 60, "every app is still listed")
     }
 
     func testOnlyASmallPictureIsSentAsAnIcon() throws {
