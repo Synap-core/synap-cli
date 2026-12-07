@@ -126,7 +126,8 @@ jobs:
           mutate "the sender's silence not said" 'if waitingClips > 0, attempt.map' 'if false, attempt.map'
           # backend#1680: where the clips go (locations.json), keep-free as a size, list-apps under the runner's cap.
           mutate "the storeOn library ignored" 'if let locations {' 'if let locations, false {'
-          mutate "keep-free bytes read as GB" 'value > 10_000 ? value / 1e9 : value' 'value'
+          mutate "keep-free bytes guessed by size, not the settings version" 'version >= 2 ? value / 1e9 : value' 'value > 10_000 ? value / 1e9 : value'
+          mutate "an ignored library id not said" 'config.libraryNote = libraryNote' ''
           mutate "the icons' bytes miscounted (slashes escaped)" '.sortedKeys, .withoutEscapingSlashes]' '.sortedKeys]'
           mutate "icons past the runner's cap" 'while out.count > budget, let last = withIcon.popLast() {' 'while false, let last = withIcon.popLast() {'
 

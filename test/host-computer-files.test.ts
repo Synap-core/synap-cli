@@ -21,6 +21,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ComputerFilesRefusal, runComputerFiles } from "../src/lib/host/computer-files.js";
+import { removeProbe, unmountedVolume } from "../src/lib/host/tool-setup.js";
 import { runJob, type RunnerDeps } from "../src/lib/host/lease.js";
 import { defaultContext } from "../src/lib/host/tool-run.js";
 import type { ContainerRuntime } from "../src/lib/host/compose.js";
@@ -37,9 +38,37 @@ afterEach(() => fs.rmSync(home, { recursive: true, force: true }));
 /** The location rules are the storage computer's: these cases are a Linux computer's (the devbox, CI). */
 const OS = "linux";
 const spaceOf = (free: number, total: number) => () => ({ freeBytes: free, totalBytes: total });
-const verbJob = (recipe: unknown, p: unknown) => ({
+/**
+ * The recorder as backend#1680's catalog declares it, trimmed: a `location`
+ * whose engine keeps its data in the folder setting `storage`. The job is
+ * leased on the ENGINE's installation, whose `storage` is the folder.
+ */
+const recorderManifest = () => ({
+  settings: {
+    version: 2,
+    fields: [
+      { key: "storage", label: "Storage folder", type: "folder", default: "~/Synap/Recordings" },
+      { key: "storeOn", label: "Store on", type: "location", engine: { setting: "storage" } },
+    ],
+  },
+});
+const installation = (storage: unknown, over: Record<string, unknown> = {}) =>
+  ({
+    id: "22222222-3333-4444-8555-666666666666",
+    kind: "tool",
+    capabilityKey: "screen-recorder",
+    capabilityVersion: "0.3.0",
+    upstreamVersion: null,
+    manifest: recorderManifest(),
+    digests: {},
+    settings: storage === undefined ? {} : { storage },
+    ...over,
+  }) as LeasedHostJob["installation"];
+/** A built-in job for `p`, leased on an installation that keeps its data THERE (`storage`), unless told otherwise. */
+const verbJob = (recipe: unknown, p: unknown, storage: unknown = p) => ({
   spec: { op: "verb", builtin: "computer-files", recipe, answer: "json", capabilityKey: "screen-recorder" } as Record<string, unknown>,
   parameters: { path: p } as Record<string, unknown>,
+  installation: installation(storage),
 });
 const mode = (p: string) => fs.statSync(p).mode & 0o777;
 
@@ -139,6 +168,56 @@ describe("folder-check", () => {
   });
 });
 
+describe("the folder is the leased installation's, nothing else", () => {
+  it("another folder, another capability, or a manifest with no location engine is refused before anything is touched", () => {
+    const mine = path.join(home, "mine");
+    const other = path.join(home, "other");
+    expect(() => runComputerFiles(verbJob("folder-ensure", other, mine), { home, os: OS })).toThrow(/not the folder screen-recorder keeps its data in here \(its storage setting\)/);
+    const job = verbJob("folder-ensure", mine);
+    job.spec.capabilityKey = "media-ffmpeg";
+    expect(() => runComputerFiles(job, { home, os: OS })).toThrow(/leased on screen-recorder's installation/);
+    const bare = { ...verbJob("folder-ensure", mine), installation: installation(mine, { manifest: { settings: { fields: [{ key: "storage", type: "folder" }] } } }) };
+    expect(() => runComputerFiles(bare, { home, os: OS })).toThrow(/declares no location/);
+    expect(fs.existsSync(other) || fs.existsSync(mine)).toBe(false);
+  });
+
+  it("the setting's default counts when the installation sets none, `~` expanded on both sides, a trailing / ignored", () => {
+    const fromDefault = runComputerFiles(verbJob("folder-check", path.join(home, "Synap", "Recordings"), undefined), { home, os: OS });
+    expect(fromDefault.answer.path).toBe(path.join(home, "Synap", "Recordings"));
+    expect(() => runComputerFiles(verbJob("folder-check", `${path.join(home, "x")}/`, "~/x"), { home, os: OS })).not.toThrow();
+  });
+});
+
+describe("a disk is a mount point, not a folder that happens to exist", () => {
+  it("a root under /mnt, /media, /Volumes on the SAME device as its parent is an unplugged disk's leftover: refused", () => {
+    const sameDev = () => 7;
+    const r = runComputerFiles(verbJob("folder-check", "/mnt/nas-x2/clips"), { home, os: OS, dev: sameDev });
+    expect(r.answer).toMatchObject({ exists: false, writable: false, error: expect.stringMatching(/not mounted/) });
+    // Mounted (another device than /mnt): it is checked as a folder (a check creates nothing).
+    const mounted = runComputerFiles(verbJob("folder-check", "/mnt/nas-x2/clips"), { home, os: OS, dev: (p) => (p === "/mnt/nas-x2" ? 9 : 7) });
+    expect(mounted.answer.error ?? "").not.toMatch(/mounted/);
+    expect(unmountedVolume("/mnt/nas/x", () => null)).toBe("/mnt/nas");
+    expect(unmountedVolume("/data/screen-library", () => 1)).toBeNull();
+  });
+});
+
+describe("the write probe", () => {
+  it("a probe that cannot be removed is said as left, never as a folder that cannot be written", () => {
+    if (process.getuid?.() === 0) return;
+    const dir = path.join(home, "ro");
+    fs.mkdirSync(dir);
+    const probe = path.join(dir, ".synap-write-check-x");
+    fs.writeFileSync(probe, "");
+    fs.chmodSync(dir, 0o500);
+    try {
+      expect(removeProbe(probe)).toBe(false);
+    } finally {
+      fs.chmodSync(dir, 0o700);
+    }
+    expect(removeProbe(probe)).toBe(true);
+  });
+});
+
 describe("a job the runner cannot read", () => {
   it("an unknown recipe, no folder, or a folder past the pod's limit is a refusal, never an answer", () => {
     expect(() => runComputerFiles(verbJob("folder-delete", "/data/x"), { home, os: OS })).toThrow(ComputerFilesRefusal);
@@ -158,7 +237,7 @@ describe("through the job loop (runJob)", () => {
       attempt: 1,
       queuedAt: new Date().toISOString(),
       // The ENGINE's installation: its manifest has no computer-files recipe (there is none anywhere).
-      installation: { id: "22222222-3333-4444-8555-666666666666", kind: "tool", capabilityKey: "screen-recorder", capabilityVersion: "0.3.0", upstreamVersion: null, manifest: { placement: { runsOn: ["computer"] }, install: {}, recipes: [] }, digests: {} },
+      installation: { ...installation(parameters.path), manifest: { ...recorderManifest(), placement: { runsOn: ["computer"] }, install: {}, recipes: [] } },
       bindingId: null,
       skillId: null,
       spec,
@@ -226,7 +305,7 @@ describe("through the job loop (runJob)", () => {
 
   it("a folder that cannot be used is still answered (done, with its error): the pod says it on the installation", async () => {
     const h = harness();
-    const out = await runJob(leased({ op: "verb", builtin: "computer-files", recipe: "folder-ensure", answer: "json" }, { path: "/etc/screen-library" }), h.deps);
+    const out = await runJob(leased({ op: "verb", builtin: "computer-files", recipe: "folder-ensure", answer: "json", capabilityKey: "screen-recorder" }, { path: "/etc/screen-library" }), h.deps);
     expect(out?.status).toBe("done");
     expect(JSON.parse((h.finishes[0]!.output as { stdout: string }).stdout)).toMatchObject({ writable: false, error: expect.stringMatching(/refused/) });
     expect(fs.existsSync("/etc/screen-library")).toBe(false);
@@ -234,9 +313,11 @@ describe("through the job loop (runJob)", () => {
 
   it("an unknown built-in or recipe fails the job, before RUNNING, with no answer", async () => {
     for (const spec of [
-      { op: "verb", builtin: "computer-files", recipe: "folder-delete" },
+      { op: "verb", builtin: "computer-files", recipe: "folder-delete", capabilityKey: "screen-recorder" },
       // A built-in this runner does not have, even with a recipe name computer-files knows.
-      { op: "verb", builtin: "computer-shell", recipe: "folder-ensure" },
+      { op: "verb", builtin: "computer-shell", recipe: "folder-ensure", capabilityKey: "screen-recorder" },
+      // A folder the leased installation does not keep its data in.
+      { op: "verb", builtin: "computer-files", recipe: "folder-ensure", capabilityKey: "media-ffmpeg" },
     ]) {
       const h = harness();
       const out = await runJob(leased(spec, { path: path.join(home, "x") }), h.deps);

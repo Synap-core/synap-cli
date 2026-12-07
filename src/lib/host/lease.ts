@@ -58,6 +58,7 @@ import {
   hasToolSetup,
   planToolSetup,
   readToolState,
+  refreshLocations,
   removeHasLoginItem,
   removeToolFiles,
   stateFileOf,
@@ -70,7 +71,7 @@ import {
 } from "./tool-setup.js";
 import { capabilityKeyOk } from "./tool-settings.js";
 import { runRecipe, type RecipeRunDeps } from "./recipe-run.js";
-import { computerFilesRecipeOf, runComputerFiles } from "./computer-files.js";
+import { checkComputerFilesJob, runComputerFiles } from "./computer-files.js";
 import {
   COMPUTER_FILES_CAPABILITY,
   fitFinishBody,
@@ -602,14 +603,24 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
 
         case "verb": {
           const tctx: RunContext = deps.toolContext?.() ?? defaultContext({ interactive: false });
+          // Every job of a tool brings its locations.json to this lease's (a library made since the install).
+          if (kind === "tool") {
+            await refreshLocations(
+              { capabilityKey: job.installation.capabilityKey, locations: job.installation.locations },
+              tctx.values,
+              steps,
+              job.installation.locations !== undefined
+            );
+          }
           // A BUILT-IN capability (backend#1680): run here, natively, never a
           // manifest recipe or a program. Its answer is one JSON object.
           if (job.spec?.builtin !== undefined) {
             if (job.spec.builtin !== COMPUTER_FILES_CAPABILITY) throw new StepFailure(`this runner has no built-in capability ${JSON.stringify(job.spec.builtin)}: update synap`);
-            const recipe = await step("check the built-in job", async () => computerFilesRecipeOf(job));
+            const home = tctx.values.home ?? os.homedir();
+            const { recipe } = await step("check the built-in job", async () => checkComputerFilesJob(job, home));
             await goRunning();
             const r = await step(`computer-files ${recipe}`, async () => {
-              const out = runComputerFiles(job, { home: tctx.values.home ?? os.homedir(), os: tctx.os });
+              const out = runComputerFiles(job, { home, os: tctx.os });
               deps.log(`job ${job.id}: ${out.detail}`);
               return out;
             });

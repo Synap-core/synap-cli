@@ -29,6 +29,6 @@ let package = Package(
                 .linkedFramework("ScreenCaptureKit"),
             ]
         ),
-        .testTarget(name: "RecorderCoreTests", dependencies: ["RecorderCore"], path: "Tests/RecorderCoreTests", exclude: ["app-rules.cases.json"]),
+        .testTarget(name: "RecorderCoreTests", dependencies: ["RecorderCore"], path: "Tests/RecorderCoreTests", exclude: ["app-rules.cases.json", "keep-free.cases.json"]),
     ]
 )

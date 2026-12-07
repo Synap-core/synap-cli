@@ -187,14 +187,41 @@ export function volumeRoot(p: string): string | null {
   return m ? m[1]! : null;
 }
 
+/** The device a path is on, or null when it cannot be read (`stat().dev`). */
+export function devOf(p: string): number | null {
+  try {
+    return fs.statSync(p).dev;
+    // empty-ok: null is "cannot say", which the caller reads as not mounted (never as mounted).
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The disk root of a path on a removable or mounted disk (`volumeRoot`) when
+ * that disk is NOT mounted, else null. Mounted means the root is a mount
+ * point: on another device than its parent folder (`stat().dev`), so an
+ * empty `/mnt/nas` or `/media/u/T7` left on the startup disk by an unplugged
+ * disk is not taken for it. Not seen: a path outside those roots (a `/data`
+ * whose disk did not mount is a plain folder of the startup disk; nothing
+ * here can tell).
+ */
+export function unmountedVolume(p: string, dev: (p: string) => number | null = devOf): string | null {
+  const vol = volumeRoot(p);
+  if (!vol) return null;
+  const own = dev(vol);
+  const parent = dev(path.dirname(vol));
+  return own === null || parent === null || own === parent ? vol : null;
+}
+
 /**
  * Can this folder be used, WITHOUT changing anything: on a connected disk, a
  * folder (not a file) if it exists; `rw`: writable, or creatable where its
  * nearest existing parent is writable; `r`: there and readable.
  */
 export function checkFolder(dir: string, access: "r" | "rw"): void {
-  const vol = volumeRoot(dir);
-  if (vol && !fs.existsSync(vol)) throw new Error(`${dir} is on the disk ${vol}, which is not connected: connect it, then try again`);
+  const vol = unmountedVolume(dir);
+  if (vol) throw new Error(`${dir} is on the disk ${vol}, which is not connected: connect it, then try again`);
   if (fs.existsSync(dir)) {
     if (!fs.statSync(dir).isDirectory()) throw new Error(`${dir} is a file, not a folder`);
     try {
@@ -318,8 +345,8 @@ export function prepareFolder(
   freeMb: (d: string) => number | undefined = freeDisk,
   access: "r" | "rw" = "rw"
 ): { created: boolean; freeMb?: number } {
-  const vol = volumeRoot(dir);
-  if (vol && !fs.existsSync(vol)) throw new Error(`${dir} is on the disk ${vol}, which is not connected: connect it, then try again`);
+  const vol = unmountedVolume(dir);
+  if (vol) throw new Error(`${dir} is on the disk ${vol}, which is not connected: connect it, then try again`);
   let created = false;
   if (access === "r") {
     checkFolder(dir, "r");
@@ -334,13 +361,28 @@ export function prepareFolder(
     try {
       // Created exclusively (wx): never written through a file or a link planted there. It holds nothing.
       fs.closeSync(fs.openSync(probe, "wx", 0o600));
-      fs.rmSync(probe, { force: true });
     } catch (err) {
       throw new Error(`${dir} is not writable: ${(err as NodeJS.ErrnoException).code ?? (err as Error).message}`);
     }
+    removeProbe(probe);
   }
   const free = freeMb(dir);
   return { created, ...(free !== undefined ? { freeMb: free } : {}) };
+}
+
+/**
+ * Remove a write probe. It was created, so the folder IS writable: a probe
+ * that cannot be removed is left behind (it holds nothing) and says nothing
+ * about the folder. Returns whether it is gone.
+ */
+export function removeProbe(probe: string): boolean {
+  try {
+    fs.rmSync(probe, { force: true });
+    return true;
+    // empty-ok: false is "left behind", said by the caller; the folder's verdict does not depend on it.
+  } catch {
+    return false;
+  }
 }
 
 const gb = (mb: number) => `${(mb / 1024).toFixed(1)} GB free`;
@@ -387,8 +429,38 @@ async function writeSettings(plan: ToolSetupPlan, steps: FinishStep[]): Promise<
     await stepOf(steps, "settings: remove settings.json (no settings declared)", () => fs.rmSync(plan.settingsFile, { force: true }), () => plan.settingsFile);
 }
 
+/**
+ * locations.json brought to what THIS lease says, on any job of a tool
+ * installation (a hosted verb included), so a library the pod made after the
+ * install reaches the tool at the next job, not the next check. Only a lease
+ * that carries `locations` (a pod older than backend#1680 says nothing, and
+ * nothing is changed); `{}` or none named removes the file. Never fails the
+ * job: a problem is a failed step with its reason.
+ */
+export async function refreshLocations(
+  input: Pick<ToolSetupInput, "capabilityKey" | "locations">,
+  values: PlaceholderValues,
+  steps: FinishStep[],
+  leased: boolean
+): Promise<void> {
+  if (!leased || !values.tools || !capabilityKeyOk(input.capabilityKey)) return;
+  let body: Record<string, LeasedLocation> | null;
+  try {
+    body = locationsBodyOf(input.locations);
+  } catch (err) {
+    steps.push({ name: "settings: locations.json", ok: false, detail: (err as Error).message.slice(0, 1000) });
+    return;
+  }
+  try {
+    await writeLocations({ locationsFile: locationsFileOf(values, input.capabilityKey), locationsBody: body }, steps);
+    // empty-ok: the failed write is already a failed step (stepOf); the job it rides on goes on.
+  } catch {
+    return;
+  }
+}
+
 /** locations.json as leased: written only when its content (or its 0600 mode) differs; removed when there is none. */
-async function writeLocations(plan: ToolSetupPlan, steps: FinishStep[]): Promise<void> {
+async function writeLocations(plan: Pick<ToolSetupPlan, "locationsFile" | "locationsBody">, steps: FinishStep[]): Promise<void> {
   if (plan.locationsBody) {
     const text = `${JSON.stringify(plan.locationsBody, null, 2)}\n`;
     let same = false;

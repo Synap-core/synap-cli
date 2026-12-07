@@ -24,7 +24,9 @@ import os from "node:os";
 import path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import { readRecipeOutput, runJob, type RunnerDeps } from "../src/lib/host/lease.js";
-import { defaultContext, runProcess } from "../src/lib/host/tool-run.js";
+import { defaultContext, localPlaceholders, runProcess } from "../src/lib/host/tool-run.js";
+import { RECIPE_INPUT_MAX_BYTES } from "../src/lib/host/recipe-run.js";
+import { locationsFileOf } from "../src/lib/host/tool-setup.js";
 import type { ContainerRuntime } from "../src/lib/host/compose.js";
 import { HOST_VERB_STDOUT_CAP, type FinishBody, type HostHub, type LeasedHostJob } from "../src/lib/host/wire.js";
 
@@ -463,5 +465,58 @@ describe("library.add from a pod file (backend#1680): the runner downloads it, t
     expect(fs.readFileSync(filed, "utf8")).toBe("hello");
     expect(filed.startsWith(path.join(lib, "clips"))).toBe(true);
     expect(fs.readdirSync(path.join(root, "work"))).toEqual([]);
+  });
+});
+
+describe("the job's inputs and folder (backend#1680 review round)", () => {
+  it("a download that is not the size the pod said fails the job before any step runs (incomplete)", async () => {
+    const j = job();
+    j.inputs = { in: [{ ...j.inputs!.in![0]!, size: 6 }] };
+    const { pod: p, deps } = pod();
+    const out = await runJob(j, deps);
+    expect(out?.status).toBe("failed");
+    expect(out?.steps?.find((s) => !s.ok)?.detail).toMatch(/arrived as 5 bytes, the pod said 6: incomplete/);
+    expect(p.runs).toEqual([]);
+  });
+
+  it("an input over the cap is never downloaded", async () => {
+    const j = job();
+    j.inputs = { in: [{ ...j.inputs!.in![0]!, size: RECIPE_INPUT_MAX_BYTES + 1 }] };
+    const { pod: p, deps } = pod();
+    const out = await runJob(j, deps);
+    expect(out?.status).toBe("failed");
+    expect(out?.steps?.find((s) => !s.ok)?.detail).toMatch(/over the \d+ a job takes/);
+    expect(p.runs).toEqual([]);
+  });
+
+  it("every step is told its job's folder (SYNAP_JOB_DIR): an engine checks a downloaded file is THIS job's", async () => {
+    const SAY = `printf '{"dir":"%s"}\\n' "$SYNAP_JOB_DIR"\n`;
+    const read = recipe({
+      name: "where",
+      params: {},
+      steps: [{ program: "sh", args: ["{script:say.sh}"] }],
+      scripts: [{ name: "say.sh", sha256: sha(SAY), source: SAY }],
+      effect: "read",
+    });
+    const j = { ...job({ manifest: { placement: { runsOn: ["computer"] }, install: {}, recipes: [read] }, recipe: "where", parameters: {} }), inputs: {} };
+    j.spec = { ...j.spec, effect: "read" };
+    const { pod: p, deps } = pod();
+    expect((await runJob(j, deps))?.status).toBe("done");
+    expect(JSON.parse((p.finishes[0]!.output as { stdout: string }).stdout).dir).toBe(path.join(root, "work", `job-${j.id}`));
+  });
+
+  it("a hosted verb's lease brings the tool's locations.json up to date (a library made after the install)", async () => {
+    const j = job();
+    const loc = { computerId: "c-1", computerName: "devbox", path: "/data/x", location: "devbox:/data/x", libraryId: "lib-late" };
+    j.installation.locations = { storeOn: loc };
+    const { deps } = pod();
+    expect((await runJob(j, deps))?.status).toBe("done");
+    const file = locationsFileOf(localPlaceholders(), "media-ffmpeg");
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ storeOn: loc });
+    // A lease that says nothing about locations (an older pod) changes nothing.
+    const quiet = job();
+    expect((await runJob(quiet, pod().deps))?.status).toBe("done");
+    expect(fs.existsSync(file)).toBe(true);
+    fs.rmSync(file, { force: true });
   });
 });

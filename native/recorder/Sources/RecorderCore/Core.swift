@@ -229,12 +229,15 @@ public struct ToolConfig: Equatable {
     /// manifest's `library` setting; nil when there is none yet.
     public var library: String?
     public var version: Int
+    /// Why there is no library when one was named but could not be used (a `libraryId` that is not a UUID).
+    public var libraryNote: String? = nil
 }
 
-/// `keepFreeGB` in GB: at most 10,000 is GB (an older manifest); above, a size in
-/// bytes, decimal GB as the pod's size units are (the CLI's `keepFreeGBOf`).
-public func keepFreeGB(_ value: Double) -> Double {
-    value > 10_000 ? value / 1e9 : value
+/// `keepFreeGB` in GB, by the settings version: GB in version 1, a size in bytes from
+/// version 2 (decimal GB, as the pod's size units are). The CLI's `keepFreeGBOf`; both
+/// suites read Tests/RecorderCoreTests/keep-free.cases.json.
+public func keepFreeGB(_ value: Double, version: Int) -> Double {
+    version >= 2 ? value / 1e9 : value
 }
 
 /// The capability's key: `{tools}/<key>/` and the login item `live.synap.tool.<key>`.
@@ -286,6 +289,7 @@ extension RecorderSettings {
                 throw SettingsError("the storage folder must be a full path (\(rawStorage))")
             }
             var library: String?
+            var libraryNote: String?
             if let l = values["library"], !(l is NSNull) {
                 guard let id = l as? String else { throw SettingsError("library must be a library id") }
                 let trimmed = id.trimmingCharacters(in: .whitespaces)
@@ -302,7 +306,7 @@ extension RecorderSettings {
             }
             if let x = try number(values["bufferMinutes"], "bufferMinutes", 1...1440) { s.bufferMinutes = x }
             if let raw = try number(values["keepFreeGB"], "keepFreeGB", 0...1e16) {
-                let gb = keepFreeGB(raw)
+                let gb = keepFreeGB(raw, version: v.intValue)
                 guard gb <= 10_000 else { throw SettingsError("keepFreeGB must be at most 10000 GB") }
                 s.minFreeGB = gb
             }
@@ -315,8 +319,12 @@ extension RecorderSettings {
                         throw SettingsError("the location storeOn is not {computerId, path, ...}")
                     }
                     library = nil
-                    if let id = loc["libraryId"] as? String, id.range(of: uuidPattern, options: .regularExpression) != nil {
-                        library = id.lowercased()
+                    if let id = loc["libraryId"] as? String, !id.isEmpty {
+                        if id.range(of: uuidPattern, options: .regularExpression) != nil {
+                            library = id.lowercased()
+                        } else {
+                            libraryNote = "the location's library id is not a UUID (\(id.prefix(60))): ignored"
+                        }
                     }
                 }
             }
@@ -347,7 +355,9 @@ extension RecorderSettings {
                 }
                 s.apps = rules
             }
-            return .success(ToolConfig(settings: s, storage: storage, library: library, version: v.intValue))
+            var config = ToolConfig(settings: s, storage: storage, library: library, version: v.intValue)
+            config.libraryNote = libraryNote
+            return .success(config)
         } catch let error as SettingsError {
             return .failure(error)
         } catch {
@@ -369,6 +379,8 @@ public struct RecorderConditions: Equatable {
     public var noApps = false
     /// Only for a capability install: its settings name no library to send to.
     public var noLibrary = false
+    /// Why, when the recorder can say more than "none chosen" (a library id it ignored).
+    public var noLibraryReason: String?
     public var diskProblem: String?
     public var userPaused = false
     /// Not blocking: a browser chosen both whole and only for some windows (nothing recorded in it, `resolveRule`).
@@ -389,7 +401,7 @@ public func toolState(_ c: RecorderConditions) -> (state: ToolState, reason: Str
         return (.stopped, "Screen Recording not allowed: System Settings › Privacy & Security › Screen Recording, turn Synap Recorder on, then reopen it")
     }
     if c.noApps { return (.stopped, "no app chosen to record: choose apps in this tool's settings in Synap") }
-    if c.noLibrary { return (.stopped, "no destination library: choose one in this tool's settings in Synap") }
+    if c.noLibrary { return (.stopped, "no destination library: " + (c.noLibraryReason ?? "choose one in this tool's settings in Synap")) }
     if let p = c.diskProblem { return (.stopped, p) }
     if c.userPaused { return (.paused, "paused by you (menu or ⌃⌥⌘P)") }
     // Recording, with what the person should still know.

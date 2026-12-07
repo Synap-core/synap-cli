@@ -11,7 +11,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { CLIP_UPLOAD_MAX_BYTES, classifyRunCapability, classifyStoreAnswer, libraryDoor, uploadClip } from "../src/lib/recorder/library-door.js";
+import {
+  CLIP_UPLOAD_MAX_BYTES,
+  classifyRunCapability,
+  classifyStoreAnswer,
+  findStoredFile,
+  libraryDoor,
+  resumeUpload,
+  uploadClip,
+} from "../src/lib/recorder/library-door.js";
 import type { McpCallClient, McpToolResult } from "../src/lib/mcp-call.js";
 
 const LIB = "580a6bf5-be53-42cd-8409-eb86771c866e";
@@ -48,6 +56,11 @@ describe("synap_run_capability answers", () => {
       reason: "you cannot edit this library (permission)",
     });
     expect(classifyRunCapability(tool({ error: "path leaves _incoming", errorClass: "validation" }))).toMatchObject({ kind: "refused" });
+    // The tool on the library's computer cannot take a pod file yet (NO_FILE_PARAM): the system's, so the clip waits.
+    expect(classifyRunCapability(tool({ error: "takes no pod file: update the tool", errorClass: "target_missing" }))).toEqual({
+      kind: "held",
+      reason: "takes no pod file: update the tool (target_missing)",
+    });
     expect(classifyRunCapability(tool({ kind: "deny", reason: "Never for this AI", reasonCode: "DENIED_BY_RULE" }))).toEqual({
       kind: "refused",
       reason: "Never for this AI (DENIED_BY_RULE)",
@@ -141,20 +154,49 @@ describe("the clip as a pod file (synap_request_upload, PUT, synap_store_file)",
   it("a PUT that fails, or a door error, throws (the clip is kept and retried); nothing is stored", async () => {
     const file = clip(10);
     const a = scripted([tool({ uploadUrl: "https://s/x", uploadToken: "t" })]);
-    await expect(uploadClip(a.mcp, { file, filename: "c.mp4", mimeType: "video/mp4", title: "t" }, async () => new Response("nope", { status: 403 }))).rejects.toThrow(/HTTP 403/);
+    await expect(uploadClip(a.mcp, { file, filename: "c.mp4", mimeType: "video/mp4", title: "t", workspaceId: "ws-1" }, async () => new Response("nope", { status: 403 }))).rejects.toThrow(/HTTP 403/);
     expect(a.sent.map((c) => c.tool)).toEqual(["synap_request_upload"]);
     const b = scripted([tool("workspaceId is required", true)]);
-    await expect(uploadClip(b.mcp, { file, filename: "c.mp4", mimeType: "video/mp4", title: "t" }, async () => new Response(""))).rejects.toThrow(/synap_request_upload failed: workspaceId/);
+    await expect(uploadClip(b.mcp, { file, filename: "c.mp4", mimeType: "video/mp4", title: "t", workspaceId: "ws-1" }, async () => new Response(""))).rejects.toThrow(/synap_request_upload failed: workspaceId/);
     const c = scripted([tool({ error: "MIME type not allowed" })]);
-    await expect(uploadClip(c.mcp, { file, filename: "c.mp4", mimeType: "video/mp4", title: "t" }, async () => new Response(""))).rejects.toThrow(/MIME type/);
+    await expect(uploadClip(c.mcp, { file, filename: "c.mp4", mimeType: "video/mp4", title: "t", workspaceId: "ws-1" }, async () => new Response(""))).rejects.toThrow(/MIME type/);
   });
 
-  it("a clip over the pod's cap is refused before the pod is asked anything", async () => {
+  it("a clip over the pod's cap is HELD (kept, said why) before the pod is asked anything, never refused", async () => {
     const file = clip(1);
     fs.truncateSync(file, CLIP_UPLOAD_MAX_BYTES + 1);
     const { mcp, sent } = scripted([]);
-    expect(await uploadClip(mcp, { file, filename: "c.mp4", mimeType: "video/mp4", title: "t" }, async () => new Response(""))).toMatchObject({ kind: "refused" });
+    expect(await uploadClip(mcp, { file, filename: "c.mp4", mimeType: "video/mp4", title: "t", workspaceId: "ws-1" }, async () => new Response(""))).toMatchObject({
+      kind: "held",
+      reason: expect.stringMatching(/stays on this Mac/),
+    });
     expect(sent).toEqual([]);
+  });
+
+  it("the upload is remembered once its bytes are PUT, before the store is asked", async () => {
+    const file = clip(10);
+    const { mcp } = scripted([tool({ uploadUrl: "https://s/x", uploadToken: "tok-7" }), tool("network reset", true)]);
+    const kept: unknown[] = [];
+    await expect(uploadClip(mcp, { file, filename: "c.mp4", mimeType: "video/mp4", title: "Screen recording c · relay 1", workspaceId: "ws-1" }, async () => new Response(""), (p) => kept.push(p))).rejects.toThrow(/network reset/);
+    expect(kept).toEqual([{ uploadToken: "tok-7", title: "Screen recording c · relay 1" }]);
+  });
+
+  it("a lost store reply: the store is asked again (the pod resumes it), else the file is found by its unique title, else null", async () => {
+    const pending = { uploadToken: "tok-7", title: "Screen recording c · relay 1" };
+    const resumed = scripted([tool({ status: "created", fileEntityId: FILE })]);
+    expect(await resumeUpload(resumed.mcp, pending)).toEqual({ kind: "stored", fileId: FILE });
+    expect(resumed.sent).toEqual([{ tool: "synap_store_file", args: pending }]);
+    const finalized = scripted([tool("This upload was already finalized", true), tool({ entities: [{ id: FILE, title: pending.title }] })]);
+    expect(await resumeUpload(finalized.mcp, pending)).toEqual({ kind: "stored", fileId: FILE });
+    expect(finalized.sent[1]).toEqual({
+      tool: "synap_get_entities",
+      args: { profileSlug: "file", filters: [{ field: "title", operator: "equals", value: pending.title }], limit: 2 },
+    });
+    const gone = scripted([tool("uploadToken expired", true), tool({ entities: [] })]);
+    expect(await resumeUpload(gone.mcp, pending)).toBeNull();
+    // Two files under one title are not a lookup.
+    const two = scripted([tool({ entities: [{ id: FILE, title: pending.title }, { id: "x", title: pending.title }] })]);
+    expect(await findStoredFile(two.mcp, pending.title)).toBeNull();
   });
 
   it("the store's answers: a file, a proposal, or a throw on anything else", () => {

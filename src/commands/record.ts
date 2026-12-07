@@ -24,6 +24,7 @@
  * src/lib/recorder/*.
  */
 
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -72,7 +73,17 @@ import {
   type SendDeps,
   type SendResult,
 } from "../lib/recorder/outbox.js";
-import { libraryDoor, podMcp, uploadClip } from "../lib/recorder/library-door.js";
+import {
+  classifyAddAnswer,
+  libraryDoor,
+  podMcp,
+  resumeUpload,
+  uploadClip,
+  type LibraryDoor,
+  type PendingUpload,
+  type UploadOutcome,
+  type UploadRequest,
+} from "../lib/recorder/library-door.js";
 import { resolveRecorderKey } from "../lib/recorder/key.js";
 import { uploadRecording, afterRecordingApproval } from "../lib/recorder/recording-asset.js";
 import {
@@ -480,6 +491,8 @@ export async function recordStatus(opts: Common): Promise<void> {
           ? `waits for your approval (${s.reviewUrl ?? s.proposalId})`
           : s.stage === "refused"
             ? `refused: ${s.lastError} (retry: synap record send --retry)`
+            : s.stage === "held"
+              ? `waits (kept, never expired): ${s.lastError}; tried again after ${s.nextAttemptAt}`
             : s.lastError
               ? `${s.stage}, retried after ${s.nextAttemptAt}: ${s.lastError}`
               : s.stage;
@@ -766,11 +779,36 @@ export async function withLibraryLocation(settings: RecorderSettings, getEntity:
   return { ...settings, destination: { ...d, sshHost: where.host, path: where.path } };
 }
 
-/** The space a library entity is in (`synap_get_entity`), or null when it names none (pod-wide). */
+/**
+ * The space a clip's pod file is stored in: the library entity's space, else
+ * the space a pod-wide library is filed for (`homeWorkspaceId`), from
+ * `synap_get_entity`. Null when it has neither: the upload is then not made
+ * (the clip waits, said why), never stored in whatever space an agent's focus
+ * would pick (lead's default, wave d7da2a59).
+ */
 export function libraryWorkspaceOf(entity: unknown): string | null {
-  const e = entity as { workspaceId?: unknown; entity?: { workspaceId?: unknown } } | null;
-  const id = e?.workspaceId ?? e?.entity?.workspaceId;
-  return typeof id === "string" && id ? id : null;
+  type Row = { workspaceId?: unknown; homeWorkspaceId?: unknown };
+  const e = (entity ?? {}) as Row & { entity?: Row };
+  for (const id of [e.workspaceId, e.entity?.workspaceId, e.homeWorkspaceId, e.entity?.homeWorkspaceId]) {
+    if (typeof id === "string" && id) return id;
+  }
+  return null;
+}
+
+/**
+ * What the APPROVED `library.add` run answered (the proposal's
+ * `data.runResult`, GET /proposals/:id): its row, or its host job to poll.
+ * Throws while the pod has not recorded it (the next pass asks again).
+ */
+export function approvedRunOf(res: unknown, proposalId: string): Record<string, unknown> {
+  const r = (res ?? {}) as Record<string, unknown>;
+  const row = (r.proposal && typeof r.proposal === "object" ? r.proposal : r) as Record<string, unknown>;
+  const data = (row.data && typeof row.data === "object" ? row.data : {}) as Record<string, unknown>;
+  const run = data.runResult;
+  if (!run || typeof run !== "object" || Array.isArray(run)) {
+    throw new Error(`proposal ${proposalId} was approved, but the pod does not say what its run did yet`);
+  }
+  return run as Record<string, unknown>;
 }
 
 /** The file a proposal of `synap_store_file` made, once the person approved it (`landed`); throws until the pod says. */
@@ -781,6 +819,68 @@ export function landedFileOf(res: unknown, proposalId: string): string {
   const file = landed.find((l) => l.profileSlug === "file" || l.kind === "file");
   if (typeof file?.id === "string" && file.id) return file.id;
   throw new Error(`proposal ${proposalId} was approved, but the pod does not say which file it stored yet`);
+}
+
+/**
+ * The library destination's steps. The library is read only when a clip is
+ * uploaded (an empty outbox reads nothing), once per pass; a read that fails
+ * fails that clip's step (retried), and the next clip reads it again.
+ */
+export function libraryDeliverer(io: {
+  door: LibraryDoor;
+  readLibrary: () => Promise<unknown>;
+  upload: (req: UploadRequest, remember: (p: PendingUpload) => void) => Promise<UploadOutcome>;
+  resume: (pending: PendingUpload) => Promise<UploadOutcome | null>;
+  readProposal: (proposalId: string) => Promise<unknown>;
+  nonce?: () => string;
+}): Deliverer {
+  let space: Promise<string | null> | null = null;
+  const libraryWorkspace = () => {
+    if (!space) {
+      const read = io.readLibrary().then(libraryWorkspaceOf);
+      space = read;
+      // A failed read is not kept (the next clip asks again); THIS clip's step still fails with it.
+      read.then(
+        () => undefined,
+        () => {
+          if (space === read) space = null;
+        }
+      );
+    }
+    return space;
+  };
+  const meta = (clip: { sidecar: unknown }, sha256: string) => ({ ...(clip.sidecar as object), sha256 });
+  const nonce = io.nonce ?? (() => randomBytes(4).toString("hex"));
+  return {
+    upload: async (clip, _sha, hooks) => {
+      // An upload whose store reply was lost is found again first (it needs no space read).
+      if (hooks.pending) {
+        const again = await io.resume(hooks.pending);
+        if (again) return again;
+      }
+      const workspaceId = await libraryWorkspace();
+      if (!workspaceId) {
+        return {
+          kind: "held",
+          reason: "the library is in no space (no workspaceId or homeWorkspaceId): the clip's pod file needs one. File the library for a space in Synap; the clip waits on this Mac",
+        };
+      }
+      return io.upload(
+        // A unique title: how a store reply lost on the way is found again (`findStoredFile`).
+        { file: clip.video, filename: `${clip.name}.mp4`, mimeType: "video/mp4", title: `Screen recording ${clip.name} · relay ${nonce()}`, workspaceId },
+        hooks.remember
+      );
+    },
+    uploadApproved: async (proposalId) => landedFileOf(await io.readProposal(proposalId), proposalId),
+    // A retried call (a network cut after the pod filed it) resolves to the same run: one key per pod file and round.
+    add: (clip, sha, round, fileId) => {
+      if (!fileId) throw new Error("no pod file to add: the clip is uploaded again");
+      return io.door.add(fileId, meta(clip, sha), `synap-record:${sha}:${fileId}:add:${round}`);
+    },
+    poll: (hostJobId) => io.door.status(hostJobId),
+    // The approved run IS the add: its row, or its host job, polled like any other. Never a new upload or add.
+    afterApproval: async (_clip, _sha, proposalId) => classifyAddAnswer(approvedRunOf(await io.readProposal(proposalId), proposalId)),
+  };
 }
 
 export async function buildSendDeps(
@@ -797,31 +897,13 @@ export async function buildSendDeps(
   if (dest.kind === "library") {
     const libraryId = dest.libraryId;
     const mcp = podMcp(cfg);
-    const door = libraryDoor(mcp, libraryId);
-    // The clip is stored in the library's own space (none: the pod's choice for this key).
-    const workspaceId = libraryWorkspaceOf(await getEntityVia(mcp, libraryId));
-    const meta = (clip: { sidecar: unknown }, sha256: string) => ({ ...(clip.sidecar as object), sha256 });
-    deliverer = {
-      upload: (clip) =>
-        uploadClip(mcp, {
-          file: clip.video,
-          filename: `${clip.name}.mp4`,
-          mimeType: "video/mp4",
-          title: `Screen recording ${clip.name} (on its way to a library)`,
-          ...(workspaceId ? { workspaceId } : {}),
-        }),
-      uploadApproved: async (proposalId) => landedFileOf(await hubGet(`/proposals/${encodeURIComponent(proposalId)}`, {}, cfg), proposalId),
-      // A retried call (a network cut after the pod filed it) resolves to the same run: one key per pod file and
-      // round; after an approved add, a key of its own (never that proposal again).
-      add: (clip, sha, round, fileId, after) => {
-        if (!fileId) throw new Error("no pod file to add: the clip is uploaded again");
-        return door.add(fileId, meta(clip, sha), after ? `synap-record:${sha}:after:${after}:${fileId}` : `synap-record:${sha}:${fileId}:add:${round}`);
-      },
-      poll: (hostJobId) => door.status(hostJobId),
-      afterApproval: async () => {
-        throw new Error("a library add is approved by sending the clip again");
-      },
-    };
+    deliverer = libraryDeliverer({
+      door: libraryDoor(mcp, libraryId),
+      readLibrary: () => getEntityVia(mcp, libraryId),
+      upload: (req, remember) => uploadClip(mcp, req, fetch, remember),
+      resume: (pending) => resumeUpload(mcp, pending),
+      readProposal: (proposalId) => hubGet(`/proposals/${encodeURIComponent(proposalId)}`, {}, cfg),
+    });
     destination = `library:${libraryId}`;
   } else {
     const workspaceId = dest.workspaceId;
@@ -893,7 +975,10 @@ export async function recordSend(opts: Common & { retry?: boolean; quiet?: boole
     } else {
       for (const r of results) printResult(r, opts.quiet ? stamp() : undefined);
     }
-    writeSenderStatus(paths, { ok: true });
+    // A clip the system holds (too big, a library in no space, a tool to update) is said where the app reads it
+    // (sender.json → the recorder's state and menu) and in `synap record status`.
+    const held = results.filter((r): r is Extract<SendResult, { result: "held" }> => r.result === "held");
+    writeSenderStatus(paths, held.length ? { problem: `${held.length} clip(s) kept on this Mac and waiting: ${held[0]!.reason}` } : { ok: true });
     if (results.some((r) => r.result === "retry")) process.exitCode = 2;
   } catch (e) {
     try {
@@ -929,6 +1014,9 @@ function printResult(r: SendResult, stamp?: string): void {
       break;
     case "refused":
       log.warn(`${p}${r.name}: refused: ${r.reason} (kept; retry: synap record send --retry)`);
+      break;
+    case "held":
+      log.warn(`${p}${r.name}: waits: ${r.reason} (kept, never expired; next try at ${r.until})`);
       break;
     case "skipped":
       log.warn(`${p}${r.name}: skipped: ${r.reason}`);

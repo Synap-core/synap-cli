@@ -158,6 +158,7 @@ final class Controller {
         c.permissionMissing = !CGPreflightScreenCaptureAccess()
         c.noApps = settingsProblem == nil && settings.apps.isEmpty
         c.noLibrary = settingsProblem == nil && toolConfig != nil && toolConfig?.library == nil
+        c.noLibraryReason = toolConfig?.libraryNote
         c.diskProblem = diskProblem
         c.userPaused = userPaused
         c.ruleConflict = ruleConflict

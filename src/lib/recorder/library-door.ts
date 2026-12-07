@@ -51,7 +51,17 @@ export type AddOutcome =
   | { kind: "added"; row: Record<string, unknown>; duplicate?: true }
   | { kind: "running"; hostJobId: string }
   | { kind: "proposed"; proposalId: string; reviewUrl?: string }
-  | { kind: "refused"; reason: string };
+  /** A person must act: a refusal the next pass cannot fix (permission, validation). */
+  | { kind: "refused"; reason: string }
+  /**
+   * The SYSTEM is not ready (the tool needs an update: `target_missing`, such
+   * as an add recipe that takes no pod file yet). The clip waits, says why,
+   * and is tried again later; never expired, never a person's refusal.
+   */
+  | { kind: "held"; reason: string };
+
+/** Retry classes that mean the system is not ready yet (the tool or the pod must be updated): the clip waits. */
+export const HELD_CLASSES = new Set(["target_missing"]);
 
 const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v.trim() : undefined);
 const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -108,6 +118,7 @@ export function classifyRunCapability(tool: McpToolResult): AddOutcome {
     const reason = `${d.error} (${errorClass})`;
     // A class a later pass may fix: THROW, so the sender retries after a backoff.
     if (RETRYABLE_CLASSES.has(errorClass)) throw new Error(reason);
+    if (HELD_CLASSES.has(errorClass)) return { kind: "held", reason };
     return { kind: "refused", reason };
   }
   throw new Error(`synap_run_capability answered in a shape this CLI does not know: ${tool.text.slice(0, 300)}`);
@@ -147,8 +158,18 @@ export function libraryDoor(mcp: McpCallClient, libraryId: string): LibraryDoor 
 export type UploadOutcome =
   | { kind: "stored"; fileId: string }
   | { kind: "proposed"; proposalId: string; reviewUrl?: string }
-  /** Never sent: a person must act (too big). */
-  | { kind: "refused"; reason: string };
+  /** Not sent, and kept: too big for the pod, or nowhere to store it (said why; tried again later, never expired). */
+  | { kind: "held"; reason: string };
+
+/**
+ * An upload whose bytes were PUT and whose store was asked: its token and its
+ * title (unique: a nonce), kept by the sender until the store's answer is
+ * read, so a reply lost on the way is found again instead of uploading twice.
+ */
+export interface PendingUpload {
+  uploadToken: string;
+  title: string;
+}
 
 /** A tool answer as a JSON object, or a throw (an MCP error, a reply that is not JSON): the clip is kept and retried. */
 function toolJson(tool: McpToolResult, what: string): Record<string, unknown> {
@@ -180,9 +201,25 @@ export interface UploadRequest {
   file: string;
   filename: string;
   mimeType: string;
+  /** Unique per upload (a nonce in it): how a lost store reply is found again. */
   title: string;
-  /** The space the file is stored in (the library's); omitted: the pod's own choice for this key. */
-  workspaceId?: string;
+  /** The space the file is stored in: the library's. Required: never the space an agent's focus would pick. */
+  workspaceId: string;
+}
+
+/**
+ * The `file` the pod stored under this exact title, or null when there is
+ * none (one live match only: two are not a lookup, they are a question).
+ */
+export async function findStoredFile(mcp: McpCallClient, title: string): Promise<string | null> {
+  const d = toolJson(
+    await mcp.call("synap_get_entities", { profileSlug: "file", filters: [{ field: "title", operator: "equals", value: title }], limit: 2 }),
+    "synap_get_entities"
+  );
+  const rows = Array.isArray(d.entities) ? (d.entities as Array<Record<string, unknown>>) : null;
+  if (!rows) throw new Error("synap_get_entities answered without entities");
+  const hits = rows.filter((r) => r.title === title && typeof r.id === "string");
+  return hits.length === 1 ? (hits[0]!.id as string) : null;
 }
 
 /**
@@ -191,23 +228,39 @@ export interface UploadRequest {
  * then finalize. A clip over the pod's cap is refused here, before any byte
  * moves.
  */
+const storeUpload = async (mcp: McpCallClient, p: PendingUpload) =>
+  classifyStoreAnswer(toolJson(await mcp.call("synap_store_file", { uploadToken: p.uploadToken, title: p.title }), "synap_store_file"));
+
+/**
+ * An upload whose store reply was never read (a pass cut short): the store is
+ * asked again (the pod resumes the same document when its entity was never
+ * made), then, when it was (the pod answers 409 ALREADY_FINALIZED, with no
+ * id), the file is looked up by its unique title. Null when neither finds it:
+ * the bytes go again. Lookup by the token itself: no door answers it.
+ */
+export async function resumeUpload(mcp: McpCallClient, pending: PendingUpload): Promise<UploadOutcome | null> {
+  try {
+    return await storeUpload(mcp, pending);
+  } catch {
+    const found = await findStoredFile(mcp, pending.title);
+    return found ? { kind: "stored", fileId: found } : null;
+  }
+}
+
 export async function uploadClip(
   mcp: McpCallClient,
   req: UploadRequest,
-  fetchImpl: (url: string, init: RequestInit) => Promise<Response> = fetch
+  fetchImpl: (url: string, init: RequestInit) => Promise<Response> = fetch,
+  /** Called once the bytes are PUT, before the store is asked: the caller keeps it (`resumeUpload`). */
+  remember?: (p: PendingUpload) => void
 ): Promise<UploadOutcome> {
   const size = fs.statSync(req.file).size;
   if (size === 0) throw new Error(`${req.file} is empty`);
   if (size > CLIP_UPLOAD_MAX_BYTES) {
-    return { kind: "refused", reason: `the clip is ${Math.round(size / 1e6)} MB: the pod takes a video of at most ${CLIP_UPLOAD_MAX_BYTES / (1024 * 1024)} MB (lower segment.maxMinutes or the video size)` };
+    return { kind: "held", reason: `the clip is ${Math.round(size / 1e6)} MB: the pod takes a video of at most ${CLIP_UPLOAD_MAX_BYTES / (1024 * 1024)} MB, so it stays on this Mac (lower segment.maxMinutes or the video size for the next ones)` };
   }
   const ticket = toolJson(
-    await mcp.call("synap_request_upload", {
-      filename: req.filename,
-      mimeType: req.mimeType,
-      size,
-      ...(req.workspaceId ? { workspaceId: req.workspaceId } : {}),
-    }),
+    await mcp.call("synap_request_upload", { filename: req.filename, mimeType: req.mimeType, size, workspaceId: req.workspaceId }),
     "synap_request_upload"
   );
   const uploadUrl = str(ticket.uploadUrl);
@@ -227,7 +280,9 @@ export async function uploadClip(
     const detail = await put.text().catch(() => "");
     throw new Error(`the upload to storage answered HTTP ${put.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`);
   }
-  return classifyStoreAnswer(toolJson(await mcp.call("synap_store_file", { uploadToken, title: req.title }), "synap_store_file"));
+  const pending = { uploadToken, title: req.title };
+  remember?.(pending);
+  return storeUpload(mcp, pending);
 }
 
 /** The pod's `/mcp` door for this key. */

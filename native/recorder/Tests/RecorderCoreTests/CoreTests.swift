@@ -186,7 +186,8 @@ final class ToolSettingsTests: XCTestCase {
             #"{"version":1,"values":{"storage":"/x/rec","library":"the server"}}"#,
             #"{"version":1,"values":{"storage":"/x/rec","windowTitles":[{"app":"x"}]}}"#,
             #"{"version":1,"values":{"storage":"/x/rec","keepFreeGB":-1}}"#,
-            #"{"version":1,"values":{"storage":"/x/rec","keepFreeGB":20000000000000}}"#, // 20,000 GB: over the bound
+            #"{"version":1,"values":{"storage":"/x/rec","keepFreeGB":20000}}"#,             // 20,000 GB: over the bound
+            #"{"version":2,"values":{"storage":"/x/rec","keepFreeGB":20000000000000}}"#,    // 20,000 GB in bytes too
         ] {
             if case .success = parse(bad) { XCTFail("\(bad) was read as valid settings") }
         }
@@ -215,11 +216,29 @@ final class ToolSettingsTests: XCTestCase {
         }
     }
 
-    func testKeepFreeIsGBOrANewerManifestsBytes() throws {
-        XCTAssertEqual(try parse(#"{"version":1,"values":{"storage":"/x/rec","keepFreeGB":9}}"#).get().settings.minFreeGB, 9)
-        XCTAssertEqual(try parse(#"{"version":2,"values":{"storage":"/x/rec","keepFreeGB":8000000000}}"#).get().settings.minFreeGB, 8)
-        XCTAssertEqual(keepFreeGB(12_500_000_000), 12.5)
-        XCTAssertEqual(keepFreeGB(10_000), 10_000)
+    /// ONE rule, shared with the CLI (test/record-capability.test.ts reads the same file): GB in settings version 1,
+    /// bytes from version 2.
+    func testKeepFreeByTheSettingsVersionTheSharedCases() throws {
+        struct Case: Decodable { var version: Int; var keepFreeGB: Double; var gb: Double }
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("keep-free.cases.json")
+        let cases = try JSONDecoder().decode([String: [Case]].self, from: Data(contentsOf: file).withoutRule())["cases"] ?? []
+        XCTAssertGreaterThanOrEqual(cases.count, 6, "the shared cases were read")
+        for c in cases {
+            XCTAssertEqual(keepFreeGB(c.keepFreeGB, version: c.version), c.gb, accuracy: 1e-12, "\(c)")
+            let json = #"{"version":\#(c.version),"values":{"storage":"/x/rec","keepFreeGB":\#(Int(c.keepFreeGB))}}"#
+            XCTAssertEqual(try parse(json).get().settings.minFreeGB, c.gb, accuracy: 1e-12, "\(c)")
+        }
+    }
+
+    func testALibraryIdThatIsNotAUUIDIsIgnoredAndSaidWhy() throws {
+        let values = #"{"version":2,"values":{"storage":"/x/rec","storeOn":{"computerId":"c","path":"/data/lib"}}}"#
+        let c = try parse(values, locations: #"{"storeOn":{"computerId":"c","path":"/data/lib","libraryId":"the server"}}"#).get()
+        XCTAssertNil(c.library)
+        XCTAssertEqual(c.libraryNote, "the location's library id is not a UUID (the server): ignored")
+        var conditions = RecorderConditions()
+        conditions.noLibrary = true
+        conditions.noLibraryReason = c.libraryNote
+        XCTAssertEqual(toolState(conditions).reason, "no destination library: the location's library id is not a UUID (the server): ignored")
     }
 }
 
@@ -401,5 +420,14 @@ final class SenderAndDiskTests: XCTestCase {
         XCTAssertEqual(volumeName(of: "/Volumes/T7/Recordings"), "T7")
         XCTAssertNil(volumeName(of: "/Volumes"))
         XCTAssertNil(volumeName(of: "/Users/someone/Movies"))
+    }
+}
+
+private extension Data {
+    /// The case file without its `rule` sentence (a string the cases' decoder does not take).
+    func withoutRule() throws -> Data {
+        var o = try XCTUnwrap(JSONSerialization.jsonObject(with: self) as? [String: Any])
+        o.removeValue(forKey: "rule")
+        return try JSONSerialization.data(withJSONObject: o)
     }
 }

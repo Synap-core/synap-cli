@@ -71,7 +71,7 @@ export interface ToolValues {
   storeOn?: { computerId: string; path: string } | null;
   mode?: "all" | "buffer";
   bufferMinutes?: number;
-  /** Free space to keep on the storage folder's disk: a size in BYTES (a newer manifest), or GB (an older one, at most 10,000). */
+  /** Free space to keep on the storage folder's disk: GB in settings version 1, a size in BYTES from version 2 (`keepFreeGBOf`). */
   keepFreeGB?: number;
   fps?: number;
   maxHeight?: number;
@@ -127,17 +127,17 @@ export function readToolLocations(file: string = toolLocationsFile()): Record<st
   return raw as Record<string, LeasedLocation>;
 }
 
-/** The old keep-free bound: GB, at most 10,000. A larger value is a size in bytes. */
-export const KEEP_FREE_GB_MAX = 10_000;
+/** The settings version from which `keepFreeGB` is a `size` in bytes (the manifest that declares it so says version 2). */
+export const KEEP_FREE_BYTES_FROM_VERSION = 2;
 
 /**
- * `keepFreeGB` in GB. A newer manifest declares it a `size` (bytes, backend#1680):
- * a value above {@link KEEP_FREE_GB_MAX} is bytes (decimal GB, as the pod's
- * size units are); one at or below it is the older manifest's GB. The app
- * reads the same rule (`RecorderSettings.parseTool`).
+ * `keepFreeGB` in GB, by the version of the settings the runner wrote: the
+ * first manifest's number of GB (version 1), a size in bytes from version 2
+ * (decimal GB, as the pod's size units are). The app reads the same rule;
+ * both suites read native/recorder/Tests/RecorderCoreTests/keep-free.cases.json.
  */
-export function keepFreeGBOf(value: number): number {
-  return value > KEEP_FREE_GB_MAX ? value / 1e9 : value;
+export function keepFreeGBOf(value: number, version: number): number {
+  return version >= KEEP_FREE_BYTES_FROM_VERSION ? value / 1e9 : value;
 }
 
 /**
@@ -216,7 +216,7 @@ export function loadRecorderConfig(opts: { activePodUrl?: () => string | undefin
       bufferMinutes: v.bufferMinutes ?? legacy.bufferMinutes,
       apps: rulesFromTool(v),
       video: { ...legacy.video, ...(v.fps !== undefined ? { fps: v.fps } : {}), ...(v.maxHeight !== undefined ? { maxHeight: v.maxHeight } : {}) },
-      limits: { ...legacy.limits, ...(typeof v.keepFreeGB === "number" ? { minFreeGB: keepFreeGBOf(v.keepFreeGB) } : {}) },
+      limits: { ...legacy.limits, ...(typeof v.keepFreeGB === "number" ? { minFreeGB: keepFreeGBOf(v.keepFreeGB, tool.version) } : {}) },
       // The clips travel through the pod (library.add with a pod file): no host, no path.
       destination: { kind: "library", libraryId: library, sshHost: "", path: "" },
     },

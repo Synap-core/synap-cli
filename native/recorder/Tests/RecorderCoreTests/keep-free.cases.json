@@ -1,0 +1,13 @@
+{
+  "rule": "keepFreeGB: settings version 1 = GB (the first manifest's number); version 2 and later = a size in BYTES, decimal GB (1e9). Read by the CLI (test/record-capability.test.ts) and the app (CoreTests.swift).",
+  "cases": [
+    { "version": 1, "keepFreeGB": 5, "gb": 5 },
+    { "version": 1, "keepFreeGB": 0, "gb": 0 },
+    { "version": 1, "keepFreeGB": 10000, "gb": 10000 },
+    { "version": 2, "keepFreeGB": 5000000000, "gb": 5 },
+    { "version": 2, "keepFreeGB": 12500000000, "gb": 12.5 },
+    { "version": 2, "keepFreeGB": 0, "gb": 0 },
+    { "version": 2, "keepFreeGB": 5, "gb": 5e-9 },
+    { "version": 3, "keepFreeGB": 8000000000, "gb": 8 }
+  ]
+}

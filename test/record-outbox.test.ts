@@ -38,7 +38,7 @@ import {
   type ProposalOutcome,
   type SendDeps,
 } from "../src/lib/recorder/outbox.js";
-import { classifyAddAnswer, type AddOutcome, type UploadOutcome } from "../src/lib/recorder/library-door.js";
+import { classifyAddAnswer, type AddOutcome, type PendingUpload, type UploadOutcome } from "../src/lib/recorder/library-door.js";
 
 let root: string;
 let outbox: string;
@@ -75,9 +75,25 @@ function writeClip(dir: string, name: string, endedAt?: string): void {
 }
 
 function deps(
-  answers: { add?: Array<AddOutcome | Error>; poll?: AddOutcome[]; proposal?: ProposalOutcome[]; upload?: Array<UploadOutcome | Error>; landed?: string[] } = {}
+  answers: {
+    add?: Array<AddOutcome | Error>;
+    poll?: AddOutcome[];
+    proposal?: ProposalOutcome[];
+    upload?: Array<UploadOutcome | Error>;
+    landed?: string[];
+    approvedRun?: Array<AddOutcome | Error>;
+  } = {}
 ) {
-  const calls = { upload: [] as string[], add: [] as string[], files: [] as Array<string | undefined>, after: [] as Array<string | undefined>, rounds: [] as number[], poll: [] as string[], landed: [] as string[] };
+  const calls = {
+    upload: [] as string[],
+    pending: [] as Array<PendingUpload | undefined>,
+    add: [] as string[],
+    files: [] as Array<string | undefined>,
+    rounds: [] as number[],
+    poll: [] as string[],
+    landed: [] as string[],
+    approved: [] as string[],
+  };
   const next = <T>(list: T[] | undefined, what: string): T => {
     if (!list || list.length === 0) throw new Error(`unexpected ${what}`);
     return list.shift()!;
@@ -85,8 +101,9 @@ function deps(
   let files = 0;
   const uploads = answers.upload ?? [];
   const deliverer: Deliverer = {
-    upload: async (clip) => {
+    upload: async (clip, _sha, hooks) => {
       calls.upload.push(clip.name);
+      calls.pending.push(hooks.pending);
       // Each upload stores a NEW pod file unless the test says otherwise.
       const a = uploads.length ? uploads.shift()! : ({ kind: "stored", fileId: `file-${++files}` } as UploadOutcome);
       if (a instanceof Error) throw a;
@@ -96,11 +113,10 @@ function deps(
       calls.landed.push(proposalId);
       return next(answers.landed, "landed file");
     },
-    add: async (clip, sha, round, fileId, after) => {
+    add: async (clip, sha, round, fileId) => {
       calls.add.push(`${clip.name}:${sha}`);
       calls.rounds.push(round);
       calls.files.push(fileId);
-      calls.after.push(after);
       const a = next(answers.add, "add");
       if (a instanceof Error) throw a;
       return a;
@@ -109,8 +125,11 @@ function deps(
       calls.poll.push(id);
       return next(answers.poll, "poll");
     },
-    afterApproval: async () => {
-      throw new Error("a library add is approved by sending the clip again");
+    afterApproval: async (_clip, _sha, proposalId) => {
+      calls.approved.push(proposalId);
+      const a = next(answers.approvedRun, "the approved run's answer");
+      if (a instanceof Error) throw a;
+      return a;
     },
   };
   const d: SendDeps = {
@@ -194,12 +213,53 @@ describe("the sender", () => {
     expect(calls.rounds).toEqual([0, 0]);
   });
 
-  it("a clip too big for the pod is refused before any byte moves, kept, and never added", async () => {
-    writeClip(outbox, NAME);
-    const { d, calls } = deps({ upload: [{ kind: "refused", reason: "the clip is 600 MB" }] });
-    expect((await sendPass(outbox, d))[0]).toMatchObject({ result: "refused", reason: "the clip is 600 MB" });
+  it("a clip the system holds (too big, a library in no space) is kept, said why, tried again later, NEVER expired", async () => {
+    writeClip(outbox, NAME, "2026-11-01T10:10:00.000Z");
+    const { d, calls } = deps({ upload: [{ kind: "held", reason: "the clip is 600 MB" }, { kind: "held", reason: "the clip is 600 MB" }] });
+    const [r] = await sendPass(outbox, d);
+    expect(r).toMatchObject({ result: "held", reason: "the clip is 600 MB" });
+    expect(readSendState(outbox, NAME)).toMatchObject({ stage: "held", resumeStage: "pending", lastError: "the clip is 600 MB" });
     expect(calls.add).toEqual([]);
+    // Waiting: not tried again before its time; a month old, it is still never expired.
+    expect((await sendPass(outbox, d))[0]).toMatchObject({ result: "held" });
+    expect(calls.upload).toHaveLength(1);
+    expect(expireUnsent(outbox, 14, clock)).toEqual([]);
     expect(exists(NAME)).toBe(true);
+    clock = new Date(clock.getTime() + 61_000);
+    expect((await sendPass(outbox, d))[0]).toMatchObject({ result: "held" });
+    expect(calls.upload).toHaveLength(2);
+  });
+
+  it("an add the tool cannot take yet (target_missing: no file param) waits with its pod file, never refused or expired", async () => {
+    writeClip(outbox, NAME, "2026-11-01T10:10:00.000Z");
+    const { d, calls } = deps({ add: [{ kind: "held", reason: "takes no pod file (target_missing)" }, { kind: "added", row: ROW }] });
+    expect((await sendPass(outbox, d))[0]).toMatchObject({ result: "held", reason: expect.stringMatching(/target_missing/) });
+    expect(readSendState(outbox, NAME)).toMatchObject({ stage: "held", resumeStage: "uploaded", fileId: "file-1" });
+    expect(expireUnsent(outbox, 14, clock)).toEqual([]);
+    clock = new Date(clock.getTime() + 61_000);
+    expect((await sendPass(outbox, d))[0].result).toBe("sent");
+    expect(calls.upload).toHaveLength(1);
+    expect(calls.files).toEqual(["file-1", "file-1"]);
+  });
+
+  it("a pass cut between the PUT and the store's answer: the next pass hands the kept upload back, never a blind second upload", async () => {
+    writeClip(outbox, NAME);
+    const { d, calls } = deps({ add: [{ kind: "added", row: ROW }] });
+    const upload = d.deliverer.upload!;
+    let first = true;
+    d.deliverer.upload = async (clip, sha, hooks) => {
+      if (first) {
+        first = false;
+        hooks.remember({ uploadToken: "tok-1", title: "Screen recording x · relay ab12" });
+        throw new Error("the store's reply was lost");
+      }
+      return upload(clip, sha, hooks);
+    };
+    expect((await sendPass(outbox, d))[0].result).toBe("retry");
+    expect(readSendState(outbox, NAME)?.pendingUpload).toEqual({ uploadToken: "tok-1", title: "Screen recording x · relay ab12" });
+    clock = new Date(clock.getTime() + 61_000);
+    expect((await sendPass(outbox, d))[0].result).toBe("sent");
+    expect(calls.pending).toEqual([{ uploadToken: "tok-1", title: "Screen recording x · relay ab12" }]);
   });
 
   it("an answer the door does not know is a retry, never a send", async () => {
@@ -300,22 +360,43 @@ describe("the sender", () => {
     expect(exists(NAME)).toBe(false);
   });
 
-  it("the add's proposal waits for the person; approved, the bytes go again and the clip goes once the add answers a row", async () => {
+  it("a governed add: approved, the APPROVED run is polled to its row; never a new upload or a second add", async () => {
     writeClip(outbox, NAME);
     const { d, calls } = deps({
-      add: [{ kind: "proposed", proposalId: "p-1", reviewUrl: "https://pod/open/p-1" }, { kind: "added", row: ROW, duplicate: true }],
-      proposal: ["pending", "approved"],
+      add: [{ kind: "proposed", proposalId: "p-1", reviewUrl: "https://pod/open/p-1" }],
+      proposal: ["pending", "approved", "approved"],
+      approvedRun: [new Error("proposal p-1 was approved, but the pod does not say what its run did yet"), { kind: "running", hostJobId: "job-9" }],
+      poll: [{ kind: "added", row: ROW }],
     });
     expect((await sendPass(outbox, d))[0]).toMatchObject({ result: "proposed", proposalId: "p-1" });
     expect((await sendPass(outbox, d))[0]).toMatchObject({ result: "proposed", reviewUrl: "https://pod/open/p-1" });
-    expect(exists(NAME)).toBe(true);
-    expect(calls.upload).toHaveLength(1);
+    // Approved, its run not recorded yet: kept, asked again.
+    expect((await sendPass(outbox, d))[0]).toMatchObject({ result: "retry", error: expect.stringMatching(/does not say/) });
+    clock = new Date(clock.getTime() + 61_000);
+    expect((await sendPass(outbox, d))[0]).toMatchObject({ result: "running", hostJobId: "job-9" });
     expect((await sendPass(outbox, d))[0].result).toBe("sent");
-    // The approved add's pod file was deleted once confirmed: a new one, added under the approval's own key.
-    expect(calls.upload).toHaveLength(2);
-    expect(calls.files).toEqual(["file-1", "file-2"]);
-    expect(calls.after).toEqual([undefined, "p-1"]);
+    expect(calls.approved).toEqual(["p-1", "p-1"]);
+    expect(calls.poll).toEqual(["job-9"]);
+    expect(calls.upload).toHaveLength(1);
+    expect(calls.add).toHaveLength(1);
     expect(exists(NAME)).toBe(false);
+  });
+
+  it("--retry of a refused clip adds again with its pod file while the pod keeps it, uploaded again only once it may be gone", async () => {
+    writeClip(outbox, NAME);
+    const { d, calls } = deps({ add: [classifyAddAnswer({ added: false, reason: "the computer is off" }), { kind: "added", row: ROW }] });
+    expect((await sendPass(outbox, d))[0].result).toBe("refused");
+    expect((await sendPass(outbox, d, { retryRefused: true }))[0].result).toBe("sent");
+    expect(calls.upload).toHaveLength(1);
+    expect(calls.files).toEqual(["file-1", "file-1"]);
+    expect(calls.rounds).toEqual([0, 1]);
+    // Six days on, the pod may have swept it: a new upload.
+    writeClip(outbox, NAME);
+    const late = deps({ add: [classifyAddAnswer({ added: false, reason: "no" }), { kind: "added", row: ROW }] });
+    await sendPass(outbox, late.d);
+    clock = new Date(clock.getTime() + 6 * 86_400_000 + 1);
+    expect((await sendPass(outbox, late.d, { retryRefused: true }))[0].result).toBe("sent");
+    expect(late.calls.upload).toHaveLength(2);
   });
 
   it("a declined proposal or a refusal keeps the clip and is not retried until --retry", async () => {
@@ -326,10 +407,9 @@ describe("the sender", () => {
     expect((await sendPass(outbox, d))[0].result).toBe("refused");
     expect(exists(NAME)).toBe(true);
     expect(calls.add).toHaveLength(1);
-    // --retry: uploaded again, then the door.
-    expect(calls.upload).toHaveLength(1);
+    // --retry: the door again, with the pod file it has.
     expect((await sendPass(outbox, d, { retryRefused: true }))[0].result).toBe("sent");
-    expect(calls.upload).toHaveLength(2);
+    expect(calls.upload).toHaveLength(1);
   });
 
   it("the library's refusal says why and keeps the clip", async () => {
@@ -393,6 +473,18 @@ describe("what the sender reads", () => {
     expect(calls.upload).toEqual([]);
     expect(fs.existsSync(path.join(outbox, "bad name.mp4"))).toBe(true);
     expect(exists(NAME)).toBe(true);
+  });
+
+  it("a video that is a link (or not a regular file) is never sent: skipped, said why, the link and its target kept", async () => {
+    const target = path.join(root, "elsewhere.mp4");
+    fs.writeFileSync(target, "private");
+    fs.symlinkSync(target, path.join(outbox, `${NAME}.mp4`));
+    fs.writeFileSync(path.join(outbox, `${NAME}.json`), JSON.stringify(sidecar(NAME)));
+    const { d, calls } = deps();
+    const results = await sendPass(outbox, d);
+    expect(results).toEqual([{ name: NAME, result: "skipped", reason: expect.stringMatching(/not a regular file/) }]);
+    expect(calls.upload).toEqual([]);
+    expect(fs.readFileSync(target, "utf8")).toBe("private");
   });
 
   it("a sidecar without its video is not a finished clip yet", () => {

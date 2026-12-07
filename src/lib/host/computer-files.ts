@@ -13,11 +13,23 @@
  *
  *   { path, exists, writable, created?, freeBytes, totalBytes, error? }
  *
+ * The job is tied to the installation it was leased on: `spec.capabilityKey`
+ * is that installation's capability, and the folder is the one that
+ * installation keeps its data in: the value of the folder setting a
+ * `location` setting of its manifest names as its engine's
+ * (`engine.setting`). Any other folder is refused (the job fails): the pod
+ * queues this job on the ENGINE's installation of the storage computer, never
+ * for an arbitrary path.
+ *
  * The folder rules are checked again here, whatever the pod checked: the
  * contract's location rules for THIS system (`locationPathProblem`, after
  * `~` / `{home}` are expanded with this computer's home), and never a folder
- * on a disk that is not connected (`volumeRoot`): an unplugged disk's folder
- * is never created on the startup disk instead. A folder that cannot be used
+ * on a disk that is not mounted (`unmountedVolume`: under /Volumes, /mnt,
+ * /media or /run/media, a root on the same device as its parent is an
+ * unplugged disk's leftover folder). An unplugged disk's folder is never
+ * created on the startup disk instead. Not seen: a folder outside those roots
+ * whose disk did not mount (a `/data` that is a plain folder of the startup
+ * disk): nothing on the computer can tell it from a real one. A folder that cannot be used
  * is an answer with `error` (the sentence a person reads), never a folder
  * that is fine. Only a job the runner cannot read (an unknown recipe, no
  * path) fails.
@@ -25,8 +37,8 @@
 
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
-import { expandHome, locationPathProblem } from "./tool-settings.js";
-import { volumeRoot } from "./tool-setup.js";
+import { expandHome, locationPathProblem, readSettingsDeclaration } from "./tool-settings.js";
+import { removeProbe, unmountedVolume } from "./tool-setup.js";
 import {
   COMPUTER_FILES_RECIPES,
   FOLDER_STATE_ERROR_MAX,
@@ -43,6 +55,8 @@ export interface ComputerFilesDeps {
   os: string;
   /** Free and total bytes of the disk holding an EXISTING path (default: statfs); null when it cannot say. */
   space?: (existingPath: string) => { freeBytes: number; totalBytes: number } | null;
+  /** The device of a path (`stat().dev`), for the mount check (tests). */
+  dev?: (p: string) => number | null;
 }
 
 /** A job the runner cannot read: it fails (never a folder answer). */
@@ -78,18 +92,73 @@ export function computerFilesRecipeOf(job: Pick<LeasedHostJob, "spec">): Compute
   return r as ComputerFilesRecipe;
 }
 
+const bare = (p: string) => (p.length > 1 ? p.replace(/\/+$/, "") : p);
+
+/**
+ * Why this folder is not one the leased installation keeps its data in, or
+ * null. The installation's manifest names it: a `location` setting's
+ * `engine.setting` is the folder setting its engine keeps the data in, and the
+ * installation's value of that setting (else its default), expanded, must be
+ * this folder. A job for another capability than the leased one is refused too.
+ */
+export function folderOwnershipProblem(
+  job: Pick<LeasedHostJob, "spec" | "installation">,
+  dir: string,
+  home: string
+): string | null {
+  const inst = job.installation;
+  if (job.spec?.capabilityKey !== inst.capabilityKey) {
+    return `the job names ${JSON.stringify(job.spec?.capabilityKey)}, but it was leased on ${inst.capabilityKey}'s installation`;
+  }
+  let fields: Array<Record<string, unknown>> = [];
+  try {
+    fields = (readSettingsDeclaration(inst.manifest)?.fields ?? []) as unknown as Array<Record<string, unknown>>;
+  } catch (err) {
+    return (err as Error).message;
+  }
+  const settings = inst.settings ?? {};
+  const engineKeys = fields
+    .filter((f) => f.type === "location")
+    .map((f) => (f.engine as { setting?: unknown } | undefined)?.setting)
+    .filter((k): k is string => typeof k === "string");
+  for (const key of engineKeys) {
+    const decl = fields.find((f) => f.key === key);
+    if (decl?.type !== "folder") continue;
+    const value = Object.hasOwn(settings, key) ? settings[key] : decl.default;
+    if (typeof value === "string" && value && bare(expandHome(value, home)) === bare(dir)) return null;
+  }
+  return engineKeys.length === 0
+    ? `${inst.capabilityKey} declares no location whose engine keeps a folder here: refused`
+    : `${dir} is not the folder ${inst.capabilityKey} keeps its data in here (its ${engineKeys.join(", ")} setting): refused`;
+}
+
+/**
+ * What the runner needs to run a built-in job, read and checked before
+ * anything runs: its recipe, its folder, and that the folder is the leased
+ * installation's. Throws {@link ComputerFilesRefusal} otherwise.
+ */
+export function checkComputerFilesJob(
+  job: Pick<LeasedHostJob, "spec" | "parameters" | "installation">,
+  home: string
+): { recipe: ComputerFilesRecipe; given: string; dir: string } {
+  const recipe = computerFilesRecipeOf(job);
+  const given = job.parameters?.path;
+  if (typeof given !== "string" || given.length === 0) throw new ComputerFilesRefusal("computer-files: the job names no folder (parameters.path)");
+  if (given.length > FOLDER_STATE_PATH_MAX) throw new ComputerFilesRefusal(`computer-files: the folder is over ${FOLDER_STATE_PATH_MAX} characters`);
+  const dir = expandHome(given, home);
+  const notOurs = folderOwnershipProblem(job, dir, home);
+  if (notOurs) throw new ComputerFilesRefusal(`computer-files: ${notOurs}`);
+  return { recipe, given, dir };
+}
+
 /**
  * Run one built-in recipe. Returns the folder's state (its `error` says why
  * it cannot be used) and a short line for the step's detail. Throws
  * {@link ComputerFilesRefusal} only on a job it cannot read.
  */
-export function runComputerFiles(job: Pick<LeasedHostJob, "spec" | "parameters">, deps: ComputerFilesDeps): { answer: FolderState; detail: string } {
-  const recipe = computerFilesRecipeOf(job);
-  const given = job.parameters?.path;
-  if (typeof given !== "string" || given.length === 0) throw new ComputerFilesRefusal("computer-files: the job names no folder (parameters.path)");
-  if (given.length > FOLDER_STATE_PATH_MAX) throw new ComputerFilesRefusal(`computer-files: the folder is over ${FOLDER_STATE_PATH_MAX} characters`);
+export function runComputerFiles(job: Pick<LeasedHostJob, "spec" | "parameters" | "installation">, deps: ComputerFilesDeps): { answer: FolderState; detail: string } {
+  const { recipe, given, dir } = checkComputerFilesJob(job, deps.home);
   const space = deps.space ?? statfsSpace;
-  const dir = expandHome(given, deps.home);
   const answer = (state: Omit<FolderState, "path">): { answer: FolderState; detail: string } => {
     const out: FolderState = { path: given, ...state, ...(state.error ? { error: clip(state.error, FOLDER_STATE_ERROR_MAX) } : {}) };
     const words = out.error
@@ -101,8 +170,8 @@ export function runComputerFiles(job: Pick<LeasedHostJob, "spec" | "parameters">
 
   const problem = locationPathProblem(dir, deps.os);
   if (problem) return unusable(`${given} must be ${problem}: refused`);
-  const vol = volumeRoot(dir);
-  if (vol && !fs.existsSync(vol)) return unusable(`${dir} is on the disk ${vol}, which is not connected: connect it, then try again`);
+  const vol = unmountedVolume(dir, deps.dev);
+  if (vol) return unusable(`${dir} is on the disk ${vol}, which is not connected (not mounted): connect it, then try again`);
 
   let created = false;
   const there = isDir(dir);
@@ -125,6 +194,7 @@ export function runComputerFiles(job: Pick<LeasedHostJob, "spec" | "parameters">
 
   let writable: boolean;
   let error: string | undefined;
+  let probeLeft: string | undefined;
   if (recipe === "folder-check") {
     // A check changes nothing: the permission bits say, no file is written.
     try {
@@ -139,15 +209,16 @@ export function runComputerFiles(job: Pick<LeasedHostJob, "spec" | "parameters">
     const probe = `${dir.replace(/\/+$/, "")}/.synap-write-check-${randomBytes(6).toString("hex")}`;
     try {
       fs.closeSync(fs.openSync(probe, "wx", 0o600));
-      fs.rmSync(probe, { force: true });
       writable = true;
     } catch (err) {
       writable = false;
       error = `${dir} is not writable: ${(err as NodeJS.ErrnoException).code ?? (err as Error).message}`;
     }
+    // Written, so writable: a probe that cannot be removed is said in the step, never "not writable".
+    if (writable && !removeProbe(probe)) probeLeft = probe;
   }
   const s = space(dir);
-  return answer({
+  const out = answer({
     exists: true,
     writable,
     ...(recipe === "folder-ensure" ? { created } : {}),
@@ -155,4 +226,5 @@ export function runComputerFiles(job: Pick<LeasedHostJob, "spec" | "parameters">
     totalBytes: s?.totalBytes ?? null,
     ...(error ? { error } : {}),
   });
+  return probeLeft ? { ...out, detail: `${out.detail} (its write check ${probeLeft} could not be removed)` } : out;
 }

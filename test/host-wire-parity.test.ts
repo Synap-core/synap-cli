@@ -221,7 +221,12 @@ describe.skipIf(!present)("host-job wire mirror = @synap-core/types/host-jobs", 
       ];
       let withError = 0;
       for (const [recipe, p, sys] of cases) {
-        const { answer } = runComputerFiles({ spec: { builtin: "computer-files", recipe }, parameters: { path: p } }, { home, os: sys });
+        const installation = {
+          capabilityKey: "screen-recorder",
+          manifest: { settings: { fields: [{ key: "storage", type: "folder" }, { key: "storeOn", type: "location", engine: { setting: "storage" } }] } },
+          settings: { storage: p },
+        } as unknown as LeasedHostJob["installation"];
+        const { answer } = runComputerFiles({ spec: { builtin: "computer-files", recipe, capabilityKey: "screen-recorder" }, parameters: { path: p }, installation }, { home, os: sys });
         // As the pod reads it: the finish's output.stdout, a JSON string.
         const parsed = cf.FolderStateSchema.safeParse(JSON.parse(JSON.stringify(answer)));
         expect(parsed.success, `${recipe} ${p.slice(0, 60)} -> ${JSON.stringify(answer).slice(0, 300)}: ${JSON.stringify(parsed.error)}`).toBe(true);
