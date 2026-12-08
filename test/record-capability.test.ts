@@ -21,8 +21,10 @@ import {
   libraryLocationOf,
   loadRecorderConfig,
   parseLocation,
+  keepFreeGBOf,
   readToolSettings,
   rulesFromTool,
+  toolLocationsFile,
   toolSettingsFile,
 } from "../src/lib/recorder/tool.js";
 import { recorderPaths, saveSettings, defaultSettings } from "../src/lib/recorder/settings.js";
@@ -31,6 +33,9 @@ import {
   appsAfterRemove,
   defaultAppsValues,
   installSettings,
+  approvedRunOf,
+  libraryDeliverer,
+  libraryWorkspaceOf,
   pinLibraryLocation,
   retireLegacyInstall,
   settingsChange,
@@ -84,7 +89,7 @@ describe("the runner's settings file is the recorder's settings", () => {
     expect(c.settings.apps).toEqual([{ bundleId: "com.apple.mail" }, { bundleId: "default-browser", windowTitle: "Gmail" }]);
     expect(c.settings.limits.minFreeGB).toBe(9);
     expect(c.settings.video.fps).toBe(24);
-    // Where it goes: the library by id; its host and path come from the pod when sending.
+    // Where it goes: the library by id (an older manifest's `library`); the clip travels through the pod.
     expect(c.settings.destination).toEqual({ kind: "library", libraryId: LIB, sshHost: "", path: "" });
     // The sender's own: kept from the earlier file.
     expect([c.settings.podUrl, c.settings.keepLocalDays]).toEqual(["https://pod.example", 3]);
@@ -94,6 +99,7 @@ describe("the runner's settings file is the recorder's settings", () => {
   });
 
   it("falls back to ~/.synap/recorder.json only when the capability's file does not exist", () => {
+    expect(fs.existsSync(toolLocationsFile())).toBe(false);
     saveSettings({ ...defaultSettings(), mode: "buffer" }, recorderPaths(home));
     const c = loadRecorderConfig();
     expect(c.source).toBe("legacy");
@@ -128,7 +134,148 @@ describe("the runner's settings file is the recorder's settings", () => {
   });
 });
 
-describe("the library the sender copies to is read from the pod", () => {
+describe("where the clips go: the storeOn location the runner wrote (backend#1680)", () => {
+  const LIB2 = "00000000-0000-4000-8000-0000000000aa";
+  const writeLocations = (body: unknown) => {
+    fs.mkdirSync(path.dirname(toolLocationsFile()), { recursive: true });
+    fs.writeFileSync(toolLocationsFile(), JSON.stringify(body));
+  };
+  const at = (libraryId: string | null) => ({
+    storeOn: { computerId: "c-1", computerName: "devbox", path: "/data/screen-library", location: "devbox:/data/screen-library", libraryId },
+  });
+
+  it("the library kept at the location wins over an older manifest's library id", () => {
+    writeTool({ storage: "~/Synap/Recordings", library: LIB, storeOn: { computerId: "c-1", path: "/data/screen-library" } });
+    writeLocations(at(LIB2.toUpperCase()));
+    const c = loadRecorderConfig();
+    expect(c.settings.destination).toEqual({ kind: "library", libraryId: LIB2, sshHost: "", path: "" });
+    expect(c.noLibrary).toBeUndefined();
+  });
+
+  it("a location whose library the pod has not prepared yet, or not written here yet, sends nothing and says why", () => {
+    writeTool({ storage: "~/Synap/Recordings", storeOn: { computerId: "c-1", path: "/data/screen-library" } });
+    let c = loadRecorderConfig();
+    expect(c.settings.destination).toMatchObject({ libraryId: "" });
+    expect(c.noLibrary).toMatch(/not on this computer yet/);
+    writeLocations(at(null));
+    c = loadRecorderConfig();
+    expect(c.settings.destination).toMatchObject({ libraryId: "" });
+    expect(c.noLibrary).toMatch(/not prepared the library at devbox:\/data\/screen-library/);
+  });
+
+  it("a locations file the CLI cannot read fails closed, like the settings file", () => {
+    writeTool({ storage: "~/Synap/Recordings" });
+    for (const bad of [[], { storeOn: { path: "/x" } }, { storeOn: "devbox:/x" }]) {
+      writeLocations(bad);
+      expect(() => loadRecorderConfig(), JSON.stringify(bad)).toThrow(/locations\.json/);
+    }
+  });
+
+  it("keepFreeGB by the settings version, the cases the app reads too (keep-free.cases.json): GB in v1, bytes from v2", () => {
+    const file = new URL("../native/recorder/Tests/RecorderCoreTests/keep-free.cases.json", import.meta.url);
+    const { cases } = JSON.parse(fs.readFileSync(file, "utf8")) as { cases: Array<{ version: number; keepFreeGB: number; gb: number }> };
+    expect(cases.length).toBeGreaterThanOrEqual(6);
+    for (const c of cases) {
+      expect(keepFreeGBOf(c.keepFreeGB, c.version), JSON.stringify(c)).toBeCloseTo(c.gb, 12);
+      writeTool({ storage: "/Volumes/T7/rec", keepFreeGB: c.keepFreeGB }, c.version);
+      expect(loadRecorderConfig().settings.limits.minFreeGB, JSON.stringify(c)).toBeCloseTo(c.gb, 12);
+    }
+  });
+});
+
+describe("the library destination (libraryDeliverer): its space, read lazily; the approved run", () => {
+  const clipOf = (name: string) => ({ name, dir: home, video: path.join(home, `${name}.mp4`), sidecarFile: "", sidecar: {} as never });
+  const io = (over: Partial<Parameters<typeof libraryDeliverer>[0]> = {}) => {
+    const calls = { reads: 0, uploads: [] as Array<{ title: string; workspaceId: string }>, resumes: 0, adds: [] as string[], proposals: [] as string[] };
+    const d = libraryDeliverer({
+      door: {
+        add: async (fileId, _m, key) => {
+          calls.adds.push(`${fileId} ${key}`);
+          return { kind: "running", hostJobId: "j" };
+        },
+        status: async () => ({ kind: "added", row: {} }),
+      },
+      readLibrary: async () => {
+        calls.reads += 1;
+        return { entity: { workspaceId: null, homeWorkspaceId: "ws-home" } };
+      },
+      upload: async (req) => {
+        calls.uploads.push({ title: req.title, workspaceId: req.workspaceId });
+        return { kind: "stored", fileId: "f-1" };
+      },
+      resume: async () => {
+        calls.resumes += 1;
+        return null;
+      },
+      readProposal: async (id) => {
+        calls.proposals.push(id);
+        return { proposal: { status: "approved", data: { runResult: { added: false, hostJobId: "job-approved" } } } };
+      },
+      nonce: () => "n1",
+      ...over,
+    });
+    return { d, calls };
+  };
+  const hooks = { remember: () => {} };
+
+  it("reads the library only when a clip is uploaded, once, and stores in its space, else its home space", async () => {
+    const { d, calls } = io();
+    expect(calls.reads).toBe(0);
+    await d.upload!(clipOf("a"), "s", hooks);
+    await d.upload!(clipOf("b"), "s", hooks);
+    expect(calls.reads).toBe(1);
+    expect(calls.uploads).toEqual([
+      { title: "Screen recording a · relay n1", workspaceId: "ws-home" },
+      { title: "Screen recording b · relay n1", workspaceId: "ws-home" },
+    ]);
+    expect(libraryWorkspaceOf({ workspaceId: "ws-1", homeWorkspaceId: "ws-home" })).toBe("ws-1");
+    expect(libraryWorkspaceOf({ entity: { homeWorkspaceId: "ws-home" } })).toBe("ws-home");
+  });
+
+  it("a library in no space: nothing is uploaded, the clip is HELD with why (never an agent's focus space)", async () => {
+    const { d, calls } = io({ readLibrary: async () => ({ entity: { workspaceId: null, homeWorkspaceId: null } }) });
+    expect(await d.upload!(clipOf("a"), "s", hooks)).toMatchObject({ kind: "held", reason: expect.stringMatching(/in no space/) });
+    expect(calls.uploads).toEqual([]);
+  });
+
+  it("a library read that fails fails THAT clip's step; the next clip reads it again", async () => {
+    let n = 0;
+    const { d, calls } = io({
+      readLibrary: async () => {
+        n += 1;
+        if (n === 1) throw new Error("the pod did not read library x");
+        return { workspaceId: "ws-1" };
+      },
+    });
+    await expect(d.upload!(clipOf("a"), "s", hooks)).rejects.toThrow(/did not read/);
+    await d.upload!(clipOf("b"), "s", hooks);
+    expect(n).toBe(2);
+    expect(calls.uploads).toEqual([{ title: "Screen recording b · relay n1", workspaceId: "ws-1" }]);
+  });
+
+  it("a kept upload is resumed first; found, no space read and no new upload", async () => {
+    const { d, calls } = io({ resume: async () => ({ kind: "stored", fileId: "f-found" }) });
+    expect(await d.upload!(clipOf("a"), "s", { pending: { uploadToken: "t", title: "x" }, remember: () => {} })).toEqual({ kind: "stored", fileId: "f-found" });
+    expect([calls.reads, calls.uploads.length]).toEqual([0, 0]);
+  });
+
+  it("the approved add is its run: the proposal's runResult (its host job), never an add again", async () => {
+    const { d, calls } = io();
+    expect(await d.afterApproval(clipOf("a"), "s", "p-1")).toEqual({ kind: "running", hostJobId: "job-approved" });
+    expect(calls.proposals).toEqual(["p-1"]);
+    expect(calls.adds).toEqual([]);
+    expect(() => approvedRunOf({ proposal: { status: "approved", data: {} } }, "p-2")).toThrow(/does not say what its run did/);
+    expect(approvedRunOf({ data: { runResult: { added: true, row: { key: "k" } } } }, "p-3")).toEqual({ added: true, row: { key: "k" } });
+  });
+
+  it("an add keys its idempotency on the pod file and the round", async () => {
+    const { d, calls } = io();
+    await d.add(clipOf("a"), "sha", 2, "f-1");
+    expect(calls.adds).toEqual(["f-1 synap-record:sha:f-1:add:2"]);
+  });
+});
+
+describe("the library promote reads from is read from the pod", () => {
   const entity = (props: Record<string, unknown>, slug = "library") => ({ facets: [{ profile: { slug }, facet: { properties: props } }] });
 
   it("its location becomes the ssh host and path", async () => {

@@ -113,6 +113,21 @@ describe.skipIf(!present)("tool settings port = @synap-core/types/capability-man
       expect(port.folderPathProblem(v), String(v)).toBe(backend.folderPathProblem(v));
   });
 
+  it("locationPathProblem (backend#1680): the same answer for every folder and system", async () => {
+    const backend = (await import(settingsSrc)) as { locationPathProblem?: typeof port.locationPathProblem; LOCATION_SYSTEM_FOLDERS?: unknown };
+    if (!backend.locationPathProblem) {
+      // Not on the backend's main until backend#1680 lands: said, then nothing compared.
+      console.warn("host-tool-settings parity: the backend has no locationPathProblem yet (backend#1680)");
+      return;
+    }
+    expect(port.LOCATION_SYSTEM_FOLDERS).toEqual(backend.LOCATION_SYSTEM_FOLDERS);
+    const paths = ["/data/screen-library", "/Volumes/T7", "/Volumes/T7/clips", "/volumes/t7", "/Users/me", "/users/me/x", "/home/me", "/home/me/x",
+      "/mnt/nas", "/mnt/nas/x", "/media/u", "/media/u/disk", "/media/u/disk/x", "/root", "/root/x", "/etc/x", "/var/lib/x", "/var/data/x",
+      "/private/var/x", "/Library/x", "/library/x", "/tmp/x", "/a/./b", "/a/../b", "~/x", "{home}/x", "/", "x/y", "", 3, "/a\nb", "/data/"];
+    for (const sys of ["darwin", "linux", "win32", "", null, undefined])
+      for (const p of paths) expect(port.locationPathProblem(p, sys), `${String(p)} on ${String(sys)}`).toBe(backend.locationPathProblem(p, sys));
+  });
+
   it("the constants the runner relies on are the contract's", async () => {
     const s = (await import(settingsSrc)) as Record<string, unknown>;
     const c = (await import(computerSrc)) as Record<string, unknown>;

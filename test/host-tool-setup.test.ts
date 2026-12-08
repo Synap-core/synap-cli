@@ -13,6 +13,7 @@ import type { ProcessResult } from "../src/lib/host/tool.js";
 import {
   applyToolSetup,
   hasToolSetup,
+  locationsFileOf,
   normalizeSince,
   planToolSetup,
   prepareFolder,
@@ -144,6 +145,73 @@ describe("the settings file: {tools}/<capabilityKey>/settings.json", () => {
     expect(fs.existsSync(settingsFileOf(c.values, "screen-recorder"))).toBe(false);
     expect(fs.existsSync(stateFileOf(c.values, "screen-recorder"))).toBe(false);
     expect(steps).toHaveLength(2);
+  });
+});
+
+describe("the locations file: {tools}/<capabilityKey>/locations.json (backend#1680)", () => {
+  const LOC = { computerId: "c-devbox", computerName: "devbox", path: "/data/screen-library", location: "devbox:/data/screen-library", libraryId: "lib-1" };
+  const m = () => recorder({ loginItem: undefined });
+
+  it("is the lease's locations, each entry's contract fields only, mode 0600, written whole after the settings", async () => {
+    const c = ctx();
+    const steps: FinishStep[] = [];
+    const extra = { ...LOC, secret: "never written" } as typeof LOC;
+    await applyToolSetup(planToolSetup(input({ storage: path.join(home, "Rec") }, { manifest: m(), locations: { storeOn: extra } }), c), c, steps);
+    const file = locationsFileOf(c.values, "screen-recorder");
+    expect(file).toBe(path.join(home, ".synap", "tools", "opt", "screen-recorder", "locations.json"));
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ storeOn: LOC });
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    expect(fs.readdirSync(path.dirname(file)).filter((f) => f.includes(".tmp"))).toEqual([]);
+    expect(steps.map((x) => x.name)).toEqual(["folder: storage", "settings: write settings.json", "settings: write locations.json"]);
+  });
+
+  it("is rewritten only when it changed (a renamed computer, a library made since), and removed when the lease names none", async () => {
+    const c = ctx();
+    const dir = path.join(home, "Rec");
+    const file = locationsFileOf(c.values, "screen-recorder");
+    await applyToolSetup(planToolSetup(input({ storage: dir }, { manifest: m(), locations: { storeOn: { ...LOC, libraryId: null } } }), c), c, []);
+    expect(JSON.parse(fs.readFileSync(file, "utf8")).storeOn.libraryId).toBeNull();
+    const same: FinishStep[] = [];
+    await verifyToolSetup(planToolSetup(input({ storage: dir }, { manifest: m(), locations: { storeOn: { ...LOC, libraryId: null } } }), c), c, same);
+    expect(same.map((x) => x.name)).not.toContain("settings: write locations.json");
+    const made: FinishStep[] = [];
+    await verifyToolSetup(planToolSetup(input({ storage: dir }, { manifest: m(), locations: { storeOn: LOC } }), c), c, made);
+    expect(made.map((x) => x.name)).toContain("settings: write locations.json");
+    expect(JSON.parse(fs.readFileSync(file, "utf8")).storeOn.libraryId).toBe("lib-1");
+    const gone: FinishStep[] = [];
+    await verifyToolSetup(planToolSetup(input({ storage: dir }, { manifest: m() }), c), c, gone);
+    expect(gone.map((x) => x.name)).toContain("settings: remove locations.json (no location)");
+    expect(fs.existsSync(file)).toBe(false);
+  });
+
+  it("a stale locations file alone is work to do (an update that dropped every block)", () => {
+    const c = ctx();
+    const bare = { manifest: recorder({ settings: undefined, loginItem: undefined, permissions: undefined }) };
+    expect(hasToolSetup(input({}, bare), c)).toBe(false);
+    expect(hasToolSetup(input({}, { ...bare, locations: { storeOn: LOC } }), c)).toBe(true);
+    const f = locationsFileOf(c.values, "screen-recorder");
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, "{}");
+    expect(hasToolSetup(input({}, bare), c)).toBe(true);
+  });
+
+  it("an entry the runner cannot read is refused before anything runs, never written half", () => {
+    const c = ctx();
+    for (const bad of [{ storeOn: { ...LOC, path: 3 } }, { storeOn: null }, { "bad key!": LOC }, { storeOn: { ...LOC, libraryId: 7 } }]) {
+      expect(() => planToolSetup(input({ storage: path.join(home, "R") }, { manifest: m(), locations: bad as never }), c), JSON.stringify(bad)).toThrow(/refused/);
+    }
+    expect(fs.existsSync(locationsFileOf(c.values, "screen-recorder"))).toBe(false);
+  });
+
+  it("removed with the tool", () => {
+    const c = ctx();
+    const f = locationsFileOf(c.values, "screen-recorder");
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    fs.writeFileSync(f, "{}");
+    const steps: FinishStep[] = [];
+    removeToolFiles(input({}), c, steps);
+    expect(fs.existsSync(f)).toBe(false);
+    expect(steps.map((x) => x.name)).toEqual(["remove locations.json"]);
   });
 });
 

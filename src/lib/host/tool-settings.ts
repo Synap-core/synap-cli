@@ -23,7 +23,7 @@
 export const SETTING_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 
 /** The types a `{setting:<key>}` can name. Mirrors `SCALAR_SETTING_TYPES`. */
-export const SCALAR_SETTING_TYPES = ["text", "number", "boolean", "choice", "folder"] as const;
+export const SCALAR_SETTING_TYPES = ["text", "number", "boolean", "choice", "folder", "size", "duration", "app"] as const;
 
 /** The computer's own placeholders. Mirrors `COMPUTER_PLACEHOLDERS`. */
 export const COMPUTER_PLACEHOLDERS = ["home", "brewPrefix", "tools", "models", "workdir", "fixture"] as const;
@@ -93,7 +93,7 @@ export function expandHome(p: string, home: string): string {
 export function settingArgument(key: string, ctx: SettingFillContext): string {
   const f = ctx.declaration?.fields.find((x) => x.key === key);
   if (!f) throw new Error(`the setting ${key} is not declared`);
-  if (!(SCALAR_SETTING_TYPES as readonly string[]).includes(f.type)) throw new Error(`the setting ${key} is a list: it fills no placeholder`);
+  if (!(SCALAR_SETTING_TYPES as readonly string[]).includes(f.type)) throw new Error(`the setting ${key} is a ${f.type}: it fills no placeholder`);
   const own = Object.hasOwn(ctx.values, key) ? ctx.values[key] : undefined;
   const value = own ?? f.default;
   if (value === undefined || value === null || typeof value === "object") throw new Error(`the installation has no value for the setting ${key}`);
@@ -147,6 +147,57 @@ export function folderPathProblem(value: unknown): string | null {
   const bare = value.length > 1 ? value.replace(/[\\/]+$/, "") : value;
   if ((TOO_BROAD_FOLDERS as readonly string[]).includes(bare || "/") || /^[A-Za-z]:\\?$/.test(bare))
     return "a folder inside your home or a disk, not the whole of it (the tool may read and write there)";
+  return null;
+}
+
+/** The systems a location's folder is checked for. Mirrors the contract's POSIX systems. */
+const POSIX_SYSTEMS = new Set(["darwin", "linux"]);
+
+/**
+ * Folders a tool never keeps its data in, per system of the STORAGE computer
+ * (equal to one, or inside one; macOS without case). Mirrors
+ * `LOCATION_SYSTEM_FOLDERS` (backend#1680).
+ */
+export const LOCATION_SYSTEM_FOLDERS: Record<"darwin" | "linux", readonly string[]> = {
+  darwin: ["/System", "/Library", "/private", "/usr", "/bin", "/sbin", "/etc", "/var", "/tmp", "/dev", "/cores", "/Applications"],
+  linux: ["/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/sys", "/dev", "/boot", "/root", "/run", "/tmp", "/var/lib", "/var/run"],
+};
+
+/**
+ * Why `path` is not a location's folder on a computer running `os`, or null.
+ * Mirrors `locationPathProblem` (backend#1680): the folder rules of
+ * {@link folderPathProblem}, plus, for THAT system: absolute (`/…`, never `~`
+ * or `{home}`: the runner expands those first), no `.` segment, never a
+ * whole home or disk, never inside the system's own trees. The pod checked
+ * it at the ask and the approval; the runner checks it again before it
+ * creates anything there (`computer-files.ts`).
+ */
+export function locationPathProblem(path: unknown, os: string | null | undefined): string | null {
+  const bad = folderPathProblem(path);
+  if (bad) return bad;
+  if (!os || !POSIX_SYSTEMS.has(os))
+    return os
+      ? `a folder on macOS or Linux (this computer runs ${os}, which cannot hold a location yet)`
+      : "a folder on a computer whose system is known (it has not reported it yet: run its runner once)";
+  const raw = path as string;
+  if (!raw.startsWith("/")) return "an absolute folder path on that computer (/…), not ~ or {home}";
+  const segments = raw.split("/").filter((s) => s !== "");
+  if (segments.includes(".")) return "a folder path with no . segment";
+  const fold = os === "darwin";
+  const norm = (p: string) => (fold ? p.toLowerCase() : p);
+  const bare = norm(`/${segments.join("/")}`);
+  const parts = norm(segments.join("/")).split("/");
+  const tooBroad =
+    bare === "/" ||
+    (parts.length <= 2 && (parts[0] === (fold ? "users" : "home") || (fold && parts[0] === "volumes") || (!fold && parts[0] === "mnt"))) ||
+    (!fold && parts[0] === "media" && parts.length <= 3) ||
+    bare === "/root";
+  if (tooBroad) return "a folder inside a home or a disk, not the whole of it (the tool may read and write there)";
+  const system = LOCATION_SYSTEM_FOLDERS[os as "darwin" | "linux"].find((root) => {
+    const r = norm(root);
+    return bare === r || bare.startsWith(`${r}/`);
+  });
+  if (system) return `a folder outside the system's own folders (${system} belongs to ${os === "darwin" ? "macOS" : "Linux"})`;
   return null;
 }
 

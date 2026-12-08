@@ -14,6 +14,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { buildToolCheck, EXCERPT_MAX } from "../src/lib/host/tool.js";
 import { readToolState } from "../src/lib/host/tool-setup.js";
+import { runComputerFiles } from "../src/lib/host/computer-files.js";
 import {
   HOST_BODY_MAX_BYTES,
   HOST_CLEANED_UP_ITEM_MAX,
@@ -26,6 +27,11 @@ import {
   HOST_STEP_NAME_MAX,
   HOST_STEPS_MAX,
   HOST_VERB_MAX_FILES,
+  COMPUTER_FILES_CAPABILITY,
+  COMPUTER_FILES_RECIPES,
+  FOLDER_STATE_ERROR_MAX,
+  FOLDER_STATE_PATH_MAX,
+  type LeasedLocation,
   TOOL_STATE_REASON_MAX,
   TOOL_STATES,
   type HostJobFile,
@@ -167,4 +173,72 @@ describe.skipIf(!present)("host-job wire mirror = @synap-core/types/host-jobs", 
     const inst: Pick<LeasedHostJob["installation"], "settings" | "settingsVersion"> = { settings: {}, settingsVersion: null };
     expect(Object.keys(inst)).toEqual(["settings", "settingsVersion"]);
   });
+
+  // backend#1680: a lease's locations, and the built-in computer-files capability the runner answers natively.
+  const computerFilesSource = path.resolve(path.dirname(source), "../capability-manifest/computer-files.ts");
+  const loc1680 = /LeasedLocation/.test(text) && fs.existsSync(computerFilesSource);
+  if (present && !loc1680) console.warn("host-wire parity: the backend has no locations / computer-files yet (backend#1680): those cases skipped");
+
+  it.skipIf(!loc1680)("the lease's installation carries locations, each one the fields the runner writes to locations.json", () => {
+    const leased = /export interface LeasedHostJob \{([\s\S]*?)\n\}/.exec(text)?.[1] ?? "";
+    expect(leased).toMatch(/locations\?: Record<string, LeasedLocation>;/);
+    const decl = /export interface LeasedLocation \{([\s\S]*?)\n\}/.exec(text)?.[1] ?? "";
+    expect(decl, "LeasedLocation not found").not.toBe("");
+    const theirs = [...decl.matchAll(/^\s+(\w+)\??:/gm)].map((m) => m[1]).sort();
+    const mine: Required<LeasedLocation> = { computerId: "c", computerName: null, path: "/p", location: null, libraryId: null };
+    expect(theirs).toEqual(Object.keys(mine).sort());
+    expect(decl).toMatch(/computerName: string \| null;/);
+    expect(decl).toMatch(/libraryId: string \| null;/);
+  });
+
+  it.skipIf(!loc1680)("computer-files: the capability and recipe names, and every answer the runner prints passes the pod's REAL FolderStateSchema", async () => {
+    const cf = (await import(computerFilesSource)) as {
+      COMPUTER_FILES_CAPABILITY: string;
+      COMPUTER_FILES_RECIPES: readonly string[];
+      FolderStateSchema: { safeParse: (v: unknown) => { success: boolean; error?: unknown } };
+      readFolderState: (o: unknown) => { ok: boolean };
+    };
+    expect(cf.COMPUTER_FILES_CAPABILITY).toBe(COMPUTER_FILES_CAPABILITY);
+    expect([...cf.COMPUTER_FILES_RECIPES]).toEqual([...COMPUTER_FILES_RECIPES]);
+    const src = fs.readFileSync(computerFilesSource, "utf8");
+    expect(src).toMatch(new RegExp(`path: z\\.string\\(\\)\\.min\\(1\\)\\.max\\(${FOLDER_STATE_PATH_MAX}\\)`));
+    expect(src).toMatch(new RegExp(`error: z\\.string\\(\\)\\.max\\(${FOLDER_STATE_ERROR_MAX}\\)`));
+    const home = fs.mkdtempSync(path.join(__dirname, ".computer-files-parity-"));
+    try {
+      const file = path.join(home, "a-file");
+      fs.writeFileSync(file, "x");
+      const cases: Array<[string, string, string]> = [
+        ["folder-ensure", path.join(home, "made", "here"), "linux"],
+        ["folder-ensure", path.join(home, "made", "here"), "linux"],
+        ["folder-check", path.join(home, "not-yet"), "linux"],
+        ["folder-check", path.join(home, "made"), "linux"],
+        ["folder-ensure", "/etc/nope", "linux"],
+        ["folder-ensure", file, "linux"],
+        ["folder-ensure", "/mnt/gone-disk-xyz/clips", "linux"],
+        // A long path in the error: cut to the pod's limit (never created: the system's own folder).
+        ["folder-ensure", `/etc/${"y".repeat(1000)}`, "linux"],
+        ["folder-check", "/Volumes/T7", "darwin"],
+      ];
+      let withError = 0;
+      for (const [recipe, p, sys] of cases) {
+        const installation = {
+          capabilityKey: "screen-recorder",
+          manifest: { settings: { fields: [{ key: "storage", type: "folder" }, { key: "storeOn", type: "location", engine: { setting: "storage" } }] } },
+          settings: { storage: p },
+        } as unknown as LeasedHostJob["installation"];
+        const { answer } = runComputerFiles({ spec: { builtin: "computer-files", recipe, capabilityKey: "screen-recorder" }, parameters: { path: p }, installation }, { home, os: sys });
+        // As the pod reads it: the finish's output.stdout, a JSON string.
+        const parsed = cf.FolderStateSchema.safeParse(JSON.parse(JSON.stringify(answer)));
+        expect(parsed.success, `${recipe} ${p.slice(0, 60)} -> ${JSON.stringify(answer).slice(0, 300)}: ${JSON.stringify(parsed.error)}`).toBe(true);
+        expect(cf.readFolderState(JSON.stringify(answer)).ok).toBe(true);
+        if (answer.error) withError += 1;
+      }
+      expect(withError).toBeGreaterThanOrEqual(4);
+      // Non-vacuity: the schema does refuse a shape the runner never sends.
+      expect(cf.FolderStateSchema.safeParse({ path: "/x", exists: true, writable: true, freeBytes: 1.5, totalBytes: null }).success).toBe(false);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
 });
+

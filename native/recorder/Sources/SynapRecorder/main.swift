@@ -153,7 +153,20 @@ if arguments.first == "--root" || arguments.first == "recipe" {
     exit(2)
 }
 if arguments.first == "list-apps" || arguments.first == "--list-apps" {
-    FileHandle.standardOutput.write(appChoicesJSON(appChoices(installedApps())))
+    let found = installedApps()
+    let icons = Dictionary(found.map { ($0.bundleId, $0.path) }, uniquingKeysWith: { first, _ in first })
+    var undrawn = 0
+    let choices = appChoices(found.map { (bundleId: $0.bundleId, name: $0.name) }).map { c -> AppChoice in
+        var c = c
+        if let p = icons[c.value] {
+            c.icon = appIcon(atPath: p)
+            if c.icon == nil { undrawn += 1 }
+        }
+        return c
+    }
+    // Said on stderr (the runner's answer is stdout only): an icon that could not be drawn is listed without one.
+    if undrawn > 0 { FileHandle.standardError.write(Data("synap-recorder list-apps: \(undrawn) icon(s) could not be drawn\n".utf8)) }
+    FileHandle.standardOutput.write(appChoicesJSON(choices))
     FileHandle.standardOutput.write(Data("\n".utf8))
     exit(0)
 }
@@ -195,20 +208,38 @@ application.delegate = appDelegate
 application.setActivationPolicy(.accessory)
 application.run()
 
+/// An app's icon as the contract's small picture: 32×32 PNG, `data:image/png;base64,…`
+/// (about 1 to 3 KB each; `appChoicesJSON` keeps the whole list under the runner's 64 KB).
+/// Drawn through Core Graphics into a 32×32 bitmap of its own: no current AppKit context needed
+/// (the recipe runs before the app's run loop; recorder 0.3.0's first build drew none that way).
+func appIcon(atPath path: String) -> String? {
+    let image = NSWorkspace.shared.icon(forFile: path)
+    var proposed = NSRect(x: 0, y: 0, width: 32, height: 32)
+    guard let cg = image.cgImage(forProposedRect: &proposed, context: nil, hints: nil),
+          let ctx = CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 0,
+                              space: CGColorSpaceCreateDeviceRGB(),
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+    ctx.interpolationQuality = .high
+    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 32, height: 32))
+    guard let small = ctx.makeImage(),
+          let png = NSBitmapImageRep(cgImage: small).representation(using: .png, properties: [:]) else { return nil }
+    return "data:image/png;base64," + png.base64EncodedString()
+}
+
 /// The apps in /Applications, /Applications/Utilities, /System/Applications
-/// (and its Utilities) and ~/Applications: their bundle id and name.
-func installedApps() -> [(bundleId: String, name: String)] {
+/// (and its Utilities) and ~/Applications: their bundle id, name and bundle path.
+func installedApps() -> [(bundleId: String, name: String, path: String)] {
     let fm = FileManager.default
     let dirs = ["/Applications", "/Applications/Utilities", "/System/Applications", "/System/Applications/Utilities",
                 fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path]
-    var found: [(bundleId: String, name: String)] = []
+    var found: [(bundleId: String, name: String, path: String)] = []
     for dir in dirs {
         for item in (try? fm.contentsOfDirectory(atPath: dir)) ?? [] where item.hasSuffix(".app") {
             guard let bundle = Bundle(path: "\(dir)/\(item)"), let id = bundle.bundleIdentifier else { continue }
             let name = (bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
                 ?? (bundle.object(forInfoDictionaryKey: "CFBundleName") as? String)
                 ?? String(item.dropLast(4))
-            found.append((id, name))
+            found.append((id, name, "\(dir)/\(item)"))
         }
     }
     return found

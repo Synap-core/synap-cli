@@ -18,9 +18,10 @@
  * - `segment.awaySeconds`: a clip closes after this long away from the apps
  *   of the list (switched to another app); `maxMinutes` rolls it on the wall
  *   clock.
- * - `destination`: the screen library on a computer reached over SSH (bytes
- *   never pass through the pod), or the pod itself. Host, path and library
- *   are empty until set (`synap record config set`): no machine is assumed.
+ * - `destination`: a screen library (its id; each clip travels through the
+ *   pod: stored as a pod file, then `library.add`, backend#1680), or the pod
+ *   itself. `sshHost` / `path` serve only `synap record promote`, which still
+ *   fetches a clip over SSH. Empty until set: no machine is assumed.
  * - `podUrl`: the ONE pod the sender writes to (set by `install` from the
  *   active pod); a key for another pod is refused.
  * - `key`: which key the sender writes to the pod with (`resolveRecorderKey`).

@@ -124,12 +124,39 @@ jobs:
           mutate "a browser chosen whole and narrowed recorded whole" 'if !whole.isEmpty && !titled.isEmpty {' 'if false {'
           mutate "only the first window title of a browser" 'return RuleChoice(rule: titled.first { titleMatches($0, title: title, appName: appName) })' 'return RuleChoice(rule: titled.first)'
           mutate "the sender's silence not said" 'if waitingClips > 0, attempt.map' 'if false, attempt.map'
+          # backend#1680: where the clips go (locations.json), keep-free as a size, list-apps under the runner's cap.
+          mutate "the storeOn library ignored" 'if let locations {' 'if let locations, false {'
+          mutate "keep-free bytes guessed by size, not the settings version" 'version >= 2 ? value / 1e9 : value' 'value > 10_000 ? value / 1e9 : value'
+          mutate "an ignored library id not said" 'config.libraryNote = libraryNote' ''
+          mutate "the icons' bytes miscounted (slashes escaped)" '.sortedKeys, .withoutEscapingSlashes]' '.sortedKeys]'
+          mutate "icons past the runner's cap" 'while out.count > budget, let last = withIcon.popLast() {' 'while false, let last = withIcon.popLast() {'
 
       - name: Build (release, arm64 + x86_64)
         run: swift build -c release --arch arm64 --arch x86_64
 
       - name: Bundle SynapRecorder.app
         run: scripts/bundle.sh
+
+      # The `list-apps` recipe's answer, on a real Mac's apps (this runner's): every app with a 32 px icon where it
+      # fits, the whole under the host runner's 64 KB stdout cap (a cut answer is no answer: HOST_VERB_STDOUT_CAP).
+      - name: Measure list-apps (under the runner's 64 KB)
+        run: |
+          build/SynapRecorder.app/Contents/MacOS/SynapRecorder list-apps > "$RUNNER_TEMP/list-apps.json"
+          python3 - "$RUNNER_TEMP/list-apps.json" <<'PY'
+          import json, sys
+          raw = open(sys.argv[1], "rb").read()
+          apps = json.loads(raw)
+          icons = [a for a in apps if a.get("icon")]
+          sizes = sorted(len(a["icon"]) for a in icons)
+          print(f"list-apps: {len(raw)} bytes, {len(apps)} apps, {len(icons)} with an icon"
+                + (f" (icon {sizes[0]}..{sizes[-1]} chars, median {sizes[len(sizes)//2]})" if sizes else ""))
+          if len(raw) >= 64 * 1024:
+              sys.exit(f"::error::list-apps printed {len(raw)} bytes: over the runner's 64 KB cap")
+          if not all(a["icon"].startswith("data:image/png;base64,") and len(a["icon"]) <= 16384 for a in icons):
+              sys.exit("::error::an icon is not a small PNG data URI")
+          if len(apps) > 10 and not icons:
+              sys.exit("::error::no app carries an icon")
+          PY
 
       # ── 1. Developer ID (when its secrets exist) ─────────────────────────────
       - name: Import the Developer ID Application certificate

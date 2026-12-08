@@ -13,7 +13,7 @@
  * The pass runs as a CHILD process (`<node> <this synap> record send
  * --quiet`): `recordSend` ends a failure with `process.exit`, which must
  * never stop the worker. The child leads its own process group, so a pass
- * that hangs is killed at `timeoutMs` WITH its rsync/ssh grandchildren. One
+ * that hangs is killed at `timeoutMs` WITH any grandchildren. One
  * pass at a time (the outbox lock `send.lock` also holds across processes).
  * What a pass prints reaches the worker's log only when it differs from the
  * pass before (a broken settings file is said once, not every minute). When
@@ -30,7 +30,7 @@ export interface SenderLoopDeps {
   log: (line: string) => void;
   /** Every this long (default 60 s). */
   intervalMs?: number;
-  /** A pass is killed after this long (default 15 min: a big clip over a slow link). */
+  /** A pass is killed after this long (default 15 min: a big clip uploaded over a slow link). */
   timeoutMs?: number;
   /** The capability's settings file: no file, no pass. */
   settingsFile?: string;

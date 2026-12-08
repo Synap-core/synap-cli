@@ -16,3 +16,6 @@ skills/
 # The recorder app (native/recorder): SwiftPM build output and the bundled .app
 native/recorder/.build/
 native/recorder/build/
+
+# host-computer-files.test.ts throwaway folders (outside /tmp, which the location rules refuse)
+test/.computer-files-*/

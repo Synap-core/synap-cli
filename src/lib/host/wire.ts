@@ -114,6 +114,15 @@ export interface LeasedHostJob {
     settings?: Record<string, unknown>;
     /** `manifest.settings.version` (1 when unstated); null when it declares no settings. */
     settingsVersion?: number | null;
+    /**
+     * Each `location` setting with a value, as the pod resolved it at THIS
+     * lease (backend#1680): the storage computer, the folder, and the library
+     * kept there. The runner writes it beside the settings, as
+     * `{tools}/<capabilityKey>/locations.json` (`tool-setup.ts`), so the tool
+     * sends what it makes to that library through the pod. Absent when the
+     * installation names no location (and from an older pod).
+     */
+    locations?: Record<string, LeasedLocation>;
   };
   bindingId: string | null;
   skillId: string | null;
@@ -127,6 +136,44 @@ export interface LeasedHostJob {
    */
   inputs?: Record<string, HostJobInputFile[]>;
 }
+
+/** A location setting as a lease hands it to the runner. Mirrors `LeasedLocation`. */
+export interface LeasedLocation {
+  computerId: string;
+  computerName: string | null;
+  path: string;
+  /** `<computerName>:<path>`, the library's location; null when the computer is gone. */
+  location: string | null;
+  libraryId: string | null;
+}
+
+/**
+ * The ONE built-in host capability every runner has (backend#1680,
+ * `@synap-core/types/capability-manifest/computer-files.ts`): the pod queues
+ * it as a `verb` job whose spec says `builtin: "computer-files"`, on the
+ * installation of a location's engine, and the runner runs its two recipes
+ * itself (`computer-files.ts`), never a manifest recipe or a program.
+ * Mirrors `COMPUTER_FILES_CAPABILITY` / `COMPUTER_FILES_RECIPES`.
+ */
+export const COMPUTER_FILES_CAPABILITY = "computer-files";
+export const COMPUTER_FILES_RECIPES = ["folder-check", "folder-ensure"] as const;
+export type ComputerFilesRecipe = (typeof COMPUTER_FILES_RECIPES)[number];
+
+/** A built-in recipe's printed answer: a folder's state. Mirrors `FolderStateSchema` (and its limits). */
+export interface FolderState {
+  path: string;
+  exists: boolean;
+  writable: boolean;
+  created?: boolean;
+  /** Free and total space of the disk that holds the folder; null when the computer cannot say. */
+  freeBytes: number | null;
+  totalBytes: number | null;
+  /** The sentence a person reads when the folder cannot be made or written. */
+  error?: string;
+}
+/** Mirrors `FolderStateSchema`'s `path` and `error` maxima. */
+export const FOLDER_STATE_PATH_MAX = 1024;
+export const FOLDER_STATE_ERROR_MAX = 500;
 
 /** One input file of a hosted verb. Mirrors `HostJobInputFile`. */
 export interface HostJobInputFile {

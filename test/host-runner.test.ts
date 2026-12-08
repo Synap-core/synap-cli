@@ -753,6 +753,20 @@ describe("runJob: a tool installation", () => {
     expect(out).toMatchObject({ status: "done", observedVersion: "7.1.1" });
   });
 
+  it("the lease's locations reach {tools}/<key>/locations.json on a verify, and go when a later lease names none (backend#1680)", async () => {
+    const { ctx: tctx } = toolCtx({ ffmpeg: FF_OK });
+    const file = path.join(root, "media-ffmpeg", "locations.json");
+    const located = toolJob({ kind: "verify" });
+    located.installation.locations = { storeOn: { computerId: "c-1", computerName: "devbox", path: "/data/x", location: "devbox:/data/x", libraryId: "lib-1" } };
+    const calls = newCalls();
+    expect(await runJob(located, deps(calls, fakeRuntime(calls), fakeHub(calls), { toolContext: () => tctx }))).toMatchObject({ status: "done" });
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(located.installation.locations);
+    expect(calls.finishes[0]!.steps?.map((s) => s.name)).toContain("settings: write locations.json");
+    const calls2 = newCalls();
+    expect(await runJob(toolJob({ kind: "verify" }), deps(calls2, fakeRuntime(calls2), fakeHub(calls2), { toolContext: () => tctx }))).toMatchObject({ status: "done" });
+    expect(fs.existsSync(file)).toBe(false);
+  });
+
   it("remove: the uninstall steps, then the check must FAIL for the job to be done", async () => {
     const calls = newCalls();
     const { ctx: tctx, ran } = toolCtx({ ffmpeg: FF_GONE });

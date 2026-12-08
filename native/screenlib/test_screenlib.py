@@ -110,6 +110,65 @@ class ScreenlibTest(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn("not this screen library", out["error"])
 
+    def job_input(self, name="clip.mp4", payload=FAKE_MP4, job="job-download-1"):
+        """A file as Synap's runner downloads a pod file for a hosted verb: <work>/job-<id>/in/<name>, OUTSIDE the
+        library (another folder, as the runner's work folder is on another disk). Returns the file; the runner names
+        its job folder to every step ($SYNAP_JOB_DIR): `self.as_job(path)` sets it."""
+        work = Path(tempfile.mkdtemp(dir=TMP_BASE))
+        self.addCleanup(shutil.rmtree, work, True)
+        p = work / job / "in" / name
+        p.parent.mkdir(parents=True)
+        p.write_bytes(payload)
+        return p
+
+    def as_job(self, downloaded):
+        self.env = dict(self.env, SYNAP_JOB_DIR=str(downloaded.parent.parent))
+
+    def test_recipe_add_takes_the_file_the_runner_downloaded_and_copies_it(self):
+        src = self.job_input()
+        self.as_job(src)
+        loc = f"example-server:{self.root}"
+        _, out = self.run_engine("recipe", "add", "--", loc, str(src), self.meta(bytes=len(FAKE_MP4)))
+        self.assertTrue(out["added"])
+        clip = Path(out["row"]["location"]["path"].split(":", 1)[1])
+        self.assertTrue(clip.is_file() and clip.read_bytes() == FAKE_MP4)
+        self.assertTrue(str(clip).startswith(str(self.root / "clips")))
+        self.assertTrue(src.is_file(), "the download is the runner's: copied, never moved")
+        self.assertEqual([p.name for p in clip.parent.iterdir() if p.name.endswith(".part")], [], "no partial copy left")
+        # The same bytes again (a retried add, another job): the row it holds, nothing copied twice, the download kept.
+        again = self.job_input(job="job-download-2")
+        self.as_job(again)
+        _, dup = self.run_engine("recipe", "add", "--", loc, str(again), self.meta())
+        self.assertFalse(dup["added"])
+        self.assertEqual(dup["row"]["key"], out["row"]["key"])
+        self.assertEqual(dup["itemCount"], 1)
+        self.assertTrue(again.is_file())
+
+    def test_an_absolute_path_is_only_this_jobs_download_and_only_in_the_recipe_form(self):
+        loc = f"example-server:{self.root}"
+        src = self.job_input()
+        other = self.job_input(name="other.mp4", payload=FAKE_MP4 + b"o", job="job-download-9")
+        outside = self.root / "outside.mp4"
+        outside.write_bytes(FAKE_MP4)
+        link = src.parent / "link.mp4"
+        link.symlink_to(outside)
+        # No job folder named: no absolute path at all.
+        code, out = self.run_engine("recipe", "add", "--", loc, str(src), self.meta(), ok=False)
+        self.assertNotEqual(code, 0)
+        self.assertIn("SYNAP_JOB_DIR", out["error"])
+        self.as_job(src)
+        for bad in (str(outside), "/etc/passwd", str(link), str(other), str(src.parent / ".." / "in" / ".." / "in2" / src.name),
+                    str(src.parent.parent / "out" / src.name)):
+            code, out = self.run_engine("recipe", "add", "--", loc, bad, self.meta(), ok=False)
+            self.assertNotEqual(code, 0, bad)
+            self.assertIn("error", out, bad)
+        # The direct form keeps _incoming only: a download path is refused there.
+        code, out = self.run_engine("add", str(src), self.meta(), ok=False)
+        self.assertNotEqual(code, 0)
+        self.assertIn("relative to", out["error"])
+        self.assertTrue(outside.is_file() and src.is_file() and other.is_file())
+        self.assertFalse((self.root / "clips").exists(), "nothing was added")
+
     # ---- search
     def seed(self):
         self.drop("1.mp4", salt=b"1")

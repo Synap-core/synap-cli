@@ -224,9 +224,20 @@ public struct ToolConfig: Equatable {
     public var settings: RecorderSettings
     /// Where this Mac keeps its clips (the `storage` folder setting), `~` expanded.
     public var storage: String
-    /// The id of the library the clips are sent to (the `library` setting), or nil.
+    /// The id of the library the clips are sent to: the one the pod keeps at the
+    /// `storeOn` location (locations.json, backend#1680), else an older
+    /// manifest's `library` setting; nil when there is none yet.
     public var library: String?
     public var version: Int
+    /// Why there is no library when one was named but could not be used (a `libraryId` that is not a UUID).
+    public var libraryNote: String? = nil
+}
+
+/// `keepFreeGB` in GB, by the settings version: GB in version 1, a size in bytes from
+/// version 2 (decimal GB, as the pod's size units are). The CLI's `keepFreeGBOf`; both
+/// suites read Tests/RecorderCoreTests/keep-free.cases.json.
+public func keepFreeGB(_ value: Double, version: Int) -> Double {
+    version >= 2 ? value / 1e9 : value
 }
 
 /// The capability's key: `{tools}/<key>/` and the login item `live.synap.tool.<key>`.
@@ -250,9 +261,14 @@ extension RecorderSettings {
     ///
     /// values: apps [bundle id | "default-browser"], windowTitles [{app, title}]
     /// (narrows that app to its windows so titled), storage (folder), library
-    /// (a library id), mode (all | buffer), bufferMinutes, keepFreeGB, fps,
-    /// maxHeight.
-    public static func parseTool(_ data: Data, home: String) -> Result<ToolConfig, SettingsError> {
+    /// (a library id, an older manifest), mode (all | buffer), bufferMinutes,
+    /// keepFreeGB (GB up to 10,000; above, a size in bytes: a newer manifest
+    /// declares it a `size`), fps, maxHeight.
+    ///
+    /// `locations`: the runner's `locations.json` beside it, when there is one
+    /// (`{"storeOn": {computerId, path, libraryId, ...}}`): its `storeOn`
+    /// library wins over `library`. One that cannot be read is a FAILURE.
+    public static func parseTool(_ data: Data, home: String, locations: Data? = nil) -> Result<ToolConfig, SettingsError> {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return .failure(SettingsError("the capability's settings file is not a JSON object"))
         }
@@ -273,6 +289,7 @@ extension RecorderSettings {
                 throw SettingsError("the storage folder must be a full path (\(rawStorage))")
             }
             var library: String?
+            var libraryNote: String?
             if let l = values["library"], !(l is NSNull) {
                 guard let id = l as? String else { throw SettingsError("library must be a library id") }
                 let trimmed = id.trimmingCharacters(in: .whitespaces)
@@ -288,7 +305,29 @@ extension RecorderSettings {
                 s.mode = mode
             }
             if let x = try number(values["bufferMinutes"], "bufferMinutes", 1...1440) { s.bufferMinutes = x }
-            if let x = try number(values["keepFreeGB"], "keepFreeGB", 0...10_000) { s.minFreeGB = x }
+            if let raw = try number(values["keepFreeGB"], "keepFreeGB", 0...1e16) {
+                let gb = keepFreeGB(raw, version: v.intValue)
+                guard gb <= 10_000 else { throw SettingsError("keepFreeGB must be at most 10000 GB") }
+                s.minFreeGB = gb
+            }
+            if let locations {
+                guard let all = (try? JSONSerialization.jsonObject(with: locations)) as? [String: Any] else {
+                    throw SettingsError("the capability's locations file is not a JSON object")
+                }
+                if let raw = all["storeOn"], !(raw is NSNull) {
+                    guard let loc = raw as? [String: Any], loc["computerId"] is String, loc["path"] is String else {
+                        throw SettingsError("the location storeOn is not {computerId, path, ...}")
+                    }
+                    library = nil
+                    if let id = loc["libraryId"] as? String, !id.isEmpty {
+                        if id.range(of: uuidPattern, options: .regularExpression) != nil {
+                            library = id.lowercased()
+                        } else {
+                            libraryNote = "the location's library id is not a UUID (\(id.prefix(60))): ignored"
+                        }
+                    }
+                }
+            }
             if let x = try number(values["fps"], "fps", 1...60) { s.fps = Int(x) }
             if let x = try number(values["maxHeight"], "maxHeight", 240...4320) { s.maxHeight = Int(x) }
             var titles: [(app: String, title: String)] = []
@@ -316,7 +355,9 @@ extension RecorderSettings {
                 }
                 s.apps = rules
             }
-            return .success(ToolConfig(settings: s, storage: storage, library: library, version: v.intValue))
+            var config = ToolConfig(settings: s, storage: storage, library: library, version: v.intValue)
+            config.libraryNote = libraryNote
+            return .success(config)
         } catch let error as SettingsError {
             return .failure(error)
         } catch {
@@ -338,6 +379,8 @@ public struct RecorderConditions: Equatable {
     public var noApps = false
     /// Only for a capability install: its settings name no library to send to.
     public var noLibrary = false
+    /// Why, when the recorder can say more than "none chosen" (a library id it ignored).
+    public var noLibraryReason: String?
     public var diskProblem: String?
     public var userPaused = false
     /// Not blocking: a browser chosen both whole and only for some windows (nothing recorded in it, `resolveRule`).
@@ -358,7 +401,7 @@ public func toolState(_ c: RecorderConditions) -> (state: ToolState, reason: Str
         return (.stopped, "Screen Recording not allowed: System Settings › Privacy & Security › Screen Recording, turn Synap Recorder on, then reopen it")
     }
     if c.noApps { return (.stopped, "no app chosen to record: choose apps in this tool's settings in Synap") }
-    if c.noLibrary { return (.stopped, "no destination library: choose one in this tool's settings in Synap") }
+    if c.noLibrary { return (.stopped, "no destination library: " + (c.noLibraryReason ?? "choose one in this tool's settings in Synap")) }
     if let p = c.diskProblem { return (.stopped, p) }
     if c.userPaused { return (.paused, "paused by you (menu or ⌃⌥⌘P)") }
     // Recording, with what the person should still know.
@@ -467,11 +510,20 @@ public func toolStateJSON(state: ToolState, reason: String?, since: Date) -> Dat
 public struct AppChoice: Equatable {
     public var value: String
     public var label: String
-    public init(value: String, label: String) {
+    /// A small picture of the app, `data:image/png;base64,…` (the contract's app icon), or nil.
+    public var icon: String?
+    public init(value: String, label: String, icon: String? = nil) {
         self.value = value
         self.label = label
+        self.icon = icon
     }
 }
+
+/// The runner sends at most 64 KB of a recipe's answer (`HOST_VERB_STDOUT_CAP`):
+/// a cut answer is no answer. The list stays under this, icons included.
+public let appChoicesBudget = 60_000
+/// The contract's longest icon (`SETTING_ICON_MAX`).
+public let appIconMax = 16_384
 
 /// The `list-apps` answer: the default browser first, then each installed
 /// app once (by bundle id), by name. A value the settings would refuse
@@ -490,7 +542,32 @@ public func appChoices(_ found: [(bundleId: String, name: String)]) -> [AppChoic
     return [AppChoice(value: "default-browser", label: "Your default browser")] + apps.filter { $0.value != "default-browser" }
 }
 
-public func appChoicesJSON(_ choices: [AppChoice]) -> Data {
-    let list = choices.map { ["value": $0.value, "label": $0.label] }
-    return (try? JSONSerialization.data(withJSONObject: list, options: [.sortedKeys])) ?? Data("[]".utf8)
+/// The list as the `list-apps` recipe prints it. Every app is listed; icons are
+/// added in the list's order while the whole stays within `budget` bytes (an
+/// app past it is listed without one), and only a valid small picture is sent.
+public func appChoicesJSON(_ choices: [AppChoice], budget: Int = appChoicesBudget) -> Data {
+    // Slashes unescaped: base64 is full of "/", and an escaped one would cost two bytes the estimate does not see.
+    let encode: ([[String: String]]) -> Data = { list in
+        (try? JSONSerialization.data(withJSONObject: list, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("[]".utf8)
+    }
+    var list = choices.map { ["value": $0.value, "label": $0.label] }
+    var size = encode(list).count
+    var withIcon: [Int] = []
+    for (i, c) in choices.enumerated() {
+        guard let icon = c.icon, icon.utf8.count <= appIconMax,
+              icon.hasPrefix("data:image/png;base64,") || icon.hasPrefix("data:image/jpeg;base64,") else { continue }
+        // `,"icon":"<icon>"`: base64 needs no other escaping.
+        let cost = icon.utf8.count + 10
+        if size + cost > budget { continue }
+        list[i]["icon"] = icon
+        withIcon.append(i)
+        size += cost
+    }
+    var out = encode(list)
+    // Never over the cap: if the estimate was short, the last icons go first, never the apps.
+    while out.count > budget, let last = withIcon.popLast() {
+        list[last]["icon"] = nil
+        out = encode(list)
+    }
+    return out
 }
