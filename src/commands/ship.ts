@@ -50,6 +50,7 @@ import {
   prHoldRef,
   prOutputKey,
   queueCommand,
+  recordedOpenPrs,
   redLines,
   redactUrl,
   redsAreMains,
@@ -173,16 +174,27 @@ export async function runShip(o: ShipOptions, d: ShipDeps): Promise<number> {
       throw new Stop(SHIP_EXIT.PROBLEM, `${what}: gh answered no JSON (${firstLine(out)})`);
     }
   };
+  // `--` ends ssh's options: a --host that starts with "-" is a host, never an option.
   const ssh = (cmd: string, timeoutMs = 90_000) =>
-    d.run("ssh", ["-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, cmd], timeoutMs);
+    d.run("ssh", ["-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "--", host, cmd], timeoutMs);
+  /** One read of the status; a failed or garbled read is retried (3 tries, 5 s then 15 s apart), then INFRA. */
   const readStatus = async (): Promise<DevboxStatus> => {
-    const r = await ssh("python3 ~/wt/devbox-status.py --json");
-    if (r.code !== 0) throw new Stop(SHIP_EXIT.INFRA, `could not read the devbox status (ssh ${host}): ${firstLine(r.stderr || r.stdout)}`);
-    try {
-      return JSON.parse(r.stdout) as DevboxStatus;
-    } catch {
-      throw new Stop(SHIP_EXIT.INFRA, "the devbox status is not JSON: no verdict read, nothing decided");
+    let why = "";
+    for (const [i, wait] of [0, 5_000, 15_000].entries()) {
+      if (wait) await d.sleep(wait);
+      const r = await ssh("python3 ~/wt/devbox-status.py --json");
+      if (r.code === 0) {
+        try {
+          return JSON.parse(r.stdout) as DevboxStatus;
+        } catch {
+          why = "the devbox status is not JSON";
+          continue;
+        }
+      }
+      why = `ssh ${host}: ${firstLine(r.stderr || r.stdout)}`;
+      if (i < 2) say("gate", `the devbox status did not answer (${why}): trying again`);
     }
+    throw new Stop(SHIP_EXIT.INFRA, `could not read the devbox status after 3 tries (${why}): no verdict read, nothing decided`);
   };
 
   try {
@@ -201,7 +213,8 @@ export async function runShip(o: ShipOptions, d: ShipDeps): Promise<number> {
     const branch = br.stdout.trim();
     const bad = branchRefusal(branch, repo.landing);
     if (bad) throw new Stop(SHIP_EXIT.REFUSED, `refused: ${bad}`);
-    const dirty = (await git(["status", "--porcelain"], "could not read the tree")).split("\n").filter(Boolean);
+    // Tracked changes only: a shared tree always holds stray untracked files, and ship ships HEAD, never the tree.
+    const dirty = (await git(["status", "--porcelain", "--untracked-files=no"], "could not read the tree")).split("\n").filter(Boolean);
     if (dirty.length) {
       throw new Stop(SHIP_EXIT.REFUSED, `refused: the tree has ${dirty.length} uncommitted change(s): commit them first (ship ships a commit, never the tree)`);
     }
@@ -209,11 +222,19 @@ export async function runShip(o: ShipOptions, d: ShipDeps): Promise<number> {
     let sha = await git(["rev-parse", "HEAD"], "could not read HEAD");
     const trailerOf = async (rev: string) =>
       (await git(["log", "-1", "--format=%(trailers:key=Pod-Session,valueonly,separator=%x2C)", rev], "could not read a trailer")).split(",")[0].trim();
-    const headTrailer = await trailerOf("HEAD");
+    // The Pod-Session trailer is a private repo's link to its session: the
+    // devbox auto-revert of a red commit on main reaches the session through
+    // it (rule devbox-gates). A public repo's change reaches its session
+    // through the PR body's `Pod session:` line, so there the session is
+    // --session, else the bound one, and trailers are not read.
+    const trailered = repo.cls === "private";
+    const headTrailer = trailered ? await trailerOf("HEAD") : "";
     const session = o.session || headTrailer || d.boundSession() || "";
-    if (!session) throw new Stop(SHIP_EXIT.REFUSED, "refused: no pod session: pass --session <id>, or work in a bound session (a Pod-Session trailer on HEAD names it too)");
+    if (!session) {
+      throw new Stop(SHIP_EXIT.REFUSED, `refused: no pod session: pass --session <id>, or work in a bound session${trailered ? " (a Pod-Session trailer on HEAD names it too)" : ""}`);
+    }
     if (!UUID_RE.test(session)) throw new Stop(SHIP_EXIT.REFUSED, `refused: pod session "${session}" is not a uuid`);
-    if (headTrailer && headTrailer !== session) {
+    if (trailered && headTrailer && headTrailer !== session) {
       throw new Stop(SHIP_EXIT.REFUSED, `refused: HEAD's Pod-Session is ${headTrailer} but this run names ${session}: one change, one session`);
     }
     for (const w of [...(o.test ?? []), ...(o.negRef ? [o.negRef] : [])]) {
@@ -223,27 +244,55 @@ export async function runShip(o: ShipOptions, d: ShipDeps): Promise<number> {
 
     let pr: OpenPr | null = null;
     if (repo.cls === "public") {
-      const open = await ghJson<OpenPr[]>(
-        ["pr", "list", "-R", slug, "--head", branch, "--state", "open", "--json", "number,url,isDraft,baseRefName,title"],
-        `could not read the open PRs of ${branch}`
+      const all = await ghJson<Array<OpenPr & { state?: string; headRefOid?: string }>>(
+        ["pr", "list", "-R", slug, "--head", branch, "--state", "all", "--json", "number,url,isDraft,baseRefName,title,state,headRefOid"],
+        `could not read the PRs of ${branch}`
       );
-      pr = open?.[0] ?? null;
+      pr = (all ?? []).find((p) => p.state === "OPEN") ?? null;
+      // A re-run after the PR settled: that sha already shipped, or was turned down.
+      const settled = pr ? undefined : (all ?? []).find((p) => p.headRefOid === sha && (p.state === "MERGED" || p.state === "CLOSED"));
+      if (settled?.state === "MERGED") {
+        say("pr", `#${settled.number} already merged ${branch}@${sha.slice(0, 8)}: nothing to ship (${settled.url})`);
+        return SHIP_EXIT.OK;
+      }
+      if (settled?.state === "CLOSED") {
+        throw new Stop(SHIP_EXIT.REFUSED, `refused: #${settled.number} was closed unmerged at ${branch}@${sha.slice(0, 8)}: reopen it, or commit the change it needs first (${settled.url})`);
+      }
       if (!pr) {
         const ofSession = await ghJson<Array<{ number: number; headRefName?: string }>>(
           ["pr", "list", "-R", slug, "--state", "open", "--search", `"Pod session: ${session}" in:body`, "--json", "number,headRefName"],
           `could not read the open PRs of session ${session.slice(0, 8)}`
         );
+        const others = (ofSession ?? []).filter((p) => p.headRefName !== branch);
+        // GitHub's body search lags a new PR by up to a minute: the PRs the
+        // session recorded on the pod (not yet met) count too.
+        try {
+          const row = await d.pod.getSession(session);
+          for (const n of recordedOpenPrs(((row.outcomes ?? {}) as { outcomes?: SessionOutcome[] }).outcomes ?? [], repo.name)) {
+            if (!others.some((p) => p.number === n)) others.push({ number: n, headRefName: "recorded on the session" });
+          }
+        } catch (e) {
+          say("refuse", `session ${session.slice(0, 8)} unread (${firstLine(String((e as Error)?.message ?? e), 120)}): one PR per session checked by GitHub search only`);
+        }
         const flags = prBody({ summary: "", session, gateLines: [], dependsOn: o.dependsOn, split: o.split });
-        const second = secondPrRefusal((ofSession ?? []).filter((p) => p.headRefName !== branch), flags, session);
+        const second = secondPrRefusal(others, flags, session);
         if (second) throw new Stop(SHIP_EXIT.REFUSED, `refused: ${second}`);
       }
     }
     say("refuse", `none · ${repo.name} (${repo.cls}) · ${branch}@${sha.slice(0, 8)} · session ${session.slice(0, 8)}${pr ? ` · PR #${pr.number} ${pr.isDraft ? "draft" : "ready"}` : ""}`);
 
+    const lr = await d.run("git", ["ls-remote", "origin", `refs/heads/${branch}`]);
+    if (lr.code !== 0) throw new Stop(SHIP_EXIT.PROBLEM, `could not read origin's ${branch}: ${firstLine(lr.stderr)}`);
+    const remoteSha = (lr.stdout.split("\t")[0] ?? "").trim();
+    // HEAD before any base follow: origin's branch may be rewritten only when
+    // every commit it holds is in this history (else a peer's commit is lost).
+    const preRebaseHead = sha;
+    const remoteInPre = !remoteSha || (await gitOk(["merge-base", "--is-ancestor", remoteSha, preRebaseHead]));
+
     // ── 2. base ────────────────────────────────────────────────────────
     let base = `origin/${repo.landing}`;
     let baseBranch = repo.landing;
-    let rewrote = false;
+    let followed = false;
     let rangeBase = base;
     const stackBase = o.base ?? (pr?.baseRefName && pr.baseRefName !== repo.landing ? pr.baseRefName : undefined);
     if (stackBase && stackBase !== repo.landing) {
@@ -259,11 +308,18 @@ export async function runShip(o: ShipOptions, d: ShipDeps): Promise<number> {
         if (!(await gitOk(["cat-file", "-e", `${bp.headRefOid}^{commit}`]))) {
           throw new Stop(SHIP_EXIT.PROBLEM, `base ${stackBase} (#${bp.number}) merged, but its tip ${bp.headRefOid.slice(0, 8)} is not in this clone: git fetch origin refs/pull/${bp.number}/head`);
         }
-        const onto = (await gitOk(["merge-base", "--is-ancestor", bp.headRefOid, "HEAD"]))
-          ? bp.headRefOid
-          : await git(["merge-base", "HEAD", bp.headRefOid], "could not find where this branch left its base");
-        rangeBase = onto;
-        if (dry) {
+        // Only a branch that still holds the base's tip has its commits to drop;
+        // a re-run after the follow holds main instead and rebases nothing.
+        const holdsTip = await gitOk(["merge-base", "--is-ancestor", bp.headRefOid, "HEAD"]);
+        const onto = bp.headRefOid;
+        if (holdsTip && !remoteInPre) {
+          throw new Stop(SHIP_EXIT.REFUSED, `refused: origin/${branch} (${remoteSha.slice(0, 8)}) holds commits this clone lacks: following the merged base would push over them. git fetch origin ${branch} and merge it, then ship again`);
+        }
+        if (holdsTip) followed = true;
+        if (!holdsTip) {
+          say("base", `${stackBase} (#${bp.number}) was merged and this branch no longer holds its tip: already followed, nothing to rebase`);
+        } else if (dry) {
+          rangeBase = onto;
           would("base", `run git rebase --onto ${base} ${onto.slice(0, 8)} (base ${stackBase} #${bp.number} was merged)`);
         } else {
           const r = await d.run("git", ["rebase", "--onto", base, onto]);
@@ -272,8 +328,6 @@ export async function runShip(o: ShipOptions, d: ShipDeps): Promise<number> {
             throw new Stop(SHIP_EXIT.PROBLEM, `following merged base ${stackBase} (#${bp.number}) conflicts; the rebase was aborted, nothing changed. Resolve by hand: git rebase --onto ${base} ${onto.slice(0, 8)}`);
           }
           sha = await git(["rev-parse", "HEAD"], "could not read HEAD");
-          rewrote = true;
-          rangeBase = base;
           say("base", `followed: ${stackBase} (#${bp.number}) was merged; rebased onto ${base}, now ${sha.slice(0, 8)}`);
         }
         if (pr && pr.baseRefName !== repo.landing) {
@@ -303,36 +357,38 @@ export async function runShip(o: ShipOptions, d: ShipDeps): Promise<number> {
 
     const commits = (await git(["rev-list", `${rangeBase}..HEAD`], "could not list the commits")).split("\n").filter(Boolean);
     if (!commits.length) throw new Stop(SHIP_EXIT.REFUSED, `refused: nothing to ship: HEAD has no commit beyond ${rangeBase}`);
-    const trailers = await git(["log", "--format=%H%x1f%(trailers:key=Pod-Session,valueonly,separator=%x2C)%x1e", `${rangeBase}..HEAD`], "could not read the trailers");
-    const missing = trailers
-      .split("\x1e")
-      .map((l) => l.trim())
-      .filter(Boolean)
-      .filter((l) => !(l.split("\x1f")[1] ?? "").trim())
-      .map((l) => l.slice(0, 8));
-    if (missing.length) {
-      throw new Stop(SHIP_EXIT.REFUSED, `refused: ${missing.length} of ${commits.length} commit(s) lack a Pod-Session trailer (${missing.slice(0, 3).join(", ")}): git rebase -x 'git commit --amend --no-edit --trailer "Pod-Session: ${session}"' ${rangeBase}`);
+    if (trailered) {
+      const trailers = await git(["log", "--format=%H%x1f%(trailers:key=Pod-Session,valueonly,separator=%x2C)%x1e", `${rangeBase}..HEAD`], "could not read the trailers");
+      const missing = trailers
+        .split("\x1e")
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .filter((l) => !(l.split("\x1f")[1] ?? "").trim())
+        .map((l) => l.slice(0, 8));
+      if (missing.length) {
+        throw new Stop(SHIP_EXIT.REFUSED, `refused: ${missing.length} of ${commits.length} commit(s) lack a Pod-Session trailer (${missing.slice(0, 3).join(", ")}): git rebase -x 'git commit --amend --no-edit --trailer "Pod-Session: ${session}"' ${rangeBase}`);
+      }
     }
     const changed = (await git(["diff", "-z", "--name-only", "--diff-filter=d", `${rangeBase}...HEAD`], "could not list the changed files"))
       .split("\0")
       .filter(Boolean);
 
     // ── 3. push ────────────────────────────────────────────────────────
-    const lr = await d.run("git", ["ls-remote", "origin", `refs/heads/${branch}`]);
-    if (lr.code !== 0) throw new Stop(SHIP_EXIT.PROBLEM, `could not read origin's ${branch}: ${firstLine(lr.stderr)}`);
-    const remoteSha = (lr.stdout.split("\t")[0] ?? "").trim();
     const fetchUrl = await git(["remote", "get-url", "origin"], "could not read origin's URL");
     const pushUrl = await git(["remote", "get-url", "--push", "origin"], "could not read origin's push URL");
     if (fetchUrl !== pushUrl) {
       throw new Stop(SHIP_EXIT.REFUSED, `refused: origin pushes to ${redactUrl(pushUrl)} but reads from ${redactUrl(fetchUrl)}: ship pushes only where it reads`);
     }
+    let pushedNow = false;
     if (remoteSha && remoteSha === sha) {
       say("push", `none: origin already has ${branch}@${sha.slice(0, 8)}`);
     } else {
       let lease = "";
-      if (remoteSha && !(await gitOk(["merge-base", "--is-ancestor", remoteSha, "HEAD"]))) {
-        // Only ship's own base follow rewrites the branch, pinned to the sha it read.
-        if (rewrote || (dry && rangeBase !== base)) lease = remoteSha;
+      // A dry-run did not rebase: the follow it prints rewrites the branch all the same.
+      if (remoteSha && ((dry && followed) || !(await gitOk(["merge-base", "--is-ancestor", remoteSha, "HEAD"])))) {
+        // Only ship's own base follow rewrites the branch, and only over commits
+        // the pre-rebase HEAD held, pinned to the sha it read.
+        if (followed && remoteInPre) lease = remoteSha;
         else throw new Stop(SHIP_EXIT.REFUSED, `refused: origin/${branch} (${remoteSha.slice(0, 8)}) is not in HEAD's history: never --force; merge it in, or use a new branch`);
       }
       if (pr && !pr.isDraft) say("push", `PR #${pr.number} is ready: this push starts its CI (push a finished slice once)`);
@@ -341,6 +397,7 @@ export async function runShip(o: ShipOptions, d: ShipDeps): Promise<number> {
       else {
         const r = await d.run("git", args, 180_000);
         if (r.code !== 0) throw new Stop(SHIP_EXIT.PROBLEM, `git push failed: ${firstLine(r.stderr || r.stdout)}`);
+        pushedNow = true;
         say("push", `pushed ${branch}@${sha.slice(0, 8)}${lease ? ` (the base follow rewrote it; lease on ${lease.slice(0, 8)})` : ""}`);
       }
     }
@@ -414,20 +471,35 @@ export async function runShip(o: ShipOptions, d: ShipDeps): Promise<number> {
       if (o.draft) say("ready", `#${num} stays a draft (--draft)`);
       else if (!gateGreen) say("ready", `#${num} stays a draft: the gate is not green`);
       else {
-        const deadline = d.now() + gateTimeoutMs;
+        const started = d.now();
+        const deadline = started + gateTimeoutMs;
         let told = false;
         for (;;) {
-          const v = await ghJson<{ statusCheckRollup?: Array<{ status?: string; state?: string; name?: string }> }>(
-            ["pr", "view", String(num), "-R", slug, "--json", "statusCheckRollup"],
+          const v = await ghJson<{ headRefOid?: string; statusCheckRollup?: Array<{ status?: string; state?: string; name?: string }> }>(
+            ["pr", "view", String(num), "-R", slug, "--json", "headRefOid,statusCheckRollup"],
             `could not read PR #${num}'s checks`
           );
-          const running = (v?.statusCheckRollup ?? []).filter((c) => PENDING_CHECK.has(String(c.status ?? c.state ?? "").toUpperCase()));
-          if (!running.length) break;
+          const runs = await ghJson<Array<{ status?: string }>>(
+            ["run", "list", "-R", slug, "--commit", sha, "--json", "status", "--limit", "50"],
+            `could not read the runs of ${sha.slice(0, 8)}`
+          );
+          // GitHub shows a push late: until the PR's head is this sha, its rollup
+          // is the OLD head's; until a run exists for a sha ship just pushed, the
+          // draft's run may not have started (up to 5 min).
+          const why =
+            v?.headRefOid !== sha
+              ? `GitHub still shows head ${String(v?.headRefOid ?? "?").slice(0, 8)}, not ${sha.slice(0, 8)}`
+              : (runs ?? []).some((r) => r.status !== "completed") || (v?.statusCheckRollup ?? []).some((c) => PENDING_CHECK.has(String(c.status ?? c.state ?? "").toUpperCase()))
+                ? "the draft's run of this head is still going"
+                : pushedNow && !(runs ?? []).length && d.now() - started < 5 * 60_000
+                  ? "the draft's run of this head has not started yet"
+                  : "";
+          if (!why) break;
           if (dry) {
-            say("ready", `would wait for the draft's run (${running.length} check(s) running): marking ready now would cancel it`);
+            say("ready", `would wait (${why}): marking ready now would cancel it`);
             break;
           }
-          if (!told) say("ready", `waiting for the draft's run to finish (${running.length} check(s)): marking ready now would cancel it`);
+          if (!told) say("ready", `waiting before ready (${why}): marking ready now would cancel it`);
           told = true;
           if (d.now() > deadline) throw new Stop(SHIP_EXIT.WAITING, `#${num}'s draft run is still going: run synap ship again to mark it ready`);
           await d.sleep(pollMs);
@@ -477,7 +549,13 @@ export async function runShip(o: ShipOptions, d: ShipDeps): Promise<number> {
       return SHIP_EXIT.OK;
     }
     const status = typeof row.status === "string" ? row.status : undefined;
-    if (status && status !== "active" && status !== "paused") {
+    if (status === "paused") {
+      // A paused session already waits on something (this PR, or another
+      // thing): a second pause would overwrite that hold.
+      say("hold", `none: session ${session.slice(0, 8)} is already paused; its hold is left as it is`);
+      return SHIP_EXIT.OK;
+    }
+    if (status && status !== "active") {
       say("hold", `none: session ${session.slice(0, 8)} is ${status}`);
       return SHIP_EXIT.OK;
     }
@@ -527,7 +605,18 @@ export async function runShip(o: ShipOptions, d: ShipDeps): Promise<number> {
     const waits: Array<{ job: GateJob; name: string; ours: boolean }> = [];
     const runs = new Map<string, DevboxRun>();
     for (const job of jobs) {
-      const f = findJob(st, job, dir, sha);
+      // With --neg-ref the light job is ours: a run or job of someone else may
+      // carry no NEG_REF (or another), so it cannot prove the control.
+      const needNeg = !!o.negRef && job.neg;
+      let f = findJob(st, job, dir, sha);
+      if (needNeg && f.kind === "live" && f.name !== job.name) f = { kind: "none" };
+      if (needNeg && f.kind === "done") {
+        const negDone = f.run.name === job.name ? negRunOf(st, job.name, o.negRef as string, f.run.started) : null;
+        if (!negDone) {
+          say("gate", `${f.run.name} answered ${dir}@${s8} with no negative control at ${o.negRef}: queued again with it`);
+          f = { kind: "none" };
+        }
+      }
       if (f.kind === "live") {
         say("gate", `joins ${f.name}, already ${f.position ? `queued (position ${f.position})` : "running"} at ${dir}@${s8}`);
         waits.push({ job, name: f.name, ours: f.name === job.name });
@@ -605,15 +694,15 @@ export async function runShip(o: ShipOptions, d: ShipDeps): Promise<number> {
     if (o.negRef && lightJob) {
       const pos = runs.get(lightJob.name) as DevboxRun;
       const queuedByUs = waits.some((w) => w.job === lightJob && w.ours);
-      let neg = negRunOf(st, lightJob.name, pos.started);
+      let neg = negRunOf(st, lightJob.name, o.negRef, pos.started);
       while (!neg && queuedByUs) {
         if (d.now() > deadline) throw new Stop(SHIP_EXIT.WAITING, `the negative control ${lightJob.name}-neg is still running: run synap ship again`);
         await d.sleep(pollMs);
         st = await readStatus();
-        neg = negRunOf(st, lightJob.name, pos.started);
+        neg = negRunOf(st, lightJob.name, o.negRef, pos.started);
       }
       if (!neg) {
-        say("gate", `negative control: none ran with ${pos.name} (an earlier run answered it): not proven by this run`);
+        throw new Stop(SHIP_EXIT.WAITING, `no negative control at ${o.negRef} ran with ${pos.name}: not proven, so no PR. Run synap ship again (it queues the job with NEG_REF)`);
       } else {
         const v = verdictOf(neg);
         const line = `negative control ${neg.name} at ${o.negRef}: ${v === "red" ? "RED (good)" : v === "green" ? "GREEN" : String(neg.status).toUpperCase()}${v === "red" ? ` · ${redLines(neg).slice(0, 2).join("; ")}` : ""}`;

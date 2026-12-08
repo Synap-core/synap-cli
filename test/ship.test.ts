@@ -13,6 +13,7 @@ const SHA = "a".repeat(40);
 const SHA2 = "c".repeat(40);
 const TIP = "d".repeat(40);
 const URL = "https://github.com/Synap-core/backend/pull/1700";
+const PRIVATE = "https://github.com/Synap-core/app-bases.git";
 
 type Status = Record<string, unknown>;
 const empty: Status = { running: [], queued: { light: [], heavy: [] }, recent: [] };
@@ -48,13 +49,23 @@ interface World {
   commitTrailer: string;
   remoteSha: string;
   pushUrl?: string;
+  /** Remote shas not in HEAD's history (an is-ancestor of them against "HEAD" fails). */
   notAncestor: string[];
+  /** Remote shas holding commits this clone lacks (not in any local history). */
+  foreign: string[];
   openPr: Record<string, unknown> | null;
+  /** Settled PRs of this branch (MERGED / CLOSED), beside the open one. */
+  branchPrs: Array<Record<string, unknown>>;
   sessionPrs: Array<{ number: number; headRefName: string }>;
   basePrs: Array<Record<string, unknown>>;
   changed: string[];
   statuses: Status[];
-  checks: Array<Array<Record<string, unknown>>>;
+  /** `gh pr view` answers in turn: the head GitHub shows (default: HEAD) and its rollup. */
+  views: Array<{ head?: string; rollup: Array<Record<string, unknown>> }>;
+  /** `gh run list --commit` answers in turn. */
+  runLists: Array<Array<{ status: string }>>;
+  /** Indexes of the status reads that fail (ssh exit 255). */
+  statusFails: number[];
   bound?: string;
   env: Record<string, string | undefined>;
   session: { status: string; outcomes: { status: string; outcomes: Array<Record<string, unknown>> } };
@@ -71,12 +82,17 @@ function makeWorld(over: Partial<World> = {}): World {
     commitTrailer: SESSION,
     remoteSha: "",
     notAncestor: [],
+    foreign: [],
     openPr: null,
+    branchPrs: [],
     sessionPrs: [],
     basePrs: [],
     changed: ["packages/api/src/x.ts", "packages/api/src/x.test.ts"],
     statuses: [empty, liveJob("ship-it", ["be-file", "packages/api/src/x.test.ts"]), doneRun("ship-it", "green")],
-    checks: [[]],
+    views: [{ rollup: [] }],
+    runLists: [[{ status: "completed" }]],
+    statusFails: [],
+    bound: SESSION,
     env: {},
     session: { status: "active", outcomes: { status: "ok", outcomes: [] } },
     podRefusesSettles: false,
@@ -90,7 +106,8 @@ function harness(w: World) {
   const podWrites: Array<{ kind: string; body: unknown }> = [];
   let sha = SHA;
   let statusI = 0;
-  let checksI = 0;
+  let viewI = 0;
+  let runI = 0;
   const ok = (stdout = ""): RunResult => ({ code: 0, stdout, stderr: "" });
   const fail = (stderr = "fail"): RunResult => ({ code: 1, stdout: "", stderr });
 
@@ -99,11 +116,14 @@ function harness(w: World) {
     if (s === "rev-parse --show-toplevel") return ok("/x");
     if (s === "config --get remote.origin.url") return ok(w.remote);
     if (a[0] === "symbolic-ref") return w.branch ? ok(w.branch) : fail("");
-    if (s === "status --porcelain") return ok(w.dirty);
+    if (s === "status --porcelain --untracked-files=no") return ok(w.dirty.split("\n").filter((l) => !l.startsWith("??")).join("\n"));
     if (a[0] === "fetch") return ok();
     if (s === "rev-parse HEAD") return ok(sha);
     if (a[0] === "log" && a[1] === "-1") return ok(w.headTrailer);
-    if (a[0] === "merge-base" && a[1] === "--is-ancestor") return w.notAncestor.includes(a[2]) ? fail("") : ok();
+    if (a[0] === "merge-base" && a[1] === "--is-ancestor") {
+      if (w.foreign.includes(a[2])) return fail("");
+      return w.notAncestor.includes(a[2]) && a[3] === "HEAD" ? fail("") : ok();
+    }
     if (a[0] === "merge-base") return ok(TIP);
     if (a[0] === "rev-list" && a[1] === "--count") return ok("3");
     if (a[0] === "rev-list") return ok("c1\nc2");
@@ -124,16 +144,27 @@ function harness(w: World) {
   };
   const gh = (a: string[]): RunResult => {
     if (a[0] === "pr" && a[1] === "list" && a.includes("--search")) return ok(JSON.stringify(w.sessionPrs));
-    if (a[0] === "pr" && a[1] === "list" && a.includes("all")) return ok(JSON.stringify(w.basePrs));
-    if (a[0] === "pr" && a[1] === "list") return ok(JSON.stringify(w.openPr ? [w.openPr] : []));
+    if (a[0] === "pr" && a[1] === "list" && a[a.indexOf("--head") + 1] === w.branch) {
+      return ok(JSON.stringify([...(w.openPr ? [{ state: "OPEN", ...w.openPr }] : []), ...w.branchPrs]));
+    }
+    if (a[0] === "pr" && a[1] === "list") return ok(JSON.stringify(w.basePrs));
     if (a[0] === "pr" && a[1] === "create") return ok(`${URL}\n`);
-    if (a[0] === "pr" && a[1] === "view") return ok(JSON.stringify({ statusCheckRollup: w.checks[Math.min(checksI++, w.checks.length - 1)] }));
+    if (a[0] === "pr" && a[1] === "view") {
+      const v = w.views[Math.min(viewI++, w.views.length - 1)];
+      return ok(JSON.stringify({ headRefOid: v.head ?? sha, statusCheckRollup: v.rollup }));
+    }
+    if (a[0] === "run" && a[1] === "list") return ok(JSON.stringify(w.runLists[Math.min(runI++, w.runLists.length - 1)]));
     if (a[0] === "pr" && (a[1] === "ready" || a[1] === "edit")) return ok();
     throw new Error(`unexpected gh ${a.join(" ")}`);
   };
   const ssh = (a: string[]): RunResult => {
     const cmd = a[a.length - 1];
-    if (cmd.includes("devbox-status.py")) return ok(JSON.stringify(w.statuses[Math.min(statusI++, w.statuses.length - 1)]));
+    if (cmd.includes("devbox-status.py")) {
+      const i = statusI++;
+      if (w.statusFails.includes(i)) return { code: 255, stdout: "", stderr: "ssh: connect to host devbox: Connection timed out" };
+      const k = i - w.statusFails.filter((f) => f < i).length;
+      return ok(JSON.stringify(w.statuses[Math.min(k, w.statuses.length - 1)]));
+    }
     if (cmd.includes("gate.sh")) return ok();
     throw new Error(`unexpected ssh ${cmd}`);
   };
@@ -194,10 +225,12 @@ describe("synap ship refuses, with the reason, and writes nothing", () => {
     ["a detached HEAD", { branch: null }, {}, /detached HEAD/],
     ["a branch that breaks <type>/<slug>", { branch: "lane-3" }, {}, /breaks <type>\/<slug>/],
     ["a negative-control branch", { branch: "negctl/feat/x" }, {}, /negative control/],
-    ["no pod session", { headTrailer: "", commitTrailer: SESSION }, {}, /no pod session/],
-    ["a session that is not a uuid", { headTrailer: "" }, { session: "nope" }, /not a uuid/],
-    ["a session other than HEAD's trailer", {}, { session: OTHER }, /one change, one session/],
-    ["a commit with no Pod-Session trailer", { commitTrailer: "" }, {}, /lack a Pod-Session trailer/],
+    ["no pod session", { headTrailer: "", bound: undefined }, {}, /no pod session/],
+    ["no pod session in a private repo either", { remote: PRIVATE, headTrailer: "", bound: undefined }, {}, /no pod session/],
+    ["a session that is not a uuid", {}, { session: "nope" }, /not a uuid/],
+    // The trailer rules hold in a PRIVATE repo only (the devbox auto-revert reaches the session through them).
+    ["a session other than HEAD's trailer (private repo)", { remote: PRIVATE }, { session: OTHER }, /one change, one session/],
+    ["a commit with no Pod-Session trailer (private repo)", { remote: PRIVATE, commitTrailer: "" }, {}, /lack a Pod-Session trailer/],
     ["--merge", {}, { merge: true }, /never merges/],
     ["--admin", {}, { admin: true }, /never merges/],
     ["--enqueue", {}, { enqueue: true }, /never enqueues/],
@@ -222,6 +255,22 @@ describe("synap ship refuses, with the reason, and writes nothing", () => {
 
   it("takes the bound session when HEAD names none", async () => {
     const r = await ship(makeWorld({ headTrailer: "", bound: SESSION }));
+    expect(r.code).toBe(SHIP_EXIT.OK);
+    expect(r.out).toContain(`session ${SESSION.slice(0, 8)}`);
+  });
+
+  it("a public repo reads no trailer: the session is --session, else the bound one, and goes in the PR body", async () => {
+    const r = await ship(makeWorld({ headTrailer: OTHER, commitTrailer: "", bound: SESSION }));
+    expect(r.code).toBe(SHIP_EXIT.OK);
+    expect(r.calls.some((c) => c.includes("trailers:key=Pod-Session"))).toBe(false);
+    expect(r.calls.find((c) => c.startsWith("gh pr create"))).toContain(`Pod session: ${SESSION}`);
+    const named = await ship(makeWorld({ headTrailer: "", commitTrailer: "", bound: SESSION }), { session: OTHER });
+    expect(named.code).toBe(SHIP_EXIT.OK);
+    expect(named.calls.find((c) => c.startsWith("gh pr create"))).toContain(`Pod session: ${OTHER}`);
+  });
+
+  it("a private repo takes HEAD's trailer when no session is named or bound", async () => {
+    const r = await ship(makeWorld({ remote: PRIVATE, bound: undefined, changed: ["README.md"], statuses: [{ running: [], queued: {}, recent: [{ name: "ship-it", repo: "synap-app", ref: SHA, status: "green", gates: [{ id: "app-touched", status: "green" }] }] }] }));
     expect(r.code).toBe(SHIP_EXIT.OK);
     expect(r.out).toContain(`session ${SESSION.slice(0, 8)}`);
   });
@@ -369,7 +418,7 @@ describe("synap ship runs its steps in order", () => {
       makeWorld({
         openPr: { number: 1700, url: URL, isDraft: true, baseRefName: "main", title: "feat(x): ship it" },
         remoteSha: SHA,
-        checks: [[{ name: "Release gate", status: "IN_PROGRESS" }], [{ name: "Release gate", status: "COMPLETED" }]],
+        views: [{ rollup: [{ name: "Release gate", status: "IN_PROGRESS" }] }, { rollup: [{ name: "Release gate", status: "COMPLETED" }] }],
       })
     );
     expect(r.code).toBe(SHIP_EXIT.OK);
@@ -476,8 +525,146 @@ describe("synap ship --dry-run", () => {
   });
 
   it("still refuses what it would refuse for real", async () => {
-    const r = await ship(makeWorld({ dirty: "?? new.ts" }), { dryRun: true });
+    const r = await ship(makeWorld({ dirty: " M src/x.ts" }), { dryRun: true });
     expect(r.code).toBe(SHIP_EXIT.REFUSED);
+    expect(r.writes).toEqual([]);
+  });
+});
+
+describe("synap ship: the review round (#139)", () => {
+  const draft = { number: 1700, url: URL, isDraft: true, baseRefName: "main", title: "t" };
+  const followed = {
+    openPr: { ...draft, baseRefName: "feat/base" },
+    basePrs: [{ number: 1690, state: "MERGED", mergedAt: "2026-12-07T10:00:00Z", headRefOid: TIP }],
+  };
+
+  it("never follows a merged base over a peer's commits: origin holds what this clone lacks → refused, nothing rewritten", async () => {
+    const peer = "e".repeat(40);
+    const r = await ship(makeWorld({ ...followed, remoteSha: peer, foreign: [peer] }));
+    expect(r.code).toBe(SHIP_EXIT.REFUSED);
+    expect(r.out).toMatch(/holds commits this clone lacks/);
+    expect(r.writes).toEqual([]);
+  });
+
+  it("a re-run after the base was followed rebases nothing", async () => {
+    const r = await ship(makeWorld({ ...followed, notAncestor: [TIP], remoteSha: SHA }));
+    expect(r.code).toBe(SHIP_EXIT.OK);
+    expect(r.calls.some((c) => c.startsWith("git rebase"))).toBe(false);
+    expect(r.calls.some((c) => c.startsWith("git push"))).toBe(false);
+    expect(r.out).toMatch(/already followed, nothing to rebase/);
+  });
+
+  it("after its own push, waits until GitHub shows THIS head and its draft run ended before ready", async () => {
+    const r = await ship(
+      makeWorld({
+        openPr: draft,
+        views: [{ head: "9".repeat(40), rollup: [{ name: "Release gate", status: "COMPLETED" }] }, { rollup: [] }, { rollup: [] }],
+        runLists: [[], [{ status: "in_progress" }], [{ status: "completed" }]],
+      })
+    );
+    expect(r.code).toBe(SHIP_EXIT.OK);
+    const views = r.calls.map((c, i) => (c.startsWith("gh pr view") ? i : -1)).filter((i) => i >= 0);
+    expect(views).toHaveLength(3);
+    expect(idx(r.calls, /^gh pr ready 1700/)).toBeGreaterThan(views[2]);
+    expect(r.out).toMatch(/GitHub still shows head 99999999/);
+  });
+
+  it("after its own push, waits for the draft run of this head to exist", async () => {
+    const r = await ship(makeWorld({ openPr: draft, runLists: [[], [{ status: "completed" }]] }));
+    expect(r.code).toBe(SHIP_EXIT.OK);
+    expect(r.out).toMatch(/has not started yet/);
+    expect(r.calls.filter((c) => c.startsWith("gh run list"))).toHaveLength(2);
+  });
+
+  const NEG = "negctl/feat/ship-it";
+  it("a cached run with no negative control is queued again with NEG_REF, never opened as proven", async () => {
+    const r = await ship(makeWorld({ statuses: [doneRun("ship-it", "green"), doneRun("ship-it", "green", [negRun("ship-it", "red")])] }), { negRef: NEG });
+    expect(r.code).toBe(SHIP_EXIT.OK);
+    expect(r.calls.find((c) => c.startsWith("ssh") && c.includes("gate.sh"))).toContain(`NEG_REF='${NEG}'`);
+    expect(r.out).toMatch(/no negative control at negctl\/feat\/ship-it: queued again with it/);
+
+    const never = await ship(makeWorld({ statuses: [doneRun("ship-it", "green")] }), { negRef: NEG, gateTimeoutMs: 5000 });
+    expect(never.code).toBe(SHIP_EXIT.WAITING);
+    expect(never.calls.some((c) => c.startsWith("gh pr create"))).toBe(false);
+  });
+
+  it("a job of someone else is not joined when the negative control must ride it", async () => {
+    const r = await ship(
+      makeWorld({ statuses: [liveJob("someone-else", ["be-file", "packages/api/src/x.test.ts"]), doneRun("ship-it", "green", [negRun("ship-it", "red")])] }),
+      { negRef: NEG }
+    );
+    expect(r.code).toBe(SHIP_EXIT.OK);
+    expect(r.calls.find((c) => c.startsWith("ssh") && c.includes("gate.sh"))).toContain("'ship-it'");
+  });
+
+  it("a stale -neg run is not this run's control: another ref, another positive, or older than the positive", async () => {
+    const stale = [
+      { ...negRun("ship-it", "red"), ref: "negctl/other" },
+      { ...negRun("ship-it", "red"), negative_of: "other" },
+      { ...negRun("ship-it", "red"), started: "2026-12-08T03:00:00Z" },
+    ];
+    for (const n of stale) {
+      const r = await ship(makeWorld({ statuses: [empty, doneRun("ship-it", "green", [n])] }), { negRef: NEG, gateTimeoutMs: 5000 });
+      expect(r.code).toBe(SHIP_EXIT.WAITING);
+      expect(r.calls.some((c) => c.startsWith("gh pr create"))).toBe(false);
+    }
+  });
+
+  it("a re-run after the PR merged says so and stops: no gate, no new PR", async () => {
+    const r = await ship(makeWorld({ remoteSha: SHA, branchPrs: [{ number: 1700, url: URL, state: "MERGED", headRefOid: SHA }] }));
+    expect(r.code).toBe(SHIP_EXIT.OK);
+    expect(r.out).toMatch(/#1700 already merged/);
+    expect(r.writes).toEqual([]);
+    expect(r.calls.some((c) => c.includes("devbox-status"))).toBe(false);
+  });
+
+  it("a re-run after the PR was closed unmerged is refused: no gate, no new PR", async () => {
+    const r = await ship(makeWorld({ remoteSha: SHA, branchPrs: [{ number: 1700, url: URL, state: "CLOSED", headRefOid: SHA }] }));
+    expect(r.code).toBe(SHIP_EXIT.REFUSED);
+    expect(r.out).toMatch(/#1700 was closed unmerged/);
+    expect(r.writes).toEqual([]);
+  });
+
+  it("a merged PR of an older head does not stop new work on the branch", async () => {
+    const r = await ship(makeWorld({ branchPrs: [{ number: 1600, url: URL, state: "MERGED", headRefOid: "1".repeat(40) }] }));
+    expect(r.code).toBe(SHIP_EXIT.OK);
+    expect(r.calls.some((c) => c.startsWith("gh pr create"))).toBe(true);
+  });
+
+  it("never overwrites a hold: a paused session is left as it is", async () => {
+    const w = makeWorld();
+    w.session.status = "paused";
+    const r = await ship(w);
+    expect(r.code).toBe(SHIP_EXIT.OK);
+    expect(r.podWrites.some((p) => (p.body as { hold?: unknown }).hold)).toBe(false);
+    expect(r.out).toMatch(/already paused; its hold is left as it is/);
+  });
+
+  it("untracked files do not make the tree dirty", async () => {
+    const r = await ship(makeWorld({ dirty: "?? stray.log\n?? .scratch/" }));
+    expect(r.code).toBe(SHIP_EXIT.OK);
+  });
+
+  it("one failed status read while waiting is retried, not INFRA", async () => {
+    const r = await ship(makeWorld({ statusFails: [1] }));
+    expect(r.code).toBe(SHIP_EXIT.OK);
+    expect(r.out).toMatch(/did not answer .*trying again/);
+    const dead = await ship(makeWorld({ statusFails: [1, 2, 3] }));
+    expect(dead.code).toBe(SHIP_EXIT.INFRA);
+  });
+
+  it("ends ssh's options before the host", async () => {
+    const r = await ship(makeWorld(), { host: "-oProxyCommand=x" });
+    const q = r.calls.find((c) => c.startsWith("ssh")) ?? "";
+    expect(q).toContain(" -- -oProxyCommand=x ");
+  });
+
+  it("a PR the session recorded on the pod counts as its open PR (GitHub search lags)", async () => {
+    const w = makeWorld();
+    w.session.outcomes.outcomes = [{ key: "pr-backend-1650", kind: "pull_request", met: false, ref: { url: "https://github.com/Synap-core/backend/pull/1650" } }];
+    const r = await ship(w);
+    expect(r.code).toBe(SHIP_EXIT.REFUSED);
+    expect(r.out).toMatch(/#1650 \(recorded on the session\)/);
     expect(r.writes).toEqual([]);
   });
 });

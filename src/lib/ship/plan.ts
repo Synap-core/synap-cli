@@ -336,15 +336,23 @@ export function runOf(d: DevboxStatus, name: string, dir: string, sha: string): 
   return { live, run };
 }
 
-/** The negative control of `name` (`<name>-neg`), started at or after its positive run. */
-export function negRunOf(d: DevboxStatus, name: string, since: string | null | undefined): DevboxRun | null {
+/**
+ * The negative control of the run `name`: a finished run the devbox marks as
+ * that run's control (`negative_of`), at THIS negative ref, started no earlier
+ * than the positive run it rides. A `<name>-neg` of another ref, of another
+ * positive, or older than the positive is not this run's control.
+ */
+export function negRunOf(d: DevboxStatus, name: string, negRef: string, since: string | null | undefined): DevboxRun | null {
   const t0 = since ? Date.parse(since) : NaN;
   return (
     (d.recent ?? []).find(
       (x) =>
-        x.name === `${name}-neg` &&
+        x.negative_of === name &&
+        x.ref === negRef &&
         isFinished(x) &&
-        (!Number.isFinite(t0) || !x.started || Date.parse(x.started) >= t0 - 60_000)
+        Number.isFinite(t0) &&
+        !!x.started &&
+        Date.parse(x.started) >= t0
     ) ?? null
   );
 }
@@ -465,6 +473,26 @@ export function prOutputKey(outcomes: SessionOutcome[], repo: string, n: number,
   );
   if (declared?.key) return { key: declared.key, declared: true };
   return { key: `pr-${repo}-${n}`, declared: false };
+}
+
+/**
+ * The PRs of `repo` the session recorded and that are not met yet (open, as
+ * far as the pod knows): the second-PR check reads them beside GitHub's body
+ * search, which lags a new PR.
+ */
+export function recordedOpenPrs(outcomes: SessionOutcome[], repo: string): number[] {
+  const of = (url: string): number | null => {
+    const m = url.match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)$/i);
+    return m && m[1].toLowerCase() === SHIP_OWNER.toLowerCase() && m[2].toLowerCase() === repo.toLowerCase() ? Number(m[3]) : null;
+  };
+  return [
+    ...new Set(
+      outcomes
+        .filter((o) => !o.met && o.kind !== "fact")
+        .map((o) => of(o.ref?.url ?? ""))
+        .filter((n): n is number => n !== null)
+    ),
+  ];
 }
 
 /** The dev fact a hold on this PR waits on (the pod lowercases the repo). */
