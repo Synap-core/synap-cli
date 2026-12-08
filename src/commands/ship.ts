@@ -432,8 +432,10 @@ export async function runShip(o: ShipOptions, d: ShipDeps): Promise<number> {
           if (d.now() > deadline) throw new Stop(SHIP_EXIT.WAITING, `#${num}'s draft run is still going: run synap ship again to mark it ready`);
           await d.sleep(pollMs);
         }
-        if (dry) would("ready", `run gh pr ready ${num}`);
-        else {
+        if (dry) {
+          would("ready", `run gh pr ready ${num}`);
+          isDraft = false; // the steps below read as after it
+        } else {
           await gh(["pr", "ready", String(num), "-R", slug], `could not mark #${num} ready`);
           say("ready", `marked #${num} ready (the gate is green)`);
           isDraft = false;

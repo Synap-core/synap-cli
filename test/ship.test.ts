@@ -457,6 +457,8 @@ describe("synap ship --dry-run", () => {
     expect(r.out).toMatch(/would run git rebase --onto origin\/main dddddddd/);
     expect(r.out).toMatch(/would run gh pr edit 1700 --base main/);
     expect(r.out).toMatch(/would run git push -q --force-with-lease=/);
+    expect(r.out).toMatch(/would run gh pr ready 1700/);
+    expect(r.out).toMatch(/would hold session e7ddc5a3 until pr:synap-core\/backend#1700 settles/);
   });
 
   it("an unreadable session is said, not a stop, and still writes nothing", async () => {
