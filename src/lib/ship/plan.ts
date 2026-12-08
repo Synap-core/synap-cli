@@ -81,7 +81,9 @@ export function forbiddenAsk(
   env: Record<string, string | undefined>
 ): string | null {
   if (flags.force) return "--force: ship never rewrites a branch by force";
-  if (flags.merge || flags.admin) return "--merge: ship never merges; a backend PR lands through the merge queue (the merge bot enqueues a ready, green PR)";
+  if (flags.merge || flags.admin) {
+    return `${flags.merge ? "--merge" : "--admin"}: ship never merges; a backend PR lands through the merge queue (the merge bot enqueues a ready, green PR)`;
+  }
   if (flags.enqueue) return "--enqueue: ship never enqueues; the merge bot does it once the PR is ready and green";
   if (flags.noVerify) return "--no-verify: the pre-push hook runs; SYNAP_HOOK_SKIP=1 is the deliberate bypass";
   if (env.HUSKY === "0") return "HUSKY=0 is set: the pre-push hook must run (unset it; SYNAP_HOOK_SKIP=1 is the deliberate bypass)";
@@ -119,7 +121,6 @@ export interface GatePlan {
 }
 
 const TEST_RE = /\.(test|spec)\.(ts|tsx|js|jsx|mjs|mts|cts)$/;
-const HEAVY = new Set(["be-types", "be-jobs-tsc", "be-touched"]);
 
 export const isTestPath = (p: string): boolean => TEST_RE.test(p);
 
@@ -202,7 +203,6 @@ export function planGates(
   // be-types makes a job heavy: split it so the light gates run beside it.
   if (light.length) jobs.push({ name, specs: light, neg: true });
   if (heavy.length) jobs.push({ name: `${name}-h`, specs: heavy, neg: false });
-  for (const s of light) if (HEAVY.has(s.gate)) notes.push(`${s.gate} makes ${name} a heavy job`);
   return { jobs, notes };
 }
 
@@ -295,10 +295,13 @@ export function liveCovers(job: GateJob, x: DevboxLive): boolean {
 
 /**
  * A finished run covers the plan when each planned gate is answered by one of
- * its gate lines. Its test paths are not in the status (only ids), so a run at
- * the same full sha is trusted for them (as ship.zsh did).
+ * its gate lines. Its test paths are not in the status (only ids): a gate id
+ * says `be-file` ran, not WHICH files. So when the plan names paths, only a
+ * run of this job's own name is trusted for them; another job at the same sha
+ * with the same gates may have tested other files.
  */
 export function runCovers(job: GateJob, r: DevboxRun): boolean {
+  if (job.specs.some((s) => s.args.some((a) => a.includes("/"))) && r.name !== job.name) return false;
   const ids = (r.gates ?? []).filter((g) => g.status !== "skipped" && typeof g.id === "string").map((g) => g.id as string);
   return job.specs.every((s) => ids.some((id) => answers(s, id)));
 }
@@ -455,22 +458,29 @@ export interface SessionOutcome {
   ref?: { url?: string } | null;
 }
 
+/** A per-PR key (`pr-backend-1700`), as rule work-units and ship's fallback write it: never a playbook's slot. */
+const PER_PR_KEY_RE = /^pr-[a-z0-9._-]+-\d+$/;
+
+/** A PR output the session's playbook declared (`pull-request`, or a slug of its label), filled or not. */
+const isDeclaredPrSlot = (o: SessionOutcome): boolean =>
+  !!o.key &&
+  o.kind !== "fact" &&
+  !PER_PR_KEY_RE.test(o.key) &&
+  (o.kind === "pull_request" || o.key === "pull-request" || o.key.startsWith("pull-request-"));
+
 /**
- * The output key the PR is recorded under: the PR output the session's
- * playbook declared, when the session carries one (finding 8f0ad192: Ship a
- * change's is NOT `pull-request`; it is a slug of its label), the one already
- * holding this PR's url, else `pr-<repo>-<n>` (rule work-units).
+ * The output key the PR is recorded under, and whether it is the PR output
+ * the session's playbook declared (finding 8f0ad192: Ship a change's is NOT
+ * `pull-request`; it is a slug of its label). In order: the outcome already
+ * holding this PR's url; the declared slot while it holds no PR yet (a slot
+ * that holds another PR's url is that PR's, never reused); else
+ * `pr-<repo>-<n>` (rule work-units). Only a declared slot is completed when
+ * the PR opens; `pr-<repo>-<n>` is completed at the merge, never before.
  */
 export function prOutputKey(outcomes: SessionOutcome[], repo: string, n: number, url: string): { key: string; declared: boolean } {
   const mine = outcomes.find((o) => o.ref?.url === url && o.key);
-  if (mine?.key) return { key: mine.key, declared: true };
-  const declared = outcomes.find(
-    (o) =>
-      o.key &&
-      o.kind !== "fact" &&
-      !o.met &&
-      (o.kind === "pull_request" || o.key === "pull-request" || o.key.startsWith("pull-request-"))
-  );
+  if (mine?.key) return { key: mine.key, declared: isDeclaredPrSlot(mine) };
+  const declared = outcomes.find((o) => isDeclaredPrSlot(o) && !o.met && !o.ref?.url);
   if (declared?.key) return { key: declared.key, declared: true };
   return { key: `pr-${repo}-${n}`, declared: false };
 }

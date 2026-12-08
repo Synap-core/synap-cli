@@ -95,12 +95,21 @@ describe("a devbox run covers the plan", () => {
   const job = planGates(backend, ["packages/api/a.test.ts", "apps/pod-admin/x.test.ts"], [], "lane").jobs[0];
   const ids = ["be-file-api", "be-app-tsc-pod-admin", "be-app-file-pod-admin", "be-app-tripwires-pod-admin-pkg-api"];
   it("when each planned gate is answered by a gate line (be-app ids carry the app)", () => {
-    expect(runCovers(job, { gates: ids.map((id) => ({ id, status: "green" })) })).toBe(true);
-    expect(runCovers(job, { gates: ids.slice(0, 3).map((id) => ({ id, status: "green" })) })).toBe(false);
-    expect(runCovers(job, { gates: ids.map((id) => ({ id: id.replace("pod-admin", "other"), status: "green" })) })).toBe(false);
+    expect(runCovers(job, { name: "lane", gates: ids.map((id) => ({ id, status: "green" })) })).toBe(true);
+    expect(runCovers(job, { name: "lane", gates: ids.slice(0, 3).map((id) => ({ id, status: "green" })) })).toBe(false);
+    expect(runCovers(job, { name: "lane", gates: ids.map((id) => ({ id: id.replace("pod-admin", "other"), status: "green" })) })).toBe(false);
+  });
+  it("a run of another job name is not trusted for test paths: its gate ids do not say which files it ran", () => {
+    const run = { name: "someone-else", repo: "synap-backend", ref: SHA, status: "green", gates: ids.map((id) => ({ id, status: "green" })) };
+    expect(runCovers(job, run)).toBe(false);
+    expect(runCovers(job, { ...run, name: "lane" })).toBe(true);
+    expect(findJob({ recent: [run] }, job, "synap-backend", SHA).kind).toBe("none");
+    // A plan with no path (a typecheck of an app) is answered by any run at that sha.
+    const tsc = planGates(backend, ["apps/pod-admin/a.ts"], [], "lane").jobs[0];
+    expect(runCovers(tsc, { ...run, gates: [{ id: "be-app-tsc-pod-admin", status: "green" }, { id: "be-app-tripwires-pod-admin", status: "green" }] })).toBe(true);
   });
   it("only at the same repo and full sha", () => {
-    const run = { name: "x", repo: "synap-backend", ref: SHA, status: "green", gates: ids.map((id) => ({ id, status: "green" })) };
+    const run = { name: "lane", repo: "synap-backend", ref: SHA, status: "green", gates: ids.map((id) => ({ id, status: "green" })) };
     expect(findJob({ recent: [run] }, job, "synap-backend", SHA).kind).toBe("done");
     expect(findJob({ recent: [{ ...run, ref: "c".repeat(40) }] }, job, "synap-backend", SHA).kind).toBe("none");
     expect(findJob({ recent: [{ ...run, status: "infra" }] }, job, "synap-backend", SHA).kind).toBe("none");
@@ -126,6 +135,19 @@ describe("the PR", () => {
     );
     expect(prOutputKey([{ key: "pr-opened", kind: "fact" }], "backend", 9, url).key).toBe("pr-backend-9");
     expect(prOutputKey([{ key: "mine", ref: { url } }], "backend", 9, url).key).toBe("mine");
+  });
+
+  it("never takes a per-PR key or a slot that already holds another PR", () => {
+    const url = "https://github.com/Synap-core/synap-cli/pull/9";
+    const other = "https://github.com/Synap-core/backend/pull/1650";
+    // A hand- or ship-recorded pr-<repo>-<n>: another PR's, never the slot.
+    expect(prOutputKey([{ key: "pr-backend-1650", kind: "pull_request", ref: { url: other } }], "synap-cli", 9, url)).toEqual({ key: "pr-synap-cli-9", declared: false });
+    expect(prOutputKey([{ key: "pr-backend-1650", kind: "pull_request" }], "synap-cli", 9, url)).toEqual({ key: "pr-synap-cli-9", declared: false });
+    // The declared slot once it holds a PR (claimed, not yet met) is that PR's.
+    expect(prOutputKey([{ key: "pull-request", kind: "pull_request", met: false, ref: { url: other } }], "synap-cli", 9, url)).toEqual({ key: "pr-synap-cli-9", declared: false });
+    // A re-run: this PR's own outcome, declared only when it is the playbook's slot.
+    expect(prOutputKey([{ key: "pr-synap-cli-9", kind: "pull_request", ref: { url } }], "synap-cli", 9, url)).toEqual({ key: "pr-synap-cli-9", declared: false });
+    expect(prOutputKey([{ key: "pull-request", kind: "pull_request", met: true, ref: { url } }], "synap-cli", 9, url)).toEqual({ key: "pull-request", declared: true });
   });
 
   it("knows a pod that predates the settles hold", () => {
