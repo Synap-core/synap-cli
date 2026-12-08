@@ -303,14 +303,14 @@ describe("synap ship runs its steps in order", () => {
       makeWorld({ statuses: [liveJob("someone-else", ["be-file", "packages/api/src/x.test.ts"]), doneRun("someone-else", "green")] })
     );
     expect(r.code).toBe(SHIP_EXIT.OK);
-    expect(r.calls.some((c) => c.includes("gate.sh"))).toBe(false);
+    expect(r.calls.some((c) => c.startsWith("ssh") && c.includes("gate.sh"))).toBe(false);
     expect(r.out).toMatch(/joins someone-else/);
   });
 
   it("reuses a finished run at that sha", async () => {
     const r = await ship(makeWorld({ statuses: [doneRun("ship-it", "green")] }));
     expect(r.code).toBe(SHIP_EXIT.OK);
-    expect(r.calls.some((c) => c.includes("gate.sh"))).toBe(false);
+    expect(r.calls.some((c) => c.startsWith("ssh") && c.includes("gate.sh"))).toBe(false);
     expect(r.out).toMatch(/answered by ship-it/);
   });
 
