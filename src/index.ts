@@ -274,6 +274,41 @@ program
   });
 
 program
+  .command("ship")
+  .description("Ship this branch: refuse a wrong tree, follow a merged base, push once, gate the sha on the devbox, open the PR, mark it ready on green, record it and hold the session")
+  .option("--session <id>", "The pod session (default: HEAD's Pod-Session trailer, else the bound session)")
+  .option("--dry-run", "Read everything, write nothing: print each step it would take")
+  .option("--base <branch>", "The branch this one is stacked on (default: the open PR's base)")
+  .option("--neg-ref <ref>", "Negative control (a negctl/<branch> ref): rides the gate as NEG_REF and must go red")
+  .option("--test <path>", "Also gate this test file (repeatable): the tests that reference a changed symbol", collect, [])
+  .option("--name <job>", "Devbox job name (default: from the branch)")
+  .option("--title <text>", "PR title (default: the first commit's subject)")
+  .option("--body-file <file>", "PR summary (default: the commit list); the gate lines and Pod session are added")
+  .option("--depends-on <ref>", "Depends-On: line, e.g. backend#1697 (repeatable)", collect, [])
+  .option("--companion <ref>", "Companion: line, e.g. app-bases@<branch> (repeatable)", collect, [])
+  .option("--split <kind>", "Split: deploy-first | contract-first | revert-unit (a second PR of the session)")
+  .option("--draft", "Keep the PR a draft (a lane waiting for its lead's review)")
+  .option("--no-wait", "Queue the gate and exit 4; run ship again to read it (it joins the job)")
+  .option("--no-fetch", "Do not fetch origin first")
+  .option("--gate-timeout <minutes>", "Stop waiting for the gate after this many minutes: exit 4 (default 90)")
+  .option("--host <host>", "The devbox ssh host (default devbox)")
+  .addOption(new Option("--force", "refused: ship never force-pushes").hideHelp())
+  .addOption(new Option("--merge", "refused: ship never merges").hideHelp())
+  .addOption(new Option("--admin", "refused: ship never merges").hideHelp())
+  .addOption(new Option("--enqueue", "refused: the merge bot enqueues").hideHelp())
+  .addOption(new Option("--no-verify", "refused: the pre-push hook runs").hideHelp())
+  .addHelpText(
+    "after",
+    `
+Exit: 0 shipped (or the dry-run plan) · 1 a problem or a red gate · 2 refused · 3 INFRA (not a verdict) · 4 still waiting (run it again: it joins the job).
+Never: a merge, an enqueue, --force, a push to main, HUSKY=0. A private repo (no PR) ends at the gate and prints the land line.`
+  )
+  .action(async (opts) => {
+    const { shipCommand } = await import("./commands/ship.js");
+    await shipCommand(opts);
+  });
+
+program
   .command("update")
   .description("Show how to update the CLI")
   .action(async () => {

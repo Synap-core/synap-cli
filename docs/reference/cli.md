@@ -4,7 +4,7 @@
 
 Synap CLI — connect AI agents to your data pod
 
-264 commands. Hidden commands and hidden options are omitted here (5 hidden commands); `cli.json` lists them with `"hidden": true`.
+265 commands. Hidden commands and hidden options are omitted here (5 hidden commands); `cli.json` lists them with `"hidden": true`.
 
 Every command also accepts `-h, --help`.
 
@@ -25,6 +25,7 @@ Every command also accepts `-h, --help`.
 - [`synap versions`](#synap-versions) — Show LOCAL vs NPM vs CONTROL-PLANE vs POD version drift for workspace-templates, api-types, and capabilities
 - [`synap whoami`](#synap-whoami) — Show key owner vs EFFECTIVE user (+ isAgent), scopes/workspace, and flag env-vs-surface key divergence
 - [`synap wait`](#synap-wait) — Wait for a devbox job, a PR's checks or merge, or an Actions run; the status line shows the wait
+- [`synap ship`](#synap-ship) — Ship this branch: refuse a wrong tree, follow a merged base, push once, gate the sha on the devbox, open the PR, mark it ready on green, record it and hold the session
 - [`synap update`](#synap-update) — Show how to update the CLI
 - [`synap switch`](#synap-switch) — Switch active pod (interactive picker if no name given)
 - [`synap connections`](#synap-connections) — Show everything connected: which pod each agent points at, and which tools the pod has connected
@@ -543,6 +544,38 @@ Exit codes:
   1  failed (a red gate; a failed or cancelled check; closed unmerged; run failed)
   2  timeout (--timeout, default 4h)
   3  infra (devbox infra / died / refused / NOT-RUN), or the probe kept failing until the timeout
+```
+
+## `synap ship`
+
+```
+synap ship [options]
+```
+
+Ship this branch: refuse a wrong tree, follow a merged base, push once, gate the sha on the devbox, open the PR, mark it ready on green, record it and hold the session
+
+| Option | Description | Default |
+|---|---|---|
+| `--session <id>` | The pod session (default: HEAD's Pod-Session trailer, else the bound session) |  |
+| `--dry-run` | Read everything, write nothing: print each step it would take |  |
+| `--base <branch>` | The branch this one is stacked on (default: the open PR's base) |  |
+| `--neg-ref <ref>` | Negative control (a negctl/<branch> ref): rides the gate as NEG_REF and must go red |  |
+| `--test <path>` | Also gate this test file (repeatable): the tests that reference a changed symbol | `[]` |
+| `--name <job>` | Devbox job name (default: from the branch) |  |
+| `--title <text>` | PR title (default: the first commit's subject) |  |
+| `--body-file <file>` | PR summary (default: the commit list); the gate lines and Pod session are added |  |
+| `--depends-on <ref>` | Depends-On: line, e.g. backend#1697 (repeatable) | `[]` |
+| `--companion <ref>` | Companion: line, e.g. app-bases@<branch> (repeatable) | `[]` |
+| `--split <kind>` | Split: deploy-first \| contract-first \| revert-unit (a second PR of the session) |  |
+| `--draft` | Keep the PR a draft (a lane waiting for its lead's review) |  |
+| `--no-wait` | Queue the gate and exit 4; run ship again to read it (it joins the job) |  |
+| `--no-fetch` | Do not fetch origin first |  |
+| `--gate-timeout <minutes>` | Stop waiting for the gate after this many minutes: exit 4 (default 90) |  |
+| `--host <host>` | The devbox ssh host (default devbox) |  |
+
+```text
+Exit: 0 shipped (or the dry-run plan) · 1 a problem or a red gate · 2 refused · 3 INFRA (not a verdict) · 4 still waiting (run it again: it joins the job).
+Never: a merge, an enqueue, --force, a push to main, HUSKY=0. A private repo (no PR) ends at the gate and prints the land line.
 ```
 
 ## `synap update`
