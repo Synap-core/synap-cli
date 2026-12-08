@@ -59,6 +59,7 @@ interface World {
   env: Record<string, string | undefined>;
   session: { status: string; outcomes: { status: string; outcomes: Array<Record<string, unknown>> } };
   podRefusesSettles: boolean;
+  sessionUnreadable?: boolean;
 }
 
 function makeWorld(over: Partial<World> = {}): World {
@@ -144,7 +145,10 @@ function harness(w: World) {
       return cmd === "git" ? git(args) : cmd === "gh" ? gh(args) : ssh(args);
     },
     pod: {
-      getSession: async () => w.session as unknown as Record<string, unknown>,
+      getSession: async () => {
+        if (w.sessionUnreadable) throw new Error("Focus session x not found");
+        return w.session as unknown as Record<string, unknown>;
+      },
       patchSession: async (_id, body) => {
         const hold = (body as { hold?: { until?: { to?: string } } }).hold;
         if (hold && w.podRefusesSettles && hold.until?.to === "settles") {
@@ -453,6 +457,20 @@ describe("synap ship --dry-run", () => {
     expect(r.out).toMatch(/would run git rebase --onto origin\/main dddddddd/);
     expect(r.out).toMatch(/would run gh pr edit 1700 --base main/);
     expect(r.out).toMatch(/would run git push -q --force-with-lease=/);
+  });
+
+  it("an unreadable session is said, not a stop, and still writes nothing", async () => {
+    const r = await ship(
+      makeWorld({ openPr: { number: 1700, url: URL, isDraft: true, baseRefName: "main", title: "t" }, sessionUnreadable: true }),
+      { dryRun: true }
+    );
+    expect(r.code).toBe(SHIP_EXIT.OK);
+    expect(r.writes).toEqual([]);
+    expect(r.out).toMatch(/unread \(Focus session x not found\): a real run stops here/);
+    // …while the real run stops on it.
+    const real = await ship(makeWorld({ openPr: { number: 1700, url: URL, isDraft: true, baseRefName: "main", title: "t" }, sessionUnreadable: true }));
+    expect(real.code).toBe(SHIP_EXIT.PROBLEM);
+    expect(real.out).toMatch(/could not be read/);
   });
 
   it("still refuses what it would refuse for real", async () => {

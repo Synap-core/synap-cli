@@ -450,7 +450,10 @@ export async function runShip(o: ShipOptions, d: ShipDeps): Promise<number> {
     try {
       row = await d.pod.getSession(session);
     } catch (e) {
-      throw new Stop(SHIP_EXIT.PROBLEM, `PR #${num} is open, but session ${session.slice(0, 8)} could not be read (${firstLine(String((e as Error)?.message ?? e))}): record it by hand`);
+      if (dry) {
+        say("record", `session ${session.slice(0, 8)} unread (${firstLine(String((e as Error)?.message ?? e), 120)}): a real run stops here`);
+        row = {};
+      } else throw new Stop(SHIP_EXIT.PROBLEM, `PR #${num} is open, but session ${session.slice(0, 8)} could not be read (${firstLine(String((e as Error)?.message ?? e))}): record it by hand`);
     }
     const section = (row.outcomes ?? {}) as { status?: string; outcomes?: SessionOutcome[] };
     const { key, declared } = prOutputKey(section.outcomes ?? [], repo.name, num, url);
