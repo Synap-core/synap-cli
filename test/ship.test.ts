@@ -71,6 +71,8 @@ interface World {
   session: { status: string; outcomes: { status: string; outcomes: Array<Record<string, unknown>> } };
   podRefusesSettles: boolean;
   sessionUnreadable?: boolean;
+  /** The url `gh pr create` prints (default: backend#1700). */
+  prUrl?: string;
 }
 
 function makeWorld(over: Partial<World> = {}): World {
@@ -148,7 +150,7 @@ function harness(w: World) {
       return ok(JSON.stringify([...(w.openPr ? [{ state: "OPEN", ...w.openPr }] : []), ...w.branchPrs]));
     }
     if (a[0] === "pr" && a[1] === "list") return ok(JSON.stringify(w.basePrs));
-    if (a[0] === "pr" && a[1] === "create") return ok(`${URL}\n`);
+    if (a[0] === "pr" && a[1] === "create") return ok(`${w.prUrl ?? URL}\n`);
     if (a[0] === "pr" && a[1] === "view") {
       const v = w.views[Math.min(viewI++, w.views.length - 1)];
       return ok(JSON.stringify({ headRefOid: v.head ?? sha, statusCheckRollup: v.rollup }));
@@ -187,9 +189,17 @@ function harness(w: World) {
         }
         podWrites.push({ kind: "patch", body });
         calls.push("pod patch");
+        // The pod upserts outcomes by key: the session a later ship reads holds them.
+        const outs = w.session.outcomes.outcomes;
+        for (const o of (body as { outcomes?: Array<Record<string, unknown>> }).outcomes ?? []) {
+          const i = outs.findIndex((x) => x.key === o.key);
+          if (i >= 0) outs[i] = { ...outs[i], ...o };
+          else outs.push({ met: false, ...o });
+        }
         return { status: "updated" };
       },
       completeOutput: async (_id, key) => {
+        for (const o of w.session.outcomes.outcomes) if (o.key === key) o.met = true;
         podWrites.push({ kind: "complete", body: key });
         calls.push(`pod complete ${key}`);
         return { ok: true, result: "completed" };
@@ -232,7 +242,7 @@ describe("synap ship refuses, with the reason, and writes nothing", () => {
     ["a session other than HEAD's trailer (private repo)", { remote: PRIVATE }, { session: OTHER }, /one change, one session/],
     ["a commit with no Pod-Session trailer (private repo)", { remote: PRIVATE, commitTrailer: "" }, {}, /lack a Pod-Session trailer/],
     ["--merge", {}, { merge: true }, /never merges/],
-    ["--admin", {}, { admin: true }, /never merges/],
+    ["--admin", {}, { admin: true }, /refused: --admin: ship never merges/],
     ["--enqueue", {}, { enqueue: true }, /never enqueues/],
     ["--force", {}, { force: true }, /never rewrites a branch by force/],
     ["--no-verify", {}, { noVerify: true }, /pre-push hook runs/],
@@ -298,7 +308,6 @@ describe("synap ship runs its steps in order", () => {
       idx(c, /^ssh .*gate\.sh/),
       idx(c, /^gh pr create/),
       idx(c, /^pod patch/),
-      idx(c, /^pod complete/),
     ];
     expect(order.every((i) => i >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
@@ -315,10 +324,11 @@ describe("synap ship runs its steps in order", () => {
     expect(create).toContain(`Pod session: ${SESSION}`);
     expect(create).toContain("~/wt/gate.sh ship-it synap-backend");
     expect(create).toContain("OK ship-it synap-backend@aaaaaaaa");
-    // Record, then the hold that settles and wakes.
+    // Record (pr-<repo>-<n> is completed at the merge, never at the open: rule work-units), then the hold that settles and wakes.
     expect(r.podWrites[0].body).toEqual({ outcomes: [{ key: "pr-backend-1700", kind: "pull_request", label: "backend#1700 feat(x): ship it", ref: { url: URL } }] });
-    expect(r.podWrites[1]).toEqual({ kind: "complete", body: "pr-backend-1700" });
-    expect(r.podWrites[2].body).toMatchObject({
+    expect(r.podWrites.some((p) => p.kind === "complete")).toBe(false);
+    expect(r.out).toMatch(/pr-backend-1700 recorded; complete it once the PR is merged, never before/);
+    expect(r.podWrites[1].body).toMatchObject({
       status: "paused",
       expectedStatus: "active",
       hold: { until: { moves: "pr:synap-core/backend#1700", to: "settles" }, wake: true },
@@ -338,12 +348,13 @@ describe("synap ship runs its steps in order", () => {
     const r = await ship(w);
     expect(r.code).toBe(SHIP_EXIT.OK);
     expect(r.podWrites[1]).toEqual({ kind: "complete", body: "pull-request-outcome-pr-repo-number-ref-its-url" });
+    expect(r.podWrites.filter((p) => p.kind === "complete")).toHaveLength(1);
   });
 
   it("falls back to checks_failed when the pod does not take settles, and says so", async () => {
     const r = await ship(makeWorld({ podRefusesSettles: true }));
     expect(r.code).toBe(SHIP_EXIT.OK);
-    expect(r.podWrites[2].body).toMatchObject({ hold: { until: { to: "checks_failed" } } });
+    expect(r.podWrites[1].body).toMatchObject({ hold: { until: { to: "checks_failed" } } });
     expect(r.out).toMatch(/does not take "settles" yet/);
   });
 
@@ -666,5 +677,56 @@ describe("synap ship: the review round (#139)", () => {
     expect(r.code).toBe(SHIP_EXIT.REFUSED);
     expect(r.out).toMatch(/#1650 \(recorded on the session\)/);
     expect(r.writes).toEqual([]);
+  });
+});
+
+describe("synap ship: the second review round (#139 review)", () => {
+  const CLI = "git@github.com:Synap-core/synap-cli.git";
+  const CLI_URL = "https://github.com/Synap-core/synap-cli/pull/140";
+
+  it("two repos, one session: the backend PR keeps its outcome; the synap-cli PR gets its own, never the backend's key", async () => {
+    const w = makeWorld();
+    const be = await ship(w);
+    expect(be.code).toBe(SHIP_EXIT.OK);
+    const cli = await ship({ ...w, remote: CLI, changed: ["src/a.ts"], prUrl: CLI_URL });
+    expect(cli.code).toBe(SHIP_EXIT.OK);
+    expect(cli.podWrites[0].body).toMatchObject({ outcomes: [{ key: "pr-synap-cli-140", ref: { url: CLI_URL } }] });
+    const outs = w.session.outcomes.outcomes;
+    expect(outs.map((o) => o.key)).toEqual(["pr-backend-1700", "pr-synap-cli-140"]);
+    expect(outs[0].ref).toEqual({ url: URL });
+  });
+
+  it("a hand-recorded pr-<repo>-<n> of another repo is never taken as the PR slot", async () => {
+    const w = makeWorld({ remote: CLI, changed: ["src/a.ts"], prUrl: CLI_URL });
+    w.session.outcomes.outcomes = [{ key: "pr-backend-1650", kind: "pull_request", met: false, ref: { url: "https://github.com/Synap-core/backend/pull/1650" } }];
+    const r = await ship(w);
+    expect(r.code).toBe(SHIP_EXIT.OK);
+    expect(w.session.outcomes.outcomes.map((o) => [o.key, (o.ref as { url: string }).url])).toEqual([
+      ["pr-backend-1650", "https://github.com/Synap-core/backend/pull/1650"],
+      ["pr-synap-cli-140", CLI_URL],
+    ]);
+  });
+
+  it("a declared PR slot filled by one repo's PR is not reused by another repo's", async () => {
+    const w = makeWorld();
+    w.session.outcomes.outcomes = [{ key: "pull-request", kind: "pull_request", met: false }];
+    const be = await ship(w);
+    expect(be.podWrites.filter((p) => p.kind === "complete")).toEqual([{ kind: "complete", body: "pull-request" }]);
+    const cli = await ship({ ...w, remote: CLI, changed: ["src/a.ts"], prUrl: CLI_URL });
+    expect(cli.code).toBe(SHIP_EXIT.OK);
+    expect(cli.podWrites.some((p) => p.kind === "complete")).toBe(false);
+    expect(w.session.outcomes.outcomes.map((o) => [o.key, (o.ref as { url: string }).url])).toEqual([
+      ["pull-request", URL],
+      ["pr-synap-cli-140", CLI_URL],
+    ]);
+  });
+
+  it("a second ship of the same session in the same repo sees the PR the first one recorded (GitHub search lags)", async () => {
+    const w = makeWorld();
+    expect((await ship(w)).code).toBe(SHIP_EXIT.OK);
+    const second = await ship({ ...w, branch: "feat/second" });
+    expect(second.code).toBe(SHIP_EXIT.REFUSED);
+    expect(second.out).toMatch(/#1700 \(recorded on the session\)/);
+    expect(second.writes).toEqual([]);
   });
 });
