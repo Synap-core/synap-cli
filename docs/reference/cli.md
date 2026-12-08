@@ -25,7 +25,7 @@ Every command also accepts `-h, --help`.
 - [`synap versions`](#synap-versions) — Show LOCAL vs NPM vs CONTROL-PLANE vs POD version drift for workspace-templates, api-types, and capabilities
 - [`synap whoami`](#synap-whoami) — Show key owner vs EFFECTIVE user (+ isAgent), scopes/workspace, and flag env-vs-surface key divergence
 - [`synap wait`](#synap-wait) — Wait for a devbox job, a PR's checks or merge, or an Actions run; the status line shows the wait
-- [`synap ship`](#synap-ship) — Ship this branch: refuse a wrong tree, follow a merged base, push once, gate the sha on the devbox, open the PR, mark it ready on green, record it and hold the session
+- [`synap ship`](#synap-ship) — Ship this branch: refuse a wrong tree, follow a merged base, run pnpm preflight, push once, gate the sha on the devbox, open the PR, mark it ready on green, record it and hold the session
 - [`synap update`](#synap-update) — Show how to update the CLI
 - [`synap switch`](#synap-switch) — Switch active pod (interactive picker if no name given)
 - [`synap connections`](#synap-connections) — Show everything connected: which pod each agent points at, and which tools the pod has connected
@@ -552,7 +552,7 @@ Exit codes:
 synap ship [options]
 ```
 
-Ship this branch: refuse a wrong tree, follow a merged base, push once, gate the sha on the devbox, open the PR, mark it ready on green, record it and hold the session
+Ship this branch: refuse a wrong tree, follow a merged base, run pnpm preflight, push once, gate the sha on the devbox, open the PR, mark it ready on green, record it and hold the session
 
 | Option | Description | Default |
 |---|---|---|
