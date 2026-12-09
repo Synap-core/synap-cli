@@ -39,11 +39,13 @@ export function clientHeader(
 }
 
 /**
- * The worker's stamp, `synap-worker/<version>`: sent ONLY by `synap worker` on
- * its own orient poll. The pod records, per key, the last time a request
- * carried it (`servedAt`): proof that a process serves that agent, which a key
- * merely being used is not. Interactive commands and the MCP bridge never send
- * it, or every use of a key would read as "a worker runs".
+ * The worker's stamp, `synap-worker/<version>`: sent ONLY by `synap worker`, on
+ * its own orient poll and by the runs it launched (their MCP config and their end
+ * report), so the pod knows which program launched a runner. The pod records,
+ * per key, the last time a request carried it (`servedAt`): proof that a process
+ * serves that agent, which a key merely being used is not; never from a `once`
+ * request (`RUNNER_MODE_HEADER`). Interactive commands and the MCP bridge never
+ * send it, or every use of a key would read as "a worker runs".
  */
 export const RUNNER_HEADER = "X-Synap-Runner";
 

@@ -4,8 +4,10 @@
  * (a real child process speaking stream-json) and a stubbed pod MCP that
  * records every call with its headers.
  *
- *   - its orient poll, and ONLY that call, carries the served stamp
- *     (`X-Synap-Runner: synap-worker/<version>`, wave contract 3);
+ *   - its orient poll carries the served stamp (`X-Synap-Runner:
+ *     synap-worker/<version>`, wave contract 3), and so do its runs (their
+ *     config and their end report, wave W2: which program launched them);
+ *     no other call of the worker does;
  *   - each run's MCP config names its process and says `busy`; when the
  *     process exits, the worker's calls say `ended` for that process;
  *   - a run's verdict lands on its session (one room line, the one open
@@ -23,8 +25,10 @@ import {
   DEFAULT_RUN_TIMEOUT_MS,
   MAX_LIMIT_RESUMES,
   MAX_SETTLE_ATTEMPTS,
+  RUN_HEARTBEAT_MS,
   createWorker,
   deadRunSentence,
+  waitForRuns,
   noVerdictLine,
   type ExecFn,
   type RunRecord,
@@ -168,7 +172,7 @@ afterEach(() => {
 });
 
 describe("the served stamp rides on the orient poll only", () => {
-  it("orient carries X-Synap-Runner: synap-worker/<version>; no other call does", async () => {
+  it("orient carries X-Synap-Runner: synap-worker/<version>, and the run's own calls; no other call does", async () => {
     const pod = stubPod({ items: [{ id: A, goal: "g" }] });
     const w = mk("served1", pod.mcp);
     await w.tick();
@@ -177,11 +181,14 @@ describe("the served stamp rides on the orient poll only", () => {
     const orient = pod.calls.filter((c) => c.tool === "synap_orient");
     expect(orient).toHaveLength(1);
     expect(orient[0].headers["X-Synap-Runner"]).toBe(`synap-worker/${VERSION}`);
-    const others = pod.calls.filter((c) => c.tool !== "synap_orient");
+    // The run's end report names the program that launched it, as the run's own config does.
+    const ended = pod.calls.filter((c) => c.headers["X-Synap-Runner-State"] === "ended");
+    expect(ended.length).toBeGreaterThan(0);
+    for (const c of ended) expect(c.headers["X-Synap-Runner"]).toBe(`synap-worker/${VERSION}`);
+    expect(fakeRuns()[0].mcp.mcpServers["synap-worker"].headers["X-Synap-Runner"]).toBe(`synap-worker/${VERSION}`);
+    const others = pod.calls.filter((c) => c.tool !== "synap_orient" && !c.headers["X-Synap-Runner-State"]);
     expect(others.length).toBeGreaterThan(0);
     for (const c of others) expect(c.headers["X-Synap-Runner"]).toBeUndefined();
-    // …and a run never gets it either: its own config is not the worker's poll.
-    expect(fakeRuns()[0].mcp.mcpServers["synap-worker"].headers["X-Synap-Runner"]).toBeUndefined();
   });
 });
 
@@ -799,5 +806,51 @@ describe("a failed Claude run says why, in plain words (wave W2 item 2)", () => 
       0
     );
     expect(lines).toEqual(["Result: blocked — waiting on the person"]);
+  });
+});
+
+describe("a --once worker keeps its runs live while it waits for them (review of #144)", () => {
+  it("it beats on a timer, naming the run alive, as a once poll; it stops beating once the run ended", async () => {
+    vi.stubEnv("SYNAP_FAKE_HANG", "1");
+    const pod = stubPod({ items: [{ id: A, goal: "g" }] });
+    const w = createWorker(
+      { agent: "beat1", claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "work"), runTimeout: "1500ms", once: true },
+      { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} }
+    );
+    await w.tick(); // its one poll: launches the run
+    const polls = () => pod.calls.filter((c) => c.tool === "synap_orient");
+    expect(polls()).toHaveLength(1);
+    // What `synap worker --once` does after its tick (a heartbeat every 200 ms here, every minute for real).
+    await waitForRuns(w, { intervalMs: 30_000, heartbeatMs: 200, stopped: () => false });
+    const beats = polls().slice(1);
+    expect(beats.length).toBeGreaterThanOrEqual(3);
+    for (const b of beats) {
+      expect(b.headers).toMatchObject({
+        "X-Synap-Running": w.state.runs[A].process,
+        "X-Synap-Runner": `synap-worker/${VERSION}`,
+        "X-Synap-Runner-Mode": "once",
+      });
+    }
+    // The run ended: no beat is left running after the wait.
+    const after = polls().length;
+    await new Promise((r) => setTimeout(r, 600));
+    expect(polls()).toHaveLength(after);
+    expect(RUN_HEARTBEAT_MS).toBeLessThanOrEqual(60_000);
+  }, 15_000);
+
+  it("its run's config and its end report say `once` too, and the end report names the session", async () => {
+    const pod = stubPod({ items: [{ id: A, goal: "g" }] });
+    const w = createWorker(
+      { agent: "beat2", claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "work"), once: true },
+      { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} }
+    );
+    await w.tick();
+    await w.waitForChildren();
+    expect(fakeRuns()[0].mcp.mcpServers["synap-worker"].headers).toMatchObject({ "X-Synap-Runner-Mode": "once", "X-Synap-Session": A });
+    const ends = pod.calls.filter((c) => c.headers["X-Synap-Runner-State"] === "ended");
+    expect(ends.length).toBeGreaterThan(0);
+    for (const c of ends) {
+      expect(c.headers).toMatchObject({ "X-Synap-Session": A, "X-Synap-Runner": `synap-worker/${VERSION}`, "X-Synap-Runner-Mode": "once" });
+    }
   });
 });

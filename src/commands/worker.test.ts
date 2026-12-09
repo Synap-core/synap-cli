@@ -148,6 +148,7 @@ describe("the run's MCP server is pinned to the worker agent's own key", () => {
           headers: {
             Authorization: "Bearer synap_hub_k",
             "X-Synap-Client": expect.stringMatching(/^synap-worker\/\S+$/),
+            "X-Synap-Runner": expect.stringMatching(/^synap-worker\/\S+$/),
             "X-Synap-Model-Provider": "anthropic",
           },
         },
@@ -162,6 +163,7 @@ describe("the run's MCP server is pinned to the worker agent's own key", () => {
       Authorization: "Bearer k",
       "X-Synap-Client": expect.stringMatching(/^synap-worker\/\S+$/),
       "X-Synap-Conversation": `claude-code:${sid}`,
+      "X-Synap-Runner": expect.stringMatching(/^synap-worker\/\S+$/),
       "X-Synap-Model-Provider": "anthropic",
     });
   });
@@ -651,6 +653,7 @@ describe("a run's process and end, as the pod reads them", () => {
       "X-Synap-Conversation": `claude-code:${sid}`,
       "X-Synap-Process": "devbox:1:1792000000000",
       "X-Synap-Runner-State": "ended",
+      "X-Synap-Runner": expect.stringMatching(/^synap-worker\/\S+$/),
       "X-Synap-Model-Provider": "anthropic",
     });
     expect(runEndHeaders({ process: "devbox:1:1792000000000" })).toBeUndefined();
@@ -659,11 +662,26 @@ describe("a run's process and end, as the pod reads them", () => {
   it("the run's config names its focus session; its end says how it ended (exit, or the signal's name, and the verdict)", () => {
     const sid = "8c34a72b-b1c1-4c37-9c1f-02920b69ccb2";
     const focus = "aaaaaaaa-1111-4111-8111-111111111111";
-    const cfg = runMcpConfig("https://pod.example", "k", sid, "devbox:1:1792000000000", undefined, focus) as {
+    const cfg = runMcpConfig("https://pod.example", "k", sid, "devbox:1:1792000000000", undefined, { sessionId: focus }) as {
       mcpServers: Record<string, { headers: Record<string, string> }>;
     };
     expect(cfg.mcpServers[RUN_MCP_SERVER]!.headers["X-Synap-Session"]).toBe(focus);
     const ended = { claudeSessionId: sid, process: "devbox:1:1792000000000" };
+    // The end report names the session and the program that launched the run (the pod's `launched_by`),
+    // and a --once worker's says `once`, as its run's own config does.
+    expect(runEndHeaders({ ...ended, sessionId: focus })).toMatchObject({
+      "X-Synap-Session": focus,
+      "X-Synap-Runner": expect.stringMatching(/^synap-worker\/\S+$/),
+    });
+    expect(runEndHeaders(ended)).not.toHaveProperty("X-Synap-Runner-Mode");
+    expect(runEndHeaders(ended, "once")).toMatchObject({ "X-Synap-Runner-Mode": "once" });
+    const onceCfg = runMcpConfig("https://pod.example", "k", sid, "devbox:1:1792000000000", undefined, { sessionId: focus, mode: "once" }) as {
+      mcpServers: Record<string, { headers: Record<string, string> }>;
+    };
+    expect(onceCfg.mcpServers[RUN_MCP_SERVER]!.headers).toMatchObject({
+      "X-Synap-Runner": expect.stringMatching(/^synap-worker\/\S+$/),
+      "X-Synap-Runner-Mode": "once",
+    });
     expect(runEndHeaders({ ...ended, exit: "0", verdict: { status: "done" } })).toMatchObject({
       "X-Synap-Runner-State": "ended",
       "X-Synap-Run-Exit": "0",

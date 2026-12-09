@@ -442,8 +442,11 @@ export function runMcpConfig(
   processIdentity?: string,
   /** The model the run is known to use (a resume: what its first launch said), when known. */
   model?: string,
-  /** The focus session the run works (`X-Synap-Session`): the pod records the runner row on it. */
-  focusSessionId?: string
+  /**
+   * The focus session the run works (`X-Synap-Session`: the pod records the runner row on it),
+   * and how its worker runs (`once` for a `--once` worker), sent with the worker's runner stamp.
+   */
+  run: { sessionId?: string; mode?: "once" } = {}
 ): { mcpServers: Record<string, unknown> } {
   const conversation = claudeCodeConversation(claudeSessionId);
   return {
@@ -459,7 +462,9 @@ export function runMcpConfig(
           // wait for the person's answer included, as the bridge reports an interactive turn).
           // Its end is reported by the worker when the process exits (`runEndHeaders`).
           ...(conversation && processIdentity ? { [PROCESS_HEADER]: processIdentity, [RUNNER_STATE_HEADER]: "busy" } : {}),
-          ...(focusSessionId ? { [SESSION_HEADER]: focusSessionId } : {}),
+          ...(run.sessionId ? { [SESSION_HEADER]: run.sessionId } : {}),
+          // Which program launched it (the pod's `launched_by`); a `once` run never stamps the key served.
+          ...workerRunnerHeader(undefined, run.mode),
           // What the run runs on: the provider always (the subscription), the model once known.
           ...modelHeaders(model, WORKER_MODEL_PROVIDER),
         },
@@ -483,10 +488,18 @@ export function runProcessIdentity(launchedAtMs: number, hostname: string = os.h
  * conversation and process, state `ended`, so the pod ends that runner at once
  * rather than when its live window runs out, with how it ended when known: its
  * exit (`X-Synap-Run-Exit`, `runExit`) and its verdict's status
- * (`X-Synap-Run-Verdict`). None for a run that never named its conversation or process.
+ * (`X-Synap-Run-Verdict`). The run's focus session (`X-Synap-Session`) and the
+ * worker's runner stamp ride along, as in the run's own config, so a run that died
+ * before its first call can still be recorded. None for a run that never named its
+ * conversation or process.
  */
 export function runEndHeaders(
-  rec: Pick<RunRecord, "claudeSessionId" | "process" | "model"> & { exit?: string; verdict?: { status: VerdictStatus } }
+  rec: Pick<RunRecord, "claudeSessionId" | "process" | "model"> & {
+    sessionId?: string;
+    exit?: string;
+    verdict?: { status: VerdictStatus };
+  },
+  mode?: "once"
 ): Record<string, string> | undefined {
   const conversation = claudeCodeConversation(rec.claudeSessionId);
   if (!conversation || !rec.process) return undefined;
@@ -494,6 +507,8 @@ export function runEndHeaders(
     [CONVERSATION_HEADER]: conversation,
     [PROCESS_HEADER]: rec.process,
     [RUNNER_STATE_HEADER]: "ended",
+    ...(rec.sessionId ? { [SESSION_HEADER]: rec.sessionId } : {}),
+    ...workerRunnerHeader(undefined, mode),
     ...modelHeaders(rec.model, WORKER_MODEL_PROVIDER),
     ...(rec.exit ? { [RUN_EXIT_HEADER]: rec.exit } : {}),
     ...(rec.verdict ? { [RUN_VERDICT_HEADER]: rec.verdict.status } : {}),
@@ -1366,6 +1381,8 @@ export interface Worker {
   tick(): Promise<{ handed: number; launched: number }>;
   /** Re-read the background runs' state (design runs). */
   watch(): Promise<void>;
+  /** The poll that names the runs still alive (`X-Synap-Running`), its reply unread; nothing while none is. */
+  heartbeat(): Promise<void>;
   waitForChildren(): Promise<void>;
   backgroundRunning(): number;
   stop(): void;
@@ -1397,6 +1414,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   const runTimeoutLabel = opts.runTimeout ?? `${runTimeoutMs / 60_000}m`;
 
   const mcpServer = RUN_MCP_SERVER;
+  /** `once` for a `--once` worker: on its poll, its runs' config and their end report. */
+  const runnerMode = opts.once ? ("once" as const) : undefined;
 
   const allowed = (opts.allowedTools ? opts.allowedTools.split(",") : DEFAULT_ALLOWED_TOOLS)
     .map((t) => t.trim())
@@ -1534,7 +1553,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     const owed = rec.unsettled;
     if (!owed || settling.has(rec.sessionId)) return;
     settling.add(rec.sessionId);
-    const headers = runEndHeaders(owed);
+    const headers = runEndHeaders({ ...owed, sessionId: rec.sessionId }, runnerMode);
     const verdict = owed.verdict;
     try {
       const s = await deps.mcp.call("synap_get_session", { sessionId: rec.sessionId, detail: "lean" }, { headers });
@@ -1761,7 +1780,10 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     const mcpConfigPath = writeRunMcpConfig(
       stateDir(agent),
       // A resume runs the model its first launch said; a fresh run's is known once it starts.
-      runMcpConfig(deps.podUrl, deps.apiKey, runSessionId, processIdentity, resumeId ? prior?.model : undefined, item.id),
+      runMcpConfig(deps.podUrl, deps.apiKey, runSessionId, processIdentity, resumeId ? prior?.model : undefined, {
+        sessionId: item.id,
+        mode: runnerMode,
+      }),
       `mcp-${item.id}.json`
     );
     const prompt =
@@ -2129,6 +2151,26 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   /** The process identities of this worker's runs still alive: the poll names them (`X-Synap-Running`), their heartbeat. */
   const liveProcesses = () =>
     Object.values(state.runs).flatMap((r) => (r.status === "running" && r.process ? [r.process] : []));
+  const pollHeaders = () => ({ ...workerRunnerHeader(undefined, runnerMode), ...runningHeader(liveProcesses()) });
+  /**
+   * The poll alone, its reply unread: what keeps the runs still alive live on the pod
+   * while nothing else polls (`--once` waiting for its runs, `waitForRuns`). Nothing to
+   * say while no run is alive; never two at once; a failed one is said, the next one tries again.
+   */
+  let beating = false;
+  const heartbeat = async () => {
+    if (beating || !liveProcesses().length) return;
+    beating = true;
+    try {
+      const res = await deps.mcp.call("synap_orient", { only: "handedToYou" }, { headers: pollHeaders() });
+      if (res.isError) log(`heartbeat refused: ${res.text.slice(0, 160)}`);
+    } catch (err) {
+      // A reply too long for the cap still reached the pod, headers and all.
+      if (!(err instanceof McpReplyCappedError)) log(`heartbeat failed: ${(err as Error).message}`);
+    } finally {
+      beating = false;
+    }
+  };
   const readOrientRest =
     deps.readOrientRest ?? (async () => JSON.stringify(await hubGet("/orient", {}, { podUrl: deps.podUrl, apiKey: deps.apiKey })));
   /**
@@ -2144,7 +2186,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       const res = await deps.mcp.call(
         "synap_orient",
         { only: "handedToYou" },
-        { headers: { ...workerRunnerHeader(undefined, opts.once ? "once" : undefined), ...runningHeader(liveProcesses()) } }
+        { headers: pollHeaders() }
       );
       if (res.isError) throw new Error(`orient refused: ${res.text.slice(0, 200)}`);
       return res.text;
@@ -2272,6 +2314,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   return {
     tick,
     watch,
+    heartbeat,
     state,
     backgroundRunning: () => bgRunning().length,
     waitForChildren: async () => {
@@ -2289,6 +2332,33 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
 }
 
 // ─── the loop ─────────────────────────────────────────────────────────────────
+
+/**
+ * How often a worker waiting for its runs (`--once`) names them to the pod: well
+ * inside the pod's live window (150 s), so a run quiet that long is still live.
+ */
+export const RUN_HEARTBEAT_MS = 60_000;
+
+/**
+ * A `--once` worker after its one tick: wait for its runs to end (print runs, then
+ * background runs, re-read every `intervalMs`), beating every `heartbeatMs` meanwhile:
+ * it polls nothing else, and a run that calls nothing for 150 s would read as not running.
+ */
+export async function waitForRuns(
+  worker: Pick<Worker, "waitForChildren" | "backgroundRunning" | "watch" | "heartbeat">,
+  o: { intervalMs: number; stopped: () => boolean; heartbeatMs?: number }
+): Promise<void> {
+  const beat = setInterval(() => void worker.heartbeat(), o.heartbeatMs ?? RUN_HEARTBEAT_MS);
+  try {
+    await worker.waitForChildren();
+    while (!o.stopped() && worker.backgroundRunning()) {
+      await new Promise((r) => setTimeout(r, o.intervalMs));
+      await worker.watch();
+    }
+  } finally {
+    clearInterval(beat);
+  }
+}
 
 /**
  * No key is saved for `agent`. With `--runtime`, ask for the agent with that
@@ -2438,11 +2508,7 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   }
   if (opts.once) {
     say(`--once: waiting for the run(s) to finish`);
-    await worker.waitForChildren();
-    while (!stopping && worker.backgroundRunning()) {
-      await new Promise((r) => setTimeout(r, intervalMs));
-      await worker.watch();
-    }
+    await waitForRuns(worker, { intervalMs, stopped: () => stopping });
   }
   host?.stop.abort();
   stopReporting();
