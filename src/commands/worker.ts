@@ -485,13 +485,14 @@ export function runProcessIdentity(launchedAtMs: number, hostname: string = os.h
 
 /**
  * The headers of the worker's calls once a run's process exited: the run's
- * conversation and process, state `ended`, so the pod ends that runner at once
- * rather than when its live window runs out, with how it ended when known: its
- * exit (`X-Synap-Run-Exit`, `runExit`) and its verdict's status
+ * process (the worker's own `runProcessIdentity`), state `ended`, so the pod ends
+ * that runner at once rather than when its live window runs out, with how it ended
+ * when known: its exit (`X-Synap-Run-Exit`, `runExit`) and its verdict's status
  * (`X-Synap-Run-Verdict`). The run's focus session (`X-Synap-Session`) and the
- * worker's runner stamp ride along, as in the run's own config, so a run that died
- * before its first call can still be recorded. None for a run that never named its
- * conversation or process.
+ * worker's runner stamp ride along, as in the run's own config. Keyed on what the
+ * worker always knows: a run that died before Claude Code named its conversation (a
+ * login failure, a missing binary) is still reported, its conversation sent only
+ * when known. None only for a record with no process (one from before processes).
  */
 export function runEndHeaders(
   rec: Pick<RunRecord, "claudeSessionId" | "process" | "model"> & {
@@ -501,10 +502,10 @@ export function runEndHeaders(
   },
   mode?: "once"
 ): Record<string, string> | undefined {
+  if (!rec.process) return undefined;
   const conversation = claudeCodeConversation(rec.claudeSessionId);
-  if (!conversation || !rec.process) return undefined;
   return {
-    [CONVERSATION_HEADER]: conversation,
+    ...(conversation ? { [CONVERSATION_HEADER]: conversation } : {}),
     [PROCESS_HEADER]: rec.process,
     [RUNNER_STATE_HEADER]: "ended",
     ...(rec.sessionId ? { [SESSION_HEADER]: rec.sessionId } : {}),

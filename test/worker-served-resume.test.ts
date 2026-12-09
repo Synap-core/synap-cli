@@ -53,6 +53,7 @@ let fakeClaude: string;
  * A `claude -p` stand-in: logs its argv and mcp config, prints the verdict from $SYNAP_FAKE_VERDICT; $SYNAP_FAKE_HANG: never ends ("said": after a verdict).
  * $SYNAP_FAKE_EVENTS (a JSON array): printed after its init in place of the result, then it exits $SYNAP_FAKE_EXIT.
  * $SYNAP_FAKE_SIGNAL: it kills itself with that signal.
+ * $SYNAP_FAKE_SILENT_EXIT: it exits with that code before printing anything (no init: a login failure, a broken install).
  */
 const FAKE = `#!/usr/bin/env node
 const fs = require("fs");
@@ -61,6 +62,7 @@ const cfg = argv[argv.indexOf("--mcp-config") + 1];
 fs.appendFileSync(process.env.SYNAP_FAKE_CLAUDE_LOG, JSON.stringify({ argv, mcp: JSON.parse(fs.readFileSync(cfg, "utf8")) }) + "\\n");
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
 const r = argv.indexOf("--resume");
+if (process.env.SYNAP_FAKE_SILENT_EXIT) process.exit(Number(process.env.SYNAP_FAKE_SILENT_EXIT));
 out({ type: "system", subtype: "init", session_id: r >= 0 ? argv[r + 1] : "${CLAUDE_SID}" });
 if (process.env.SYNAP_FAKE_SIGNAL) {
   setTimeout(() => process.kill(process.pid, process.env.SYNAP_FAKE_SIGNAL), 100); // after its init is read
@@ -852,5 +854,30 @@ describe("a --once worker keeps its runs live while it waits for them (review of
     for (const c of ends) {
       expect(c.headers).toMatchObject({ "X-Synap-Session": A, "X-Synap-Runner": `synap-worker/${VERSION}`, "X-Synap-Runner-Mode": "once" });
     }
+  });
+});
+
+describe("a run that dies before Claude Code says anything is still reported (review of #144)", () => {
+  it("exit 1 before its init: one end report with session, process, exit and verdict failed, no conversation", async () => {
+    vi.stubEnv("SYNAP_FAKE_SILENT_EXIT", "1");
+    const pod = stubPod({ items: [{ id: A, goal: "g" }] });
+    const w = mk("silent1", pod.mcp);
+    await w.tick();
+    await w.waitForChildren();
+    expect(w.state.runs[A]).toMatchObject({ status: "failed", exitCode: 1 });
+    expect(w.state.runs[A].claudeSessionId).toBeUndefined();
+    const ends = pod.calls.filter((c) => c.headers["X-Synap-Runner-State"] === "ended");
+    expect(ends.length).toBeGreaterThan(0);
+    // One report: every call of the settle carries the same end headers.
+    expect(new Set(ends.map((c) => JSON.stringify(c.headers))).size).toBe(1);
+    expect(ends[0].headers).toMatchObject({
+      "X-Synap-Session": A,
+      "X-Synap-Process": w.state.runs[A].process,
+      "X-Synap-Runner": `synap-worker/${VERSION}`,
+      "X-Synap-Run-Exit": "1",
+      "X-Synap-Run-Verdict": "failed",
+    });
+    expect(ends[0].headers).not.toHaveProperty("X-Synap-Conversation");
+    expect(posts(pod.calls).map((c) => c.args.content)).toEqual(["Result: failed — the run exited 1 without a verdict"]);
   });
 });

@@ -640,7 +640,7 @@ describe("a run's process and end, as the pod reads them", () => {
     expect(runProcessIdentity(1_792_000_000_123, "MacBook Pro de Antoine.local", 7)).toMatch(POD_PROCESS_RE);
     expect(runProcessIdentity(1_792_000_000_123, "", 7)).toBe("computer:7:1792000000123");
   });
-  it("the run's config says busy for that process; nothing is claimed without a conversation", () => {
+  it("the run's config says busy for that process; its end is reported on its process, its conversation when known", () => {
     const sid = "8c34a72b-b1c1-4c37-9c1f-02920b69ccb2";
     const cfg = runMcpConfig("https://pod.example", "k", sid, "devbox:1:1792000000000") as {
       mcpServers: Record<string, { headers: Record<string, string> }>;
@@ -656,7 +656,10 @@ describe("a run's process and end, as the pod reads them", () => {
       "X-Synap-Runner": expect.stringMatching(/^synap-worker\/\S+$/),
       "X-Synap-Model-Provider": "anthropic",
     });
-    expect(runEndHeaders({ process: "devbox:1:1792000000000" })).toBeUndefined();
+    // A run that died before Claude Code named its conversation is still reported, on its process alone.
+    const early = runEndHeaders({ process: "devbox:1:1792000000000" });
+    expect(early).toMatchObject({ "X-Synap-Process": "devbox:1:1792000000000", "X-Synap-Runner-State": "ended" });
+    expect(early).not.toHaveProperty("X-Synap-Conversation");
     expect(runEndHeaders({ claudeSessionId: sid })).toBeUndefined();
   });
   it("the run's config names its focus session; its end says how it ended (exit, or the signal's name, and the verdict)", () => {
