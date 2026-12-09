@@ -19,6 +19,7 @@ import { INIT_EXIT_HELP } from "./lib/init-exit.js";
 import { WAIT_HELP } from "./lib/wait-help.js";
 import { cliBuild, formatCliBuild } from "./lib/cli-build.js";
 import { CATALOG_KINDS } from "./commands/catalog.js";
+import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS } from "./commands/worker-timeouts.js";
 
 // The version AND the commit this build came from — a stale build is visible.
 const version = formatCliBuild(cliBuild());
@@ -1413,7 +1414,10 @@ const worker = program
   .option("--allowed-tools <list>", "Comma-separated Claude tools allowed without asking (the pod MCP server is always added)")
   .option("--skip-permissions", "Launch with --dangerously-skip-permissions instead of an allow-list")
   .option("--dry-run", "Claim and log what would launch, without launching Claude")
-  .option("--run-timeout <dur>", "How long a run (Claude Code's, or the program the agent's template wakes) may take before it is stopped (e.g. 30m, 2h; default 60m)")
+  .option(
+    "--run-timeout <dur>",
+    `How long a run may take before it is stopped (e.g. 30m, 2h); default ${DEFAULT_CLAUDE_RUN_TIMEOUT_MS / 60_000}m for a Claude Code run, ${DEFAULT_RUN_TIMEOUT_MS / 60_000}m for the program an agent's template wakes`
+  )
   .option(
     "--protocols <list>",
     "Which runs this computer takes: code, work-folder (comma-separated; default both). A computer that runs no code, like the person's Mac, takes work-folder only; a design run counts as code"

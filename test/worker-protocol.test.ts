@@ -10,6 +10,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createWorker, parseProtocols, refusedProtocolLine, refusedSessionIds, WORK_FOLDER_EXTRA_TOOLS } from "../src/commands/worker.js";
+import { REWAKE_MS } from "../src/commands/waker.js";
 import type { McpCallClient } from "../src/lib/mcp-call.js";
 
 const CODE = "33333333-3333-4333-8333-333333333333";
@@ -267,6 +268,30 @@ describe("--protocols: a computer takes only the runs it is for", () => {
     await w3.waitForChildren();
     expect(fakeRuns()).toHaveLength(1);
     expect(fakeRuns()[0].argv[1]).toContain(`Session: ${CODE}`);
+  });
+
+  it("a refusal stands for REWAKE_MS: an expired one is read again (and re-stamped, still refused) and is wakeable; a fresh one is not read", async () => {
+    const agentName = "proto-expire";
+    const old = new Date(Date.now() - REWAKE_MS - 60_000).toISOString();
+    const fresh = new Date().toISOString();
+    const file = path.join(os.homedir(), ".synap", "worker", agentName, "state.json");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ runs: {}, refused: { [CODE]: { protocol: "code", at: old }, [DESIGN]: { protocol: "code", at: fresh } } }));
+    // The waker wakes for the expired one only.
+    expect([...refusedSessionIds(agentName, parseProtocols("work-folder"))]).toEqual([DESIGN]);
+
+    const pod = recordingPod([CODE, DESIGN]);
+    const w = createWorker(
+      { agent: agentName, claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "synap-work"), maxParallel: "2", protocols: "work-folder" },
+      { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} }
+    );
+    await w.tick();
+    await w.waitForChildren();
+    expect(pod.reads).toEqual([CODE]);
+    expect(pod.posts.map((p) => p.channelId)).toEqual(["room-code"]);
+    expect(Date.parse(w.state.refused![CODE].at)).toBeGreaterThan(Date.parse(old));
+    expect(w.state.refused![DESIGN].at).toBe(fresh);
+    expect(fakeRuns()).toEqual([]);
   });
 
   it("a refusal whose room post failed is not kept (the next process tells the room); one no longer handed is forgotten", async () => {

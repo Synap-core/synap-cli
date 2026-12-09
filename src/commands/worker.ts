@@ -89,6 +89,8 @@ import {
 } from "./worker-github-app.js";
 import { findOnPath, startTokenBroker, writeGithubHelpers, type TokenBroker } from "./worker-github-broker.js";
 import { ensureTreeFolder, sweepTreeFolder, treeFolderFor, type GitFn } from "./worker-worktrees.js";
+import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS } from "./worker-timeouts.js";
+import { REWAKE_MS } from "./waker.js";
 import {
   CLAUDE_HARNESS,
   checkEnginePin,
@@ -137,7 +139,7 @@ export interface WorkerOptions {
    * own path), as before engines existed.
    */
   engine?: WorkerEngine;
-  /** How long a print run (a program engine's or `claude -p`) may take before it is stopped (default 60m). */
+  /** How long a print run may take before it is stopped (defaults: `worker-timeouts.ts`, per engine kind). */
   runTimeout?: string;
   /**
    * Run only this computer's host jobs (installs, updates, removals and checks
@@ -226,28 +228,60 @@ export interface PendingSettle {
   attempts: number;
 }
 
-/** A handed session this worker does not take (`--protocols`): said once, never read or launched again. */
+/** A handed session this worker does not take (`--protocols`): not read or launched again while it stands. */
 export interface RefusedRecord {
   protocol: WorkerProtocol;
+  /** When it was refused; it stands for {@link REWAKE_MS} from then (`refusalStands`). */
   at: string;
+}
+
+/**
+ * A refusal stands for REWAKE_MS (the waker's re-wake period) from when it was
+ * said; then the session is read again, since its protocol may have changed (a
+ * playbook attached later), and refused again, re-stamped, if it is still not
+ * this worker's. An unreadable time does not stand.
+ */
+export function refusalStands(r: Pick<RefusedRecord, "at"> | undefined, now: number): boolean {
+  if (!r) return false;
+  const at = Date.parse(r.at);
+  return Number.isFinite(at) && now - at < REWAKE_MS;
 }
 
 export interface WorkerState {
   runs: Record<string, RunRecord>;
   /**
    * Sessions refused by protocol, kept across processes: a `--once` worker the
-   * waker starts every 15 min must not read and refuse them again. Dropped when
-   * the session is no longer handed, or when a worker that takes its protocol starts.
+   * waker starts every 15 min must not read and refuse them again while the
+   * refusal stands (`refusalStands`). Dropped when the session is no longer
+   * handed, or when a worker that takes its protocol starts.
    */
   refused?: Record<string, RefusedRecord>;
 }
 
 // ─── pure helpers (tested) ────────────────────────────────────────────────────
 
-/** A print run (a program engine's or `claude -p`) is stopped after this long unless `--run-timeout` says otherwise. */
-export const DEFAULT_RUN_TIMEOUT_MS = 60 * 60_000;
-/** After the timeout's SIGTERM, a run that has not exited gets SIGKILL this much later. */
+export { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS };
+/**
+ * After the timeout's SIGTERM, a run that has not exited gets SIGKILL this much
+ * later; this much after that, its output pipes are closed (a process that
+ * escaped its group still holds them) so the run ends and settles.
+ */
 export const RUN_KILL_GRACE_MS = 10_000;
+/** A print run is its own process group (not on Windows): a stop reaches what it started. */
+const RUN_DETACHED = process.platform !== "win32";
+
+/** Signal a print run and, when it leads its own process group, everything it started. */
+function signalRun(child: ChildProcess, sig: NodeJS.Signals): void {
+  if (RUN_DETACHED && child.pid) {
+    try {
+      process.kill(-child.pid, sig);
+      return;
+    } catch {
+      // The group is gone or cannot be signalled: the child itself, below.
+    }
+  }
+  child.kill(sig);
+}
 /** How much of a program run's output is kept to read its verdict from. */
 const PROGRAM_OUTPUT_KEEP = 64 * 1024;
 
@@ -1157,13 +1191,14 @@ function loadState(agent: string): WorkerState {
 }
 
 /**
- * The sessions `agent`'s worker refused by protocol that a worker taking
- * `takes` would refuse again (what the waker skips). THROWS when the state
- * file cannot be read: that is not "nothing refused".
+ * The sessions `agent`'s worker refused by protocol whose refusal still stands
+ * and that a worker taking `takes` would refuse again (what the waker skips;
+ * an expired one is wakeable). THROWS when the state file cannot be read: that
+ * is not "nothing refused".
  */
-export function refusedSessionIds(agent: string, takes: ReadonlySet<WorkerProtocol>): Set<string> {
+export function refusedSessionIds(agent: string, takes: ReadonlySet<WorkerProtocol>, now: number = Date.now()): Set<string> {
   const refused = loadState(agent).refused ?? {};
-  return new Set(Object.keys(refused).filter((id) => !takes.has(refused[id].protocol)));
+  return new Set(Object.keys(refused).filter((id) => !takes.has(refused[id].protocol) && refusalStands(refused[id], now)));
 }
 
 function saveState(agent: string, state: WorkerState): void {
@@ -1249,7 +1284,11 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   const takes = parseProtocols(opts.protocols);
   const takesAll = WORKER_PROTOCOLS.every((p) => takes.has(p));
   const engine: WorkerEngine = opts.engine ?? { kind: "claude", template: CLAUDE_HARNESS };
-  const runTimeoutMs = parseInterval(opts.runTimeout, DEFAULT_RUN_TIMEOUT_MS);
+  const runTimeoutMs = parseInterval(
+    opts.runTimeout,
+    engine.kind === "program" ? DEFAULT_RUN_TIMEOUT_MS : DEFAULT_CLAUDE_RUN_TIMEOUT_MS
+  );
+  const runTimeoutLabel = opts.runTimeout ?? `${runTimeoutMs / 60_000}m`;
 
   const mcpServer = RUN_MCP_SERVER;
 
@@ -1322,10 +1361,10 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   const active = () => children.size + bgRunning().length;
 
   const who = engine.kind === "program"
-    ? `${engineLine(engine)}, runs stopped after ${opts.runTimeout ?? "60m"}`
+    ? `${engineLine(engine)}, runs stopped after ${runTimeoutLabel}`
     : accountsFile
-    ? `accounts ${accountsFile.accounts.map((a) => `${a.id}${a.design ? " (design)" : ""}`).join(", ")} · reserve ${accountsFile.reserve}`
-    : "the environment's Claude login";
+    ? `accounts ${accountsFile.accounts.map((a) => `${a.id}${a.design ? " (design)" : ""}`).join(", ")} · reserve ${accountsFile.reserve}, runs stopped after ${runTimeoutLabel}`
+    : `the environment's Claude login, runs stopped after ${runTimeoutLabel}`;
   log(`agent ${agent} → ${deps.podUrl} · MCP server "${mcpServer}" · cwd ${cwd} · work folders ${workRoot} · max ${maxParallel} parallel${takesAll ? "" : ` · takes ${[...takes].join(", ")} runs only`} · ${who} · GitHub as ${githubToken ? "the Synap Agent App" : "THE ENVIRONMENT'S LOGIN"}`);
 
   // ── accounts ──
@@ -1436,27 +1475,37 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   // ── launching ──
   /**
    * The ONE run timer of a print run (a program run and a `claude -p` run
-   * alike): after `--run-timeout` the run log says so, the process gets
-   * SIGTERM, then SIGKILL {@link RUN_KILL_GRACE_MS} later. `stopped()` is the
-   * run's result line once it was stopped, else undefined.
+   * alike, each spawned as its own process group): after `--run-timeout` the
+   * run log says so and the group gets SIGTERM, SIGKILL {@link RUN_KILL_GRACE_MS}
+   * later, and as long again after that, if `close` has still not fired, the
+   * child's output pipes are destroyed so it fires and the run settles (what
+   * `--once` waits on). `stopped()` is the run's result line once it was
+   * stopped, else undefined. `clear()` is called on `close`.
    */
   const timeRun = (child: ChildProcess, out: fs.WriteStream, program: string) => {
-    const after = opts.runTimeout ?? "60m";
     let stopped: string | undefined;
-    let kill: NodeJS.Timeout | undefined;
-    const timer = setTimeout(() => {
-      stopped = `stopped after ${after} (--run-timeout): ${program} did not finish`;
-      out.write(`synap-worker: stopped after ${after} (--run-timeout)\n`);
-      child.kill("SIGTERM");
-      kill = setTimeout(() => child.kill("SIGKILL"), RUN_KILL_GRACE_MS);
-      kill.unref();
+    const escalations: NodeJS.Timeout[] = [];
+    const later = (fn: () => void, ms: number) => {
+      const t = setTimeout(fn, ms);
+      t.unref();
+      escalations.push(t);
+    };
+    later(() => {
+      stopped = `stopped after ${runTimeoutLabel} (--run-timeout): ${program} did not finish`;
+      out.write(`synap-worker: stopped after ${runTimeoutLabel} (--run-timeout)\n`);
+      signalRun(child, "SIGTERM");
+      later(() => {
+        signalRun(child, "SIGKILL");
+        later(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+        }, RUN_KILL_GRACE_MS);
+      }, RUN_KILL_GRACE_MS);
     }, runTimeoutMs);
-    timer.unref();
     return {
       stopped: () => stopped,
       clear: () => {
-        clearTimeout(timer);
-        if (kill) clearTimeout(kill);
+        for (const t of escalations) clearTimeout(t);
       },
     };
   };
@@ -1510,6 +1559,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       cwd: runCwd,
       env: stripWakeEnv(baseEnv, engine.wake.envStrip),
       stdio: ["ignore", "pipe", "pipe"],
+      detached: RUN_DETACHED,
     });
     children.set(item.id, child);
     record.pid = child.pid;
@@ -1543,7 +1593,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         record.exitCode = code;
         record.finishedAt = iso();
         const stopped = timed.stopped();
-        const verdict = stopped ? undefined : workerVerdict(printed);
+        // A verdict printed before the stop is kept: not a clean exit, so a `done` is heard as failed (verdictForExit).
+        const verdict = workerVerdict(printed);
         record.result =
           stopped ??
           (startError
@@ -1723,7 +1774,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     }
     fs.mkdirSync(runsDir, { recursive: true, mode: 0o700 });
     const out = fs.createWriteStream(path.join(runsDir, `${item.id}.jsonl`), { flags: "a", mode: 0o600 });
-    const child = spawn(claudeBin, args, { cwd: runCwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(claudeBin, args, { cwd: runCwd, env, stdio: ["ignore", "pipe", "pipe"], detached: RUN_DETACHED });
     children.set(item.id, child);
     record.pid = child.pid;
     save();
@@ -1773,12 +1824,13 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         children.delete(item.id);
         record.exitCode = code;
         record.finishedAt = iso();
-        // A run stopped by the timeout failed, whatever its stream said last (a limit included).
+        // A run stopped by the timeout failed, whatever its stream said last (a limit included); a verdict
+        // it printed before the stop is kept, and a `done` is heard as failed (not a clean exit: verdictForExit).
         const stopped = timed.stopped();
         const exitedOk = code === 0 && !stopped;
         const hit = stopped ? undefined : endedOnLimit(end);
         const limited = !!hit && markLimited(record, hit);
-        const verdict = stopped ? undefined : workerVerdict(end.text);
+        const verdict = workerVerdict(end.text);
         if (!limited) {
           record.result = stopped ?? verdict ?? (end.text ? end.text.slice(-300) : undefined);
           record.status = exitedOk ? "done" : "failed";
@@ -1925,16 +1977,20 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
    * Sessions whose protocol this worker does not take (`--protocols`): never
    * launched, fresh or resumed. Each is said once in the log and once in its
    * room (a session that only reads "handed" while nothing runs it is a calm,
-   * wrong screen); the shape is not read again in this process. Once its room
-   * was told (or it has none to tell), the refusal is kept in the state file
-   * (`state.refused`), so the next worker process does not read or refuse it
-   * again; a room post that failed is tried again by the next process.
+   * wrong screen); the shape is not read again while the refusal stands
+   * (`refusalStands`). Once its room was told (or it has none to tell), the
+   * refusal is kept in the state file (`state.refused`), so the next worker
+   * process does not read or refuse it again; a room post that failed is tried
+   * again by the next process. Once it expires the session is read again and,
+   * still not this worker's, refused again (the room post is deduped by its key).
    */
-  const refusedNow = new Set<string>();
-  const isRefused = (sessionId: string) => refusedNow.has(sessionId) || !!state.refused?.[sessionId];
+  const refusedNow = new Map<string, string>();
+  const isRefused = (sessionId: string) =>
+    refusalStands(state.refused?.[sessionId], now()) ||
+    (refusedNow.has(sessionId) && refusalStands({ at: refusedNow.get(sessionId)! }, now()));
   const refuse = async (sessionId: string, protocol: WorkerProtocol, channelId: string | null | undefined) => {
     if (isRefused(sessionId)) return;
-    refusedNow.add(sessionId);
+    refusedNow.set(sessionId, iso());
     log(`session ${sessionId}: a ${protocol} session — this worker takes ${[...takes].join(", ")} runs only (--protocols); not launched`);
     const keep = () => {
       (state.refused ??= {})[sessionId] = { protocol, at: iso() };
@@ -2030,6 +2086,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         await refuse(item.id, shape.protocol, shape.channelId);
         continue;
       }
+      // An expired refusal whose session is now this worker's: it no longer stands.
+      if (state.refused?.[item.id]) delete state.refused![item.id];
       const account = await pick(shape.design);
       if (account === null) continue;
       await launch(item, { kind: "fresh" }, shape.design, shape.protocol, account);
@@ -2103,7 +2161,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     },
     stop: () => {
       broker?.close();
-      for (const c of children.values()) c.kill("SIGTERM");
+      for (const c of children.values()) signalRun(c, "SIGTERM");
     },
   };
 }
