@@ -817,7 +817,13 @@ export async function askKnowledge(
   try {
     const cfg = await resolveHubConfig(opts);
     const limit = parseLimit(opts.limit, 10);
-    const workspaceId = opts.workspace ?? cfg.workspaceId;
+    // `--workspace` is the ONLY space filter (as `--workspace` documents:
+    // "omit for pod-wide"). The active workspace (`synap use`, a lens,
+    // SYNAP_WORKSPACE_ID) is never sent here: on the pod an ask's workspaceId
+    // is a strict FILTER (only that space's records answer, report fd03bd6d),
+    // so a default pin would silently hide pod-wide runbooks, remembered facts
+    // and every other space from every agent's recall.
+    const workspaceId = opts.workspace;
     const sessionId = opts.session ? resolveActiveSessionId(cfg.podUrl) : undefined;
 
     // DEFAULT = the synthesized door. `ask` must ANSWER, not enumerate rows —
