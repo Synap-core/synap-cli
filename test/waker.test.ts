@@ -89,6 +89,41 @@ describe("planWakes — which agents to start now", () => {
   });
 });
 
+describe("planWakes — a session the agent's worker refused wakes nothing", () => {
+  const saved = new Map([["a-1", "hermes-ct112"]]);
+  const base = { saved, running: new Set<string>(), woken: new Map(), now: 1_000_000 };
+  const refused = new Map([["a-1", new Set(["s-1"])]]);
+
+  it("an agent whose only handed sessions it refused is never started, not even to check follow-ups; new work still starts it", () => {
+    const l = list({ agents: [agent("a-1", ["s-1"])] });
+    expect(planWakes(l, base).start).toHaveLength(1); // without the refusal: started
+    expect(planWakes(l, { ...base, refused }).start).toEqual([]);
+    const woken = new Map([["a-1", { sessions: ["s-1"], at: base.now }]]);
+    expect(planWakes(l, { ...base, woken, refused, now: base.now + REWAKE_MS }).start).toEqual([]);
+    const more = list({ agents: [agent("a-1", ["s-1", "s-2"])] });
+    expect(planWakes(more, { ...base, refused }).start.map((s) => s.reason)).toEqual(["handed s-2"]);
+  });
+
+  it("createWaker reads each saved agent's refusals; one it cannot read is said and woken as before", async () => {
+    const p = pod([list({ agents: [agent("a-1", ["s-1"]), agent("a-2", ["s-2"])] })]);
+    const said: string[] = [];
+    const w = createWaker({
+      podUrl: "https://p",
+      computerKey: "k",
+      fetchImpl: p.fetchImpl,
+      saved: () => new Map([["a-1", "hermes-ct112"], ["a-2", "claude-code"]]),
+      refused: (name) => {
+        if (name === "claude-code") throw new Error("state.json is not JSON");
+        return new Set(["s-1"]);
+      },
+      startWorker: () => ({ done: Promise.resolve(0) }),
+      say: (l) => said.push(l),
+    });
+    expect((await w.tick()).started).toEqual(["claude-code"]);
+    expect(said.join("\n")).toContain("claude-code's worker state could not be read (state.json is not JSON)");
+  });
+});
+
 describe("fetchWakeList — the poll is the lease", () => {
   it("asks with the computer's key and the waker's runner stamp", async () => {
     const p = pod([list()]);

@@ -109,23 +109,33 @@ export interface WakePlan {
 
 /**
  * Which agents to start now. Pure. An agent already running a worker is
- * skipped; one saved under no name here is reported, never guessed.
+ * skipped; one saved under no name here is reported, never guessed. A session
+ * the agent's worker refused (`refused`, by agent id: its `--protocols` do not
+ * take it) wakes nothing: an agent whose only handed sessions it refused is not started.
  */
 export function planWakes(
   list: WakeList,
-  ctx: { saved: Map<string, string>; running: ReadonlySet<string>; woken: Map<string, WokenRecord>; now: number }
+  ctx: {
+    saved: Map<string, string>;
+    running: ReadonlySet<string>;
+    woken: Map<string, WokenRecord>;
+    now: number;
+    refused?: ReadonlyMap<string, ReadonlySet<string>>;
+  }
 ): WakePlan {
   const plan: WakePlan = { start: [], notSaved: [] };
   if (!list.wakesAgents) return plan;
   for (const a of list.agents) {
-    if (!a.sessions.length || ctx.running.has(a.agentUserId)) continue;
+    const refused = ctx.refused?.get(a.agentUserId);
+    const sessions = refused ? a.sessions.filter((s) => !refused.has(s.id)) : a.sessions;
+    if (!sessions.length || ctx.running.has(a.agentUserId)) continue;
     const name = ctx.saved.get(a.agentUserId);
     if (!name) {
       plan.notSaved.push(a.name ?? a.agentUserId);
       continue;
     }
     const before = ctx.woken.get(a.agentUserId);
-    const fresh = a.sessions.filter((s) => !before?.sessions.includes(s.id));
+    const fresh = sessions.filter((s) => !before?.sessions.includes(s.id));
     if (fresh.length) {
       plan.start.push({ agentUserId: a.agentUserId, name, reason: `handed ${fresh.map((s) => s.id.slice(0, 8)).join(", ")}` });
     } else if (before && ctx.now - before.at >= REWAKE_MS) {
@@ -156,6 +166,8 @@ export interface WakerDeps {
   startWorker: (name: string) => { done: Promise<number | null>; stop?: () => void };
   fetchImpl?: typeof fetch;
   saved?: () => Map<string, string>;
+  /** The sessions a saved agent's worker refused by protocol (its state file); THROWS when that cannot be read. */
+  refused?: (name: string) => ReadonlySet<string>;
   now?: () => number;
   say?: (line: string) => void;
   /** Called after each good poll with what the pod said ("Wakes agents"); the device report rides here. Never awaited. */
@@ -200,7 +212,19 @@ export function createWaker(deps: WakerDeps): Waker {
         if (key.startsWith("unreadable:") && !list.unreadable.includes(key.slice("unreadable:".length))) said.delete(key);
       }
       for (const id of list.unreadable) sayOnce(`unreadable:${id}`, `the pod could not read the work handed to agent ${id}; asking again every poll`);
-      const plan = planWakes(list, { saved: saved(), running: new Set(running.keys()), woken, now: now() });
+      const savedNow = saved();
+      const refused = new Map<string, ReadonlySet<string>>();
+      for (const a of deps.refused ? list.agents : []) {
+        const name = savedNow.get(a.agentUserId);
+        if (!name) continue;
+        try {
+          refused.set(a.agentUserId, deps.refused!(name));
+        } catch (err) {
+          // Unreadable is not "nothing refused": said, and the agent is woken as before (its worker reads the file itself).
+          sayOnce(`refused:${name}`, `${name}'s worker state could not be read (${(err as Error).message}); the sessions it refused are not skipped`);
+        }
+      }
+      const plan = planWakes(list, { saved: savedNow, running: new Set(running.keys()), woken, now: now(), refused });
       for (const n of plan.notSaved) sayOnce(`unsaved:${n}`, `${n} has work handed to it on this computer, but is not saved here: run \`synap agents add\` for it on this computer`);
       const started: string[] = [];
       for (const s of plan.start) {
@@ -481,8 +505,8 @@ async function computerOfThisPod(): Promise<{ podUrl: string; computerKey: strin
 }
 
 export async function wakerCommand(opts: { interval?: string; once?: boolean; protocols?: string }): Promise<void> {
-  const { parseInterval, parseProtocols } = await import("./worker.js");
-  if (opts.protocols !== undefined) parseProtocols(opts.protocols); // a typo stops here, not in every worker
+  const { parseInterval, parseProtocols, refusedSessionIds } = await import("./worker.js");
+  const takes = parseProtocols(opts.protocols); // a typo stops here, not in every worker
   const intervalMs = parseWakerInterval(opts.interval, parseInterval);
   const { podUrl, computerKey } = await computerOfThisPod();
   const extra = opts.protocols ? ["--protocols", opts.protocols] : [];
@@ -492,6 +516,8 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
     podUrl,
     computerKey,
     startWorker: (name) => spawnWorker(name, extra),
+    // Its workers take the same --protocols: a session they refused wakes nothing.
+    refused: (name) => refusedSessionIds(name, takes),
     // The poll (every 5-60 s) is the waker's timer: the report goes when due or when "Wakes agents" changed.
     onPoll: (list) => void device.report(podUrl, computerKey, { wakesAgents: list.wakesAgents }),
   });

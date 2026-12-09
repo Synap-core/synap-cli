@@ -56,6 +56,13 @@ const fs = require("fs");
 fs.appendFileSync(process.env.SYNAP_FAKE_RUN_LOG, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), strip: process.env.SYNAP_FAKE_STRIP ?? null }) + "\\n");
 const mode = process.env.SYNAP_FAKE_MODE;
 if (mode === "hang") { setTimeout(() => {}, 60000); return; }
+if (mode === "grandchild") {
+  // What it started holds its stdout open: only a stop that reaches the group ends the run.
+  const g = require("child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: ["ignore", "inherit", "inherit"] });
+  fs.writeFileSync(process.env.SYNAP_FAKE_GRANDCHILD_PID, String(g.pid));
+  setInterval(() => {}, 1000);
+  return;
+}
 process.stdout.write("thinking about it\\n");
 if (mode === "prose") { process.stdout.write("Here is my answer, no verdict line.\\n"); return; }
 if (mode === "crash") { process.stderr.write("boom\\n"); process.exit(3); }
@@ -182,6 +189,26 @@ describe("a program engine runs end to end", () => {
     expect(w.state.runs[SID]).toMatchObject({ status: "failed", exitCode: 3 });
     expect(posts[0].content).toMatch(/^Result: failed — the run exited 3 without a verdict/);
   });
+
+  it("a stop reaches what the run started: a grandchild holding its output dies, and the waiting (--once) worker returns", async () => {
+    const pidFile = path.join(tmp, "grandchild.pid");
+    vi.stubEnv("SYNAP_FAKE_MODE", "grandchild");
+    vi.stubEnv("SYNAP_FAKE_GRANDCHILD_PID", pidFile);
+    const { w, posts } = await runOnce(programEngine(hermesBin()), { runTimeout: "300ms" });
+    expect(w.state.runs[SID].status).toBe("failed");
+    expect(posts[0].content).toMatch(/^Result: failed — .*stopped after 300ms/);
+    const pid = Number(fs.readFileSync(pidFile, "utf8"));
+    const alive = () => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    for (let i = 0; i < 30 && alive(); i++) await new Promise((r) => setTimeout(r, 100));
+    expect(alive()).toBe(false);
+  }, 15_000);
 
   it("a run past --run-timeout is stopped and fails", async () => {
     vi.stubEnv("SYNAP_FAKE_MODE", "hang");
