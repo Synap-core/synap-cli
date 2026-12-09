@@ -19,10 +19,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  DEFAULT_CLAUDE_RUN_TIMEOUT_MS,
+  DEFAULT_RUN_TIMEOUT_MS,
   MAX_LIMIT_RESUMES,
   MAX_SETTLE_ATTEMPTS,
   createWorker,
   deadRunSentence,
+  noVerdictLine,
   type ExecFn,
   type RunRecord,
   type WorkerDeps,
@@ -42,7 +45,7 @@ let tmp: string;
 let fakeLog: string;
 let fakeClaude: string;
 
-/** A `claude -p` stand-in: logs its argv and mcp config, prints the verdict from $SYNAP_FAKE_VERDICT. */
+/** A `claude -p` stand-in: logs its argv and mcp config, prints the verdict from $SYNAP_FAKE_VERDICT; $SYNAP_FAKE_HANG: never ends ("said": after a verdict). */
 const FAKE = `#!/usr/bin/env node
 const fs = require("fs");
 const argv = process.argv.slice(2);
@@ -51,9 +54,14 @@ fs.appendFileSync(process.env.SYNAP_FAKE_CLAUDE_LOG, JSON.stringify({ argv, mcp:
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
 const r = argv.indexOf("--resume");
 out({ type: "system", subtype: "init", session_id: r >= 0 ? argv[r + 1] : "${CLAUDE_SID}" });
-const verdict = process.env.SYNAP_FAKE_VERDICT;
-out({ type: "result", subtype: "success", is_error: false, result: "Did it." + (verdict === "none" ? "" : "\\nWORKER-RESULT: " + verdict) });
-process.exitCode = Number(process.env.SYNAP_FAKE_EXIT || 0);
+if (process.env.SYNAP_FAKE_HANG) {
+  if (process.env.SYNAP_FAKE_HANG === "said") out({ type: "assistant", parent_tool_use_id: null, message: { content: [{ type: "text", text: "WORKER-RESULT: done — the cut is filed" }] } });
+  setInterval(() => {}, 1000);
+} else {
+  const verdict = process.env.SYNAP_FAKE_VERDICT;
+  out({ type: "result", subtype: "success", is_error: false, result: "Did it." + (verdict === "none" ? "" : "\\nWORKER-RESULT: " + verdict) });
+  process.exitCode = Number(process.env.SYNAP_FAKE_EXIT || 0);
+}
 `;
 
 type Run = { argv: string[]; mcp: { mcpServers: Record<string, { headers: Record<string, string> }> } };
@@ -489,6 +497,73 @@ describe("a run that dies says so in its room (task e337af57)", () => {
     // Its own line is no follow-up: the next tick resumes nothing.
     expect((await w.tick()).launched).toBe(0);
     expect(fakeRuns()).toHaveLength(1);
+  });
+
+  it("exit 0 with no WORKER-RESULT: one `Result: blocked` line with what it printed, nothing claimed (as a program run)", async () => {
+    vi.stubEnv("SYNAP_FAKE_VERDICT", "none");
+    const pod = stubPod({ items: [{ id: A, goal: "g" }] }, [{ key: "video", kind: "file", owner: "agent", met: false }]);
+    const w = mk("dead5", pod.mcp);
+    await w.tick();
+    await w.waitForChildren();
+    expect(w.state.runs[A]).toMatchObject({ status: "done", exitCode: 0, result: "Did it." });
+    expect(posts(pod.calls).map((c) => c.args.content)).toEqual([
+      "Result: blocked — claude ended without a WORKER-RESULT line; it printed: Did it.",
+    ]);
+    expect(pod.calls.some((c) => c.tool === "synap_update_session")).toBe(false);
+    // The one sentence both paths post; a run that printed nothing says so.
+    expect(noVerdictLine("hermes", "  a\n b ")).toBe("blocked — hermes ended without a WORKER-RESULT line; it printed: a b");
+    expect(noVerdictLine("claude", undefined)).toBe("blocked — claude ended without a WORKER-RESULT line; it printed nothing");
+  });
+
+  it("a Claude run that never ends is stopped after --run-timeout and the waiting (--once) worker returns: failed, said in the room", async () => {
+    vi.stubEnv("SYNAP_FAKE_HANG", "1");
+    const pod = stubPod({ items: [{ id: A, goal: "g" }] });
+    const w = createWorker(
+      { agent: "dead6", claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "work"), runTimeout: "300ms" },
+      { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} }
+    );
+    await w.tick();
+    // What `synap worker --once` waits on before it exits: it returns once the run is stopped.
+    await w.waitForChildren();
+    expect(w.state.runs[A]).toMatchObject({
+      status: "failed",
+      exitCode: null,
+      claudeSessionId: CLAUDE_SID,
+      result: "stopped after 300ms (--run-timeout): claude did not finish",
+    });
+    expect(posts(pod.calls).map((c) => c.args.content)).toEqual([
+      "Result: failed — the run ended without a verdict: stopped after 300ms (--run-timeout): claude did not finish",
+    ]);
+    const log = fs.readFileSync(path.join(os.homedir(), ".synap", "worker", "dead6", "runs", `${A}.jsonl`), "utf8");
+    expect(log).toContain("synap-worker: stopped after 300ms (--run-timeout)");
+  }, 15_000);
+
+  it("a verdict printed before the stop is kept: a `done` is heard as failed, with what it said", async () => {
+    vi.stubEnv("SYNAP_FAKE_HANG", "said");
+    const pod = stubPod({ items: [{ id: A, goal: "g" }] }, [{ key: "cut", kind: "file", owner: "agent", met: false }]);
+    const w = createWorker(
+      { agent: "dead7", claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "work"), runTimeout: "300ms" },
+      { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} }
+    );
+    await w.tick();
+    await w.waitForChildren();
+    expect(w.state.runs[A]).toMatchObject({ status: "failed", result: "stopped after 300ms (--run-timeout): claude did not finish" });
+    expect(posts(pod.calls).map((c) => c.args.content)).toEqual(["Result: failed — the run did not end cleanly; it said done — the cut is filed"]);
+    expect(pod.calls.some((c) => c.tool === "synap_update_session")).toBe(false);
+  }, 15_000);
+
+  it("a Claude run's own default is 180 min (a program run's stays 60); --run-timeout overrides it", () => {
+    expect(DEFAULT_CLAUDE_RUN_TIMEOUT_MS).toBe(180 * 60_000);
+    expect(DEFAULT_RUN_TIMEOUT_MS).toBe(60 * 60_000);
+    const said: string[] = [];
+    mk("dead8", stubPod({ items: [] }).mcp, said);
+    expect(said.join("\n")).toContain("runs stopped after 180m");
+    const set: string[] = [];
+    createWorker(
+      { agent: "dead9", claudeBin: fakeClaude, cwd: tmp, runTimeout: "2h" },
+      { mcp: stubPod({ items: [] }).mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: (l) => set.push(l) }
+    );
+    expect(set.join("\n")).toContain("runs stopped after 2h");
   });
 
   it("the worker restarted while a run was in flight: the pod hears that runner end, and the room why", async () => {

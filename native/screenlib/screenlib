@@ -1,0 +1,903 @@
+#!/usr/bin/env python3
+"""screenlib: the index of a screen library (the Linux half of Synap's capability screen-recorder).
+
+Synap Recorder on a Mac records the windows of chosen apps; each clip and its info JSON reach <root>/_incoming/, and
+`screenlib add` moves the clip into clips/YYYY/MM/, hashes it, indexes it and answers ONE JSON object. Everything
+in _index/screens.db can be rebuilt from the clips and their sidecar JSON files.
+
+  screenlib add PATH META_JSON           PATH relative to _incoming/ (never absolute, never ..); META_JSON is the info
+                                         object (or @file, or - for stdin; the recipe form takes literal JSON only).
+                                         Idempotent on sha256. Prints
+                                         {"row": {...}, "itemCount": N, "added": true|false} or {"error": "..."}
+  screenlib search [TEXT] [--app A] [--device D] [--bundle B] [--mark M] [--since T] [--until T] [--limit N]
+                                         JSON {"rows": [...], "matched": N}: the row shape search_library reads
+  screenlib recipe search LOCATION QUERY FILTERS_JSON LIMIT     the pod's library-search recipe form
+  screenlib recipe add LOCATION PATH META_JSON                  the pod's library-add recipe form: PATH relative to
+                                         _incoming/ (moved), or the file Synap's runner downloaded from the pod for
+                                         THIS job ($SYNAP_JOB_DIR/in/<name>, absolute: COPIED, never moved or deleted)
+  screenlib recipe prune LOCATION DAYS DRY_RUN(yes|no)          the pod's library-prune recipe form
+  screenlib stats                        counts, bytes, apps, devices, marks, incoming, free disk (JSON)
+  screenlib show SHA                     one clip, every field
+  screenlib mark SHA promoted|keep|none [--ref REF]   promoted / keep are never pruned
+  screenlib prune [--days 60] [--dry-run]             delete clips older than DAYS that are marked none
+  screenlib remove SHA                   delete one clip, its sidecar and its row (fixtures, mistakes)
+  screenlib card [--sync] [--print] [--force] [--session ID]
+                                         the library card (_index/cards/screen.md); --sync writes it as ONE section
+                                         of the pod document that is the Screen library entity's body (_index/pod.json)
+
+Text: FTS5 (porter, unicode61, no diacritics) over app, bundle id, window title and device; prefix match per word,
+all words must match, else any word (said in `note`).
+Filter fields: app, bundleId, windowTitle (title), device, startedAt, endedAt, durationMs, width, height, fps, codec,
+bytes, mark (status), addedAt (createdAt). Operators: the view grammar (equals, not_equals, contains, not_contains,
+in, not_in, greater_than[_or_equal], less_than[_or_equal], is_empty, is_not_empty).
+Rows carry a <computer>:<path> and the sha256, never a URL or the bytes. Python 3.9+ standard library only (with
+SQLite FTS5: `screenlib --version` checks both).
+
+The library's folder: `--root` (the capability passes the storage folder chosen for this computer), else
+$SCREENLIB_ROOT; there is no default, and a folder that is not there is refused (an unmounted disk is never
+written to). The computer named in rows: the recipe's LOCATION (<computer>:<path>), else $SCREENLIB_HOST, else
+this machine's short host name.
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+ROOT = HOST = CLIPS = INCOMING = INDEX = DB_PATH = POD_CFG = CARD_DIR = PRUNE_LOG = LOCK = None
+
+
+def default_host():
+    return os.environ.get("SCREENLIB_HOST") or socket.gethostname().split(".")[0] or "localhost"
+
+
+def set_root(root, host=None):
+    """The library this run works on. The capability screen-recorder passes `--root {setting:storage}` (the folder
+    the person chose for this computer); a recipe's LOCATION must then name that same folder (`check_location`), and
+    the rows say the location's computer name (`example-server:/srv/screens/...`)."""
+    global ROOT, HOST, CLIPS, INCOMING, INDEX, DB_PATH, POD_CFG, CARD_DIR, PRUNE_LOG, LOCK
+    ROOT = Path(root) if root else None
+    HOST = host or default_host()
+    if ROOT is None:
+        CLIPS = INCOMING = INDEX = DB_PATH = POD_CFG = CARD_DIR = PRUNE_LOG = LOCK = None
+        return
+    CLIPS = ROOT / "clips"
+    INCOMING = ROOT / "_incoming"
+    INDEX = ROOT / "_index"
+    DB_PATH = INDEX / "screens.db"
+    POD_CFG = INDEX / "pod.json"
+    CARD_DIR = INDEX / "cards"
+    PRUNE_LOG = INDEX / "prune.jsonl"
+    LOCK = INDEX / ".write.lock"
+
+
+set_root(os.environ.get("SCREENLIB_ROOT") or None)
+SCHEMA_VERSION = 1
+VERSION = "1.2.0"
+ITEM_KIND = "content-asset"
+MARKS = ("promoted", "keep", "none")
+DEFAULT_PRUNE_DAYS = 60
+
+# Filter field (the pod's names) -> column, and its type.
+FIELDS = {
+    "app": ("app", "text"), "bundleId": ("bundle_id", "text"), "windowTitle": ("window_title", "text"),
+    "title": ("window_title", "text"), "device": ("device", "text"), "codec": ("codec", "text"),
+    "startedAt": ("started_at", "date"), "endedAt": ("ended_at", "date"), "addedAt": ("added_at", "date"),
+    "createdAt": ("added_at", "date"), "durationMs": ("duration_ms", "num"), "width": ("width", "num"),
+    "height": ("height", "num"), "fps": ("fps", "num"), "bytes": ("bytes", "num"), "mark": ("mark", "text"),
+    "status": ("mark", "text"),
+}
+VALID_FIELDS = sorted(FIELDS)
+INT_META = ("durationMs", "width", "height", "bytes")
+
+
+class Refusal(Exception):
+    def __init__(self, message, valid_fields=None):
+        super().__init__(message)
+        self.valid_fields = valid_fields
+
+
+def out(obj):
+    print(json.dumps(obj, ensure_ascii=False))
+
+
+# ------------------------------------------------------------------ store
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS clips (
+  sha256 TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, rel_path TEXT NOT NULL,
+  app TEXT, bundle_id TEXT, window_title TEXT, device TEXT,
+  started_at TEXT NOT NULL, ended_at TEXT, duration_ms INTEGER, width INTEGER, height INTEGER, fps REAL,
+  codec TEXT, bytes INTEGER NOT NULL, mark TEXT NOT NULL DEFAULT 'none', mark_ref TEXT, marked_at TEXT,
+  fixture INTEGER NOT NULL DEFAULT 0, added_at TEXT NOT NULL, meta_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS clips_started ON clips(started_at);
+CREATE INDEX IF NOT EXISTS clips_app ON clips(app);
+CREATE VIRTUAL TABLE IF NOT EXISTS clips_fts USING fts5(
+  sha256 UNINDEXED, app, bundle_id, window_title, device, tokenize='porter unicode61 remove_diacritics 2'
+);
+"""
+
+
+def connect(readonly=False):
+    if readonly:
+        if not DB_PATH.is_file():
+            raise Refusal(f"no index at {DB_PATH} yet (nothing was added)")
+        con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=30)
+    else:
+        INDEX.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(DB_PATH, timeout=30)
+        con.executescript(SCHEMA)
+        con.execute("INSERT OR IGNORE INTO meta VALUES ('schema', ?)", (str(SCHEMA_VERSION),))
+        con.commit()
+    con.row_factory = sqlite3.Row
+    return con
+
+
+@contextmanager
+def write_lock():
+    INDEX.mkdir(parents=True, exist_ok=True)
+    with open(LOCK, "w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def now_iso():
+    return iso(datetime.now(timezone.utc))
+
+
+def iso(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+
+
+def parse_time(value, what):
+    """An ISO date-time (Z or offset; naive = UTC) or a bare date -> aware datetime."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return datetime.fromtimestamp(value / 1000 if value > 1e11 else value, timezone.utc)
+    s = str(value or "").strip()
+    if not s:
+        raise Refusal(f"{what} is empty")
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        s += "T00:00:00"
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        raise Refusal(f"{what} is not an ISO date-time: {s!r}")
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def dev_path(p):
+    return f"{HOST}:{p}"
+
+
+def slug(s, n=24):
+    s = re.sub(r"[^A-Za-z0-9]+", "-", (s or "").strip()).strip("-").lower()
+    return (s or "clip")[:n].strip("-") or "clip"
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def fts_put(con, sha, r):
+    con.execute("DELETE FROM clips_fts WHERE sha256=?", (sha,))
+    con.execute("INSERT INTO clips_fts(sha256, app, bundle_id, window_title, device) VALUES (?,?,?,?,?)",
+                (sha, r.get("app") or "", r.get("bundle_id") or "", r.get("window_title") or "", r.get("device") or ""))
+
+
+def item_count(con):
+    return con.execute("SELECT count(*) FROM clips").fetchone()[0]
+
+
+def row_of(r, why=None, score=None):
+    """A clips row -> the one row shape every library answers with (search_library's computerAnswer)."""
+    started = r["started_at"]
+    title = f"{r['app'] or 'Unknown app'}: {r['window_title'] or '(no window title)'} ({started[:16].replace('T', ' ')}Z)"
+    values = {
+        "asset-kind": "recording", "app": r["app"], "bundleId": r["bundle_id"], "windowTitle": r["window_title"],
+        "device": r["device"], "startedAt": started, "endedAt": r["ended_at"], "durationMs": r["duration_ms"],
+        "width": r["width"], "height": r["height"], "fps": r["fps"], "codec": r["codec"], "bytes": r["bytes"],
+        "mark": r["mark"], "sha256": r["sha256"],
+    }
+    if r["fixture"]:
+        values["fixture"] = True
+    row = {"key": r["sha256"], "title": title, "kind": ITEM_KIND,
+           "values": {k: v for k, v in values.items() if v not in (None, "")},
+           "location": {"path": dev_path(r["path"])}}
+    if why is not None:
+        row["why"] = why
+    if score is not None:
+        row["score"] = score
+    return row
+
+
+# ------------------------------------------------------------------ add
+def safe_incoming(rel):
+    rel = str(rel or "").strip()
+    if not rel:
+        raise Refusal("path is empty")
+    if rel.startswith("/") or rel.startswith("~") or re.match(r"^[A-Za-z]:[\\/]", rel):
+        raise Refusal(f"path must be relative to {INCOMING}/: {rel!r}")
+    if any(p == ".." for p in re.split(r"[\\/]+", rel)):
+        raise Refusal(f"path may not climb out of {INCOMING}/: {rel!r}")
+    base = INCOMING.resolve()
+    full = (INCOMING / rel).resolve()
+    if base not in full.parents:
+        raise Refusal(f"path resolves outside {INCOMING}/: {rel!r}")
+    if not full.is_file():
+        raise Refusal(f"no file at {INCOMING}/{rel}")
+    return full
+
+
+# Synap's runner gives every recipe step its job's folder (synap-cli src/lib/host/recipe-run.ts JOB_DIR_ENV); a pod file
+# it downloaded for the job is <job folder>/in/<name>.
+JOB_DIR_ENV = "SYNAP_JOB_DIR"
+BARE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")
+
+
+def downloaded_file(p):
+    """A file Synap's runner downloaded from the pod for THIS job (library.add with a pod file): directly in the
+    `in/` folder of the job folder the runner names ($SYNAP_JOB_DIR), a regular file (never a link), nothing else. It
+    is copied into the library and left where it is (the runner removes its job folder)."""
+    p = str(p or "").strip()
+    job = os.environ.get(JOB_DIR_ENV, "")
+    if not job or not os.path.isabs(job):
+        raise Refusal(f"an absolute path is only the file Synap's runner downloaded for this job, and no job folder is named (${JOB_DIR_ENV}): {p!r}")
+    inbox = os.path.join(os.path.realpath(job), "in")
+    name = os.path.basename(p)
+    if not BARE_NAME.match(name) or os.path.realpath(os.path.dirname(p)) != inbox:
+        raise Refusal(f"an absolute path must be a file of this job's {inbox}/: {p!r}")
+    try:
+        st = os.lstat(p)
+    except OSError:
+        raise Refusal(f"no file at {p}")
+    if not stat.S_ISREG(st.st_mode):
+        raise Refusal(f"{p} is not a regular file")
+    return Path(inbox) / name
+
+
+def load_meta(raw, literal=False):
+    """The clip's info: a JSON object, or (direct use only) @file / - for stdin. The recipe form passes
+    `literal=True`: the pod's value is the JSON itself, never a path to read on this computer."""
+    if isinstance(raw, dict):
+        meta = raw
+    else:
+        s = str(raw or "").strip()
+        if literal and (s == "-" or s.startswith("@")):
+            raise Refusal("meta must be the JSON object itself (no @file, no -)")
+        if s == "-":
+            s = sys.stdin.read()
+        elif s.startswith("@"):
+            s = Path(s[1:]).read_text(encoding="utf-8")
+        try:
+            meta = json.loads(s or "{}")
+        except ValueError as e:
+            raise Refusal(f"meta is not JSON: {e}")
+    if not isinstance(meta, dict):
+        raise Refusal("meta must be a JSON object")
+    if "startedAt" not in meta:
+        raise Refusal("meta.startedAt is required (the clip's date files it under clips/YYYY/MM/)")
+    for k in INT_META:
+        if meta.get(k) not in (None, ""):
+            try:
+                meta[k] = int(round(float(meta[k])))
+            except (TypeError, ValueError):
+                raise Refusal(f"meta.{k} must be a number")
+    if meta.get("fps") not in (None, ""):
+        try:
+            meta["fps"] = float(meta["fps"])
+        except (TypeError, ValueError):
+            raise Refusal("meta.fps must be a number")
+    return meta
+
+
+def cmd_add(rel, meta_raw, allow_download=False):
+    """Add one clip. `rel` is relative to _incoming/ (moved into the library), or, from the recipe form only
+    (`allow_download`), the absolute path of the file Synap's runner downloaded from the pod (copied)."""
+    downloaded = allow_download and str(rel or "").strip().startswith("/")
+    src = downloaded_file(rel) if downloaded else safe_incoming(rel)
+    meta = load_meta(meta_raw)
+    started = parse_time(meta["startedAt"], "meta.startedAt")
+    ended = parse_time(meta["endedAt"], "meta.endedAt") if meta.get("endedAt") else None
+    size = src.stat().st_size
+    if size == 0:
+        raise Refusal(f"{rel} is empty")
+    if meta.get("bytes") not in (None, "") and int(meta["bytes"]) != size:
+        raise Refusal(f"{rel} is {size} bytes but meta.bytes says {meta['bytes']}: the copy is incomplete, kept in _incoming")
+    sha = sha256_file(src)
+    with write_lock():
+        con = connect()
+        old = con.execute("SELECT * FROM clips WHERE sha256=?", (sha,)).fetchone()
+        if old and Path(old["path"]).is_file():
+            if not downloaded and src.resolve() != Path(old["path"]).resolve():
+                src.unlink()  # the same bytes are already in the library
+            return {"row": row_of(old), "itemCount": item_count(con), "added": False}
+        ext = src.suffix.lower() if re.fullmatch(r"\.[A-Za-z0-9]{1,8}", src.suffix or "") else ".bin"
+        day = started.astimezone(timezone.utc)
+        folder = CLIPS / f"{day:%Y}" / f"{day:%m}"
+        folder.mkdir(parents=True, exist_ok=True)
+        stem = f"{day:%Y%m%dT%H%M%SZ}_{slug(meta.get('app'))}_{sha[:8]}"
+        dest = folder / f"{stem}{ext}"
+        if dest.exists():
+            stem = f"{stem}_{sha[8:16]}"
+            dest = folder / f"{stem}{ext}"
+        sidecar = folder / f"{stem}.json"
+        rec = {
+            "sha256": sha, "path": str(dest), "rel_path": str(dest.relative_to(ROOT)),
+            "app": meta.get("app"), "bundle_id": meta.get("bundleId"), "window_title": meta.get("windowTitle"),
+            "device": meta.get("device"), "started_at": iso(started), "ended_at": iso(ended) if ended else None,
+            "duration_ms": meta.get("durationMs"), "width": meta.get("width"), "height": meta.get("height"),
+            "fps": meta.get("fps"), "codec": meta.get("codec"), "bytes": size, "mark": "none", "mark_ref": None,
+            "marked_at": None, "fixture": 1 if meta.get("fixture") else 0, "added_at": now_iso(),
+            "meta_json": json.dumps(meta, ensure_ascii=False, sort_keys=True),
+        }
+        if old:  # its file vanished: the row is replaced by this copy
+            con.execute("DELETE FROM clips WHERE sha256=?", (sha,))
+        cols = ",".join(rec)
+        con.execute(f"INSERT INTO clips ({cols}) VALUES ({','.join('?' * len(rec))})", list(rec.values()))
+        fts_put(con, sha, rec)
+        if downloaded:
+            # Another disk (the runner's work folder): copied under a temporary name in the clip's folder, checked,
+            # then renamed, so the library never holds half a clip. The download stays the runner's.
+            part = folder / f".{stem}{ext}.part"
+            try:
+                shutil.copyfile(src, part)
+                if sha256_file(part) != sha:
+                    raise Refusal(f"the copy of {src} into the library does not match its sha256: nothing added")
+                os.replace(part, dest)
+            except BaseException:
+                con.rollback()
+                part.unlink(missing_ok=True)
+                raise
+        else:
+            os.replace(src, dest)  # same filesystem (/data): an atomic rename
+        try:
+            write_sidecar(dest, sidecar, rec, meta)
+            con.commit()
+        except BaseException:
+            con.rollback()
+            if downloaded:
+                dest.unlink(missing_ok=True)
+            else:
+                os.replace(dest, src)
+            sidecar.unlink(missing_ok=True)
+            raise
+        r = con.execute("SELECT * FROM clips WHERE sha256=?", (sha,)).fetchone()
+        return {"row": row_of(r), "itemCount": item_count(con), "added": True}
+
+
+def sidecar_path(clip_path):
+    p = Path(clip_path)
+    return p.with_suffix(".json") if p.suffix != ".json" else p.with_name(p.name + ".meta.json")
+
+
+def write_sidecar(dest, sidecar, rec, meta):
+    body = {"sha256": rec["sha256"], "file": dest.name, "bytes": rec["bytes"], "mark": rec["mark"],
+            "markRef": rec.get("mark_ref"), "addedAt": rec["added_at"], "meta": meta}
+    tmp = sidecar.with_name(sidecar.name + ".tmp")
+    tmp.write_text(json.dumps(body, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    os.replace(tmp, sidecar)
+
+
+# ------------------------------------------------------------------ search
+def fts_query(text, any_word=False):
+    words = [w for w in re.findall(r"\w+", text or "", re.UNICODE) if w]
+    if not words:
+        return None
+    return (" OR " if any_word else " ").join(f'"{w}"*' for w in words)
+
+
+def norm_date(value, what):
+    s = str(value).strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return s  # a day: compared as a prefix / day boundary below
+    return iso(parse_time(s, what))
+
+
+def filter_sql(f):
+    if not isinstance(f, dict):
+        raise Refusal("each filter is {field, operator, value}", VALID_FIELDS)
+    field = str(f.get("field", "")).removeprefix("properties.")
+    op = str(f.get("operator") or "equals")
+    value = f.get("value")
+    if field not in FIELDS:
+        raise Refusal(f"screenlib cannot filter on {field!r}", VALID_FIELDS)
+    col, typ = FIELDS[field]
+    col = f"c.{col}"  # the search joins clips (c) with clips_fts, which has columns of the same names
+    if op == "is_empty":
+        return f"({col} IS NULL OR {col} = '')", []
+    if op == "is_not_empty":
+        return f"({col} IS NOT NULL AND {col} != '')", []
+    if op in ("in", "not_in"):
+        vals = value if isinstance(value, list) else [v.strip() for v in str(value or "").split(",") if v.strip()]
+        if not vals:
+            raise Refusal(f"{field} {op} needs a list of values", VALID_FIELDS)
+        conv = [conv_value(typ, v, field) for v in vals]
+        coll = " COLLATE NOCASE" if typ == "text" else ""
+        neg = "NOT " if op == "not_in" else ""
+        return f"{col}{coll} {neg}IN ({','.join('?' * len(conv))})", conv
+    if value in (None, ""):
+        raise Refusal(f"{field} {op} needs a value", VALID_FIELDS)
+    if op in ("contains", "not_contains"):
+        if typ != "text":
+            raise Refusal(f"{field} is not text: {op} does not apply", VALID_FIELDS)
+        esc = str(value).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        neg = "NOT " if op == "not_contains" else ""
+        return f"COALESCE({col},'') {neg}LIKE ? ESCAPE '\\'", [f"%{esc}%"]
+    cmp = {"equals": "=", "not_equals": "!=", "greater_than": ">", "greater_than_or_equal": ">=",
+           "less_than": "<", "less_than_or_equal": "<="}.get(op)
+    if not cmp:
+        raise Refusal(f"screenlib does not know the operator {op!r}", VALID_FIELDS)
+    if typ == "text":
+        return f"{col} {cmp} ? COLLATE NOCASE", [str(value)]
+    if typ == "date":
+        v = norm_date(value, field)
+        if len(v) == 10:  # a bare day
+            if cmp == "=":
+                return f"substr({col},1,10) = ?", [v]
+            if cmp == "!=":
+                return f"substr({col},1,10) != ?", [v]
+            if cmp in (">", "<="):  # after that day / up to its end
+                nxt = (datetime.fromisoformat(v) + timedelta(days=1)).strftime("%Y-%m-%d")
+                return f"{col} {'>=' if cmp == '>' else '<'} ?", [nxt + "T00:00:00.000Z"]
+            return f"{col} {cmp} ?", [v + "T00:00:00.000Z"]
+        return f"{col} {cmp} ?", [v]
+    return f"{col} {cmp} ?", [conv_value(typ, value, field)]
+
+
+def conv_value(typ, v, field):
+    if typ == "num":
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            raise Refusal(f"{field} is a number: {v!r} is not", VALID_FIELDS)
+    if typ == "date":
+        v = norm_date(v, field)
+        return v
+    return str(v)
+
+
+def search(text=None, filters=(), limit=10):
+    t0 = time.time()
+    limit = max(1, min(int(limit or 10), 50))
+    where, params = [], []
+    for f in filters:
+        sql, p = filter_sql(f)
+        where.append(sql)
+        params += p
+    if not DB_PATH.is_file():
+        return {"rows": [], "matched": 0, "engine": "screenlib", "note": "Nothing is indexed yet."}
+    con = connect(readonly=True)
+    note = None
+
+    def run(q):
+        w = list(where)
+        ps = list(params)
+        if q:
+            sql = ("SELECT c.*, bm25(clips_fts, 0.0, 3.0, 1.0, 5.0, 1.0) AS rank FROM clips_fts JOIN clips c"
+                   " ON c.sha256 = clips_fts.sha256 WHERE clips_fts MATCH ?")
+            ps = [q] + ps
+            order = "rank, c.started_at DESC"
+        else:
+            sql = "SELECT c.*, 0.0 AS rank FROM clips c WHERE 1=1"
+            order = "c.started_at DESC"
+        if w:
+            sql += " AND " + " AND ".join(w)
+        total = con.execute(f"SELECT count(*) FROM ({sql})", ps).fetchone()[0]
+        rows = con.execute(f"{sql} ORDER BY {order} LIMIT ?", ps + [limit]).fetchall()
+        return total, rows
+
+    q = fts_query(text)
+    matched, rows = run(q)
+    if q and matched == 0 and len(re.findall(r"\w+", text or "")) > 1:
+        matched2, rows2 = run(fts_query(text, any_word=True))
+        if rows2:
+            note = "No clip matched every word: these match some of them."
+            matched, rows = matched2, rows2
+    words = [w.lower() for w in re.findall(r"\w+", text or "")]
+    result = []
+    for rank, r in enumerate(rows):
+        why = []
+        for name, col in (("app", "app"), ("windowTitle", "window_title"), ("bundleId", "bundle_id"),
+                          ("device", "device")):
+            hay = (r[col] or "").lower()
+            if words and any(w in hay for w in words):
+                why.append(f"{name}: {r[col]}")
+        if not words:
+            why.append("newest first" if not filters else "matches the filters")
+        result.append(row_of(r, why=why[:5], score=round(1 / (60 + rank + 1), 4)))
+    answer = {"rows": result, "matched": matched, "engine": "screenlib", "ms": int((time.time() - t0) * 1000)}
+    if note:
+        answer["note"] = note
+    return answer
+
+
+def check_location(location):
+    loc = str(location or "").strip()
+    path = loc.split(":", 1)[1] if ":" in loc and not loc.startswith("/") else loc
+    if "/" + path.strip("/") != "/" + str(ROOT).strip("/"):
+        raise Refusal(f"{location!r} is not this screen library ({dev_path(ROOT)})")
+
+
+# ------------------------------------------------------------------ marks, prune, remove
+def find_clip(con, sha):
+    s = str(sha or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{8,64}", s):
+        raise Refusal(f"{sha!r} is not a sha256 (8 to 64 hex characters)")
+    rows = con.execute("SELECT * FROM clips WHERE sha256 LIKE ?", (s + "%",)).fetchall()
+    if not rows:
+        raise Refusal(f"no clip {s}")
+    if len(rows) > 1:
+        raise Refusal(f"{s} names {len(rows)} clips: give more of the sha256")
+    return rows[0]
+
+
+def cmd_mark(sha, mark, ref=None):
+    if mark not in MARKS:
+        raise Refusal(f"mark is one of {', '.join(MARKS)}")
+    with write_lock():
+        con = connect()
+        r = find_clip(con, sha)
+        con.execute("UPDATE clips SET mark=?, mark_ref=?, marked_at=? WHERE sha256=?",
+                    (mark, ref if mark != "none" else None, now_iso(), r["sha256"]))
+        r = con.execute("SELECT * FROM clips WHERE sha256=?", (r["sha256"],)).fetchone()
+        sc = sidecar_path(r["path"])
+        if sc.is_file():
+            body = json.loads(sc.read_text(encoding="utf-8"))
+            body.update({"mark": r["mark"], "markRef": r["mark_ref"], "markedAt": r["marked_at"]})
+            tmp = sc.with_name(sc.name + ".tmp")
+            tmp.write_text(json.dumps(body, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+            os.replace(tmp, sc)
+        con.commit()
+        return {"row": row_of(r), "mark": r["mark"]}
+
+
+def inside_clips(p):
+    """A clip's file, only when it is inside ROOT/clips (a row edited by hand never deletes elsewhere)."""
+    full = Path(p).resolve()
+    base = CLIPS.resolve()
+    if base not in full.parents:
+        raise Refusal(f"{p} is not inside {CLIPS}: not deleted")
+    return full
+
+
+def delete_clip(con, r):
+    inside_clips(r["path"]).unlink(missing_ok=True)
+    inside_clips(sidecar_path(r["path"])).unlink(missing_ok=True)
+    con.execute("DELETE FROM clips WHERE sha256=?", (r["sha256"],))
+    con.execute("DELETE FROM clips_fts WHERE sha256=?", (r["sha256"],))
+
+
+def cmd_prune(days, dry_run):
+    days = int(days)
+    if days < 1:
+        raise Refusal("days must be at least 1")
+    cutoff = iso(datetime.now(timezone.utc) - timedelta(days=days))
+    with write_lock():
+        con = connect()
+        old = "started_at < ?"
+        spared = {m: con.execute(f"SELECT count(*) FROM clips WHERE {old} AND mark=?", (cutoff, m)).fetchone()[0]
+                  for m in ("promoted", "keep")}
+        doomed = con.execute(f"SELECT * FROM clips WHERE {old} AND mark='none' ORDER BY started_at",
+                             (cutoff,)).fetchall()
+        listed = [{"key": r["sha256"], "path": dev_path(r["path"]), "startedAt": r["started_at"],
+                   "bytes": r["bytes"]} for r in doomed]
+        if not dry_run:
+            for r in doomed:
+                delete_clip(con, r)
+            con.commit()
+        answer = {"dryRun": bool(dry_run), "days": days, "cutoff": cutoff, "count": len(doomed),
+                  "bytes": sum(r["bytes"] for r in doomed), "spared": spared, "itemCount": item_count(con),
+                  "clips": listed[:200]}
+        if not dry_run:
+            with open(PRUNE_LOG, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"at": now_iso(), "days": days, "cutoff": cutoff, "count": len(doomed),
+                                     "bytes": answer["bytes"], "spared": spared,
+                                     "keys": [c["key"] for c in listed]}) + "\n")
+        return answer
+
+
+def cmd_remove(sha):
+    with write_lock():
+        con = connect()
+        r = find_clip(con, sha)
+        delete_clip(con, r)
+        con.commit()
+        return {"removed": r["sha256"], "path": dev_path(r["path"]), "itemCount": item_count(con)}
+
+
+# ------------------------------------------------------------------ stats, show, card
+def stats_of(con):
+    def group(col):
+        return {(k if k is not None else "(none)"): n for k, n in con.execute(
+            f"SELECT {col}, count(*) FROM clips GROUP BY {col} ORDER BY count(*) DESC")}
+    n, total, dur, oldest, newest, last_add = con.execute(
+        "SELECT count(*), COALESCE(sum(bytes),0), COALESCE(sum(duration_ms),0), min(started_at), max(started_at),"
+        " max(added_at) FROM clips").fetchone()
+    incoming = [p for p in INCOMING.rglob("*") if p.is_file()] if INCOMING.is_dir() else []
+    du = shutil.disk_usage(ROOT if ROOT.exists() else "/")
+    return {"clips": n, "bytes": total, "hours": round(dur / 3_600_000, 2), "oldest": oldest, "newest": newest,
+            "lastAdded": last_add, "fixtures": con.execute("SELECT count(*) FROM clips WHERE fixture=1").fetchone()[0],
+            "byApp": group("app"), "byDevice": group("device"), "byMark": group("mark"),
+            "incoming": {"files": len(incoming), "bytes": sum(p.stat().st_size for p in incoming)},
+            "disk": {"free": du.free, "total": du.total}, "db": str(DB_PATH), "root": dev_path(ROOT)}
+
+
+def cmd_stats():
+    if not DB_PATH.is_file():
+        connect().close()
+    return stats_of(connect(readonly=True))
+
+
+def cmd_show(sha):
+    con = connect(readonly=True)
+    r = find_clip(con, sha)
+    d = dict(r)
+    d["meta"] = json.loads(d.pop("meta_json"))
+    d["location"] = dev_path(d["path"])
+    return d
+
+
+def load_pod_cfg():
+    return json.loads(POD_CFG.read_text(encoding="utf-8")) if POD_CFG.is_file() else {}
+
+
+def gib(b):
+    return f"{b / 1024 ** 3:.2f} GiB"
+
+
+def card_markdown(con, cfg):
+    s = stats_of(con)
+    lib = cfg.get("entity") or "<library id>"
+    apps = ", ".join(f"{k} ({v})" for k, v in list(s["byApp"].items())[:12]) or "none yet"
+    devices = ", ".join(f"{k} ({v})" for k, v in s["byDevice"].items()) or "none yet"
+    marks = ", ".join(f"{k} {v}" for k, v in s["byMark"].items()) or "none yet"
+    gaps = []
+    if s["clips"] == 0:
+        gaps.append("No clip yet: no Mac has sent one.")
+    if s["incoming"]["files"]:
+        gaps.append(f"{s['incoming']['files']} file(s) wait in _incoming/ ({gib(s['incoming']['bytes'])}): "
+                    "sent but not added, or refused.")
+    if s["fixtures"]:
+        gaps.append(f"{s['fixtures']} fixture clip(s) (test data) are indexed.")
+    untitled = con.execute("SELECT count(*) FROM clips WHERE COALESCE(window_title,'')=''").fetchone()[0]
+    if untitled:
+        gaps.append(f"{untitled} clip(s) have no window title: only app, device and time find them.")
+    return "\n".join([
+        "### What is in it",
+        "",
+        f"Screen recordings, one clip per app session: **{s['clips']} clips**, "
+        f"{s['hours']} h, {gib(s['bytes'])}. Recorded from {s['oldest'] or '-'} to {s['newest'] or '-'}.",
+        f"- Apps: {apps}",
+        f"- Devices: {devices}",
+        f"- Marks: {marks} (promoted = uploaded to the pod as a content-asset recording; keep = never pruned)",
+        "",
+        "### Fields (filter on these)",
+        "",
+        "app, bundleId, windowTitle, device, startedAt, endedAt, durationMs, width, height, fps, codec, bytes, mark. "
+        "Words match app, bundle id, window title and device (prefix match, all words, else any word).",
+        "",
+        "### How to search",
+        "",
+        f'- `search_library({{library: "{lib}", query: "gmail"}})`: clips whose app or window title says it.',
+        f'- `search_library({{library: "{lib}", filters: [{{field: "app", operator: "equals", value: "Claude"}}, '
+        '{field: "startedAt", operator: "greater_than_or_equal", value: "2026-12-01"}]})`',
+        f'- `search_library({{library: "{lib}", query: "pull request", filters: [{{field: "device", operator: '
+        '"equals", value: "Example-Mac"}]})`',
+        "",
+        "A row points at its clip by a <computer>:<path> and sha256, never a URL or the bytes. To use a clip in a film, "
+        "promote it (it becomes a content-asset of asset-kind recording in Content OS).",
+        "",
+        "### Retention and gaps",
+        "",
+        f"Clips older than {DEFAULT_PRUNE_DAYS} days marked none are deleted daily (screenlib-prune.timer); promoted "
+        "and keep clips are never deleted. Free on its disk: " + gib(s["disk"]["free"]) + ".",
+        *[f"- {g}" for g in gaps],
+        "",
+        "### Where",
+        "",
+        f"Stored on {HOST}: {s['root']} (clips/YYYY/MM/<clip> + <clip>.json sidecar). Engine: screenlib "
+        f"(capability screen-recorder, recipes library-search, library-add, library-prune). Index {s['db']}. "
+        f"Last added {s['lastAdded'] or '-'}. Card written {now_iso()}.",
+    ]) + "\n"
+
+
+def cmd_card(sync=False, show=False, force=False, session=None):
+    con = connect(readonly=True) if DB_PATH.is_file() else connect()
+    cfg = load_pod_cfg()
+    body = card_markdown(con, cfg)
+    CARD_DIR.mkdir(parents=True, exist_ok=True)
+    path = CARD_DIR / "screen.md"
+    path.write_text(body, encoding="utf-8")
+    answer = {"card": str(path), "chars": len(body)}
+    if show:
+        print(body, file=sys.stderr)
+    if sync:
+        doc = cfg.get("document")
+        if not doc:
+            raise Refusal(f"no pod document in {POD_CFG} (key document)")
+        stable = re.sub(r"(Card written|Free on its disk:) [^\n.]+(\.\d+Z)?", r"\1 -", body)
+        digest = hashlib.sha1(stable.encode()).hexdigest()
+        state_p = CARD_DIR / ".synced.json"
+        state = json.loads(state_p.read_text()) if state_p.is_file() else {}
+        if state.get("screen") == digest and not force:
+            answer["sync"] = "unchanged since the last sync, nothing sent (--force to resend)"
+            return answer
+        env = dict(os.environ)
+        sess = session or cfg.get("session")
+        if sess:
+            env["SYNAP_SESSION_ID"] = sess
+        with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8", dir=INDEX) as tf:
+            tf.write(body)
+        try:
+            r = subprocess.run(["synap", "doc", "update", doc, "--section", "card", "--section-title",
+                                "Library card (generated by screenlib)", "--file", tf.name, "--json"], env=env,
+                               capture_output=True, text=True, timeout=120)
+        finally:
+            os.unlink(tf.name)
+        try:
+            j = json.loads(r.stdout)
+            status = j.get("status") or "ok"
+            pid = j.get("proposalId") or (j.get("proposal") or {}).get("id")
+        except ValueError:
+            status, pid = ((r.stdout or r.stderr).strip().splitlines() or ["?"])[-1], None
+        if r.returncode == 0:
+            state["screen"] = digest
+            state_p.write_text(json.dumps(state))
+        answer["sync"] = {"exit": r.returncode, "status": status, **({"proposal": pid} if pid else {})}
+    return answer
+
+
+# ------------------------------------------------------------------ cli
+def cmd_version():
+    """Print the version only when this computer can run the engine: Python 3.9+ and SQLite with FTS5."""
+    if sys.version_info < (3, 9):
+        print(f"screenlib needs Python 3.9 or later (this is {sys.version.split()[0]})", file=sys.stderr)
+        return 1
+    try:
+        sqlite3.connect(":memory:").execute("CREATE VIRTUAL TABLE t USING fts5(x)")
+    except sqlite3.Error as e:
+        print(f"screenlib needs SQLite with FTS5 ({e})", file=sys.stderr)
+        return 1
+    print(f"screenlib {VERSION}")
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="screenlib", description=__doc__.split("\n\n")[0])
+    p.add_argument("--root", help="the library's folder (default: $SCREENLIB_ROOT, else /data/screen-library)")
+    p.add_argument("--version", action="store_true", help="the version, once Python 3.9+ and SQLite FTS5 are checked")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("add")
+    a.add_argument("path")
+    a.add_argument("meta")
+    s = sub.add_parser("search")
+    s.add_argument("text", nargs="*")
+    s.add_argument("--app")
+    s.add_argument("--device")
+    s.add_argument("--bundle")
+    s.add_argument("--mark", choices=MARKS)
+    s.add_argument("--since")
+    s.add_argument("--until")
+    s.add_argument("--limit", type=int, default=10)
+    # The capability's `list-apps` recipe runs on every system it installs on: a library computer records nothing.
+    sub.add_parser("list-apps")
+    rc = sub.add_parser("recipe")
+    rc.add_argument("form", choices=("search", "add", "prune"))
+    rc.add_argument("args", nargs="*")
+    sub.add_parser("stats")
+    sh = sub.add_parser("show")
+    sh.add_argument("sha")
+    m = sub.add_parser("mark")
+    m.add_argument("sha")
+    m.add_argument("mark", choices=MARKS)
+    m.add_argument("--ref")
+    pr = sub.add_parser("prune")
+    pr.add_argument("--days", type=int, default=DEFAULT_PRUNE_DAYS)
+    pr.add_argument("--dry-run", action="store_true")
+    rm = sub.add_parser("remove")
+    rm.add_argument("sha")
+    c = sub.add_parser("card")
+    c.add_argument("--sync", action="store_true")
+    c.add_argument("--print", action="store_true")
+    c.add_argument("--force", action="store_true")
+    c.add_argument("--session")
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv[:1] == ["--version"]:
+        return cmd_version()
+    a = p.parse_args(argv)
+    if a.root:
+        root = os.path.expanduser(a.root)
+        if not os.path.isabs(root) or ".." in Path(root).parts:
+            out({"error": f"--root must be a full path: {a.root!r}"})
+            return 2
+        set_root(root)
+    if a.cmd != "list-apps":
+        if ROOT is None:
+            out({"error": "which library? pass --root <folder> (or set SCREENLIB_ROOT)"})
+            return 2
+        if not ROOT.is_dir():
+            out({"error": f"the library folder {ROOT} is not there (is its disk mounted?)"})
+            return 2
+    try:
+        if a.cmd == "list-apps":
+            out([])
+        elif a.cmd == "add":
+            out(cmd_add(a.path, a.meta))
+        elif a.cmd == "search":
+            filters = []
+            for field, val in (("app", a.app), ("device", a.device), ("bundleId", a.bundle), ("mark", a.mark)):
+                if val:
+                    filters.append({"field": field, "operator": "equals", "value": val})
+            if a.since:
+                filters.append({"field": "startedAt", "operator": "greater_than_or_equal", "value": a.since})
+            if a.until:
+                filters.append({"field": "startedAt", "operator": "less_than", "value": a.until})
+            out(search(" ".join(a.text), filters, a.limit))
+        elif a.cmd == "recipe":
+            args = a.args
+            want = {"search": 4, "add": 3, "prune": 3}[a.form]
+            if len(args) != want:
+                raise Refusal(f"recipe {a.form} takes {want} values, got {len(args)}")
+            check_location(args[0])
+            loc = str(args[0]).strip()
+            if ":" in loc and not loc.startswith("/"):
+                set_root(ROOT, loc.split(":", 1)[0])  # the rows name the computer the pod knows this library on
+            if a.form == "search":
+                try:
+                    filters = json.loads(args[2] or "[]")
+                except ValueError:
+                    raise Refusal("filters must be a JSON array", VALID_FIELDS)
+                if not isinstance(filters, list):
+                    raise Refusal("filters must be a JSON array", VALID_FIELDS)
+                out(search(args[1], filters, int(args[3] or 10)))
+            elif a.form == "add":
+                out(cmd_add(args[1], load_meta(args[2], literal=True), allow_download=True))
+            else:
+                out(cmd_prune(args[1], str(args[2]).lower() in ("yes", "true", "1")))
+        elif a.cmd == "stats":
+            out(cmd_stats())
+        elif a.cmd == "show":
+            out(cmd_show(a.sha))
+        elif a.cmd == "mark":
+            out(cmd_mark(a.sha, a.mark, a.ref))
+        elif a.cmd == "prune":
+            out(cmd_prune(a.days, a.dry_run))
+        elif a.cmd == "remove":
+            out(cmd_remove(a.sha))
+        elif a.cmd == "card":
+            out(cmd_card(a.sync, a.print, a.force, a.session))
+    except Refusal as e:
+        err = {"error": str(e)}
+        if e.valid_fields:
+            err["validFields"] = e.valid_fields
+        out(err)
+        if a.cmd == "recipe" and a.form == "search":
+            return 0  # a read answers its refusal as JSON: search_library reads `error` / `validFields`
+        print(f"screenlib: {e}", file=sys.stderr)  # a write that did not happen fails loudly (its step's detail)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

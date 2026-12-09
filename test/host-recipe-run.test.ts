@@ -23,12 +23,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
-import { runJob, type RunnerDeps } from "../src/lib/host/lease.js";
-import { defaultContext, runProcess } from "../src/lib/host/tool-run.js";
+import { readRecipeOutput, runJob, type RunnerDeps } from "../src/lib/host/lease.js";
+import { defaultContext, localPlaceholders, runProcess } from "../src/lib/host/tool-run.js";
+import { RECIPE_INPUT_MAX_BYTES } from "../src/lib/host/recipe-run.js";
+import { locationsFileOf } from "../src/lib/host/tool-setup.js";
 import type { ContainerRuntime } from "../src/lib/host/compose.js";
-import type { FinishBody, HostHub, LeasedHostJob } from "../src/lib/host/wire.js";
+import { HOST_VERB_STDOUT_CAP, type FinishBody, type HostHub, type LeasedHostJob } from "../src/lib/host/wire.js";
 
 const COPY = 'cp "$1" "$2"\n';
+const ANSWER = `printf '{"rows":[{"key":"%s"}],"note":"SEKRET"}\\n' "$1"\n`;
 const sha = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
 
 const recipe = (over: Record<string, unknown> = {}) => ({
@@ -168,6 +171,153 @@ describe("a hosted verb on this computer", () => {
     expect(fs.readdirSync(path.join(root, "work"))).toEqual([]);
   });
 
+  it("a READ recipe's answer is what its last step printed: sent as output.stdout, masked; a write recipe's only when it declares answer json", async () => {
+    const read = recipe({
+      name: "library-search",
+      params: { query: { type: "string", description: "Words.", required: true } },
+      steps: [{ program: "sh", args: ["{script:answer.sh}", "{query}"] }],
+      scripts: [{ name: "answer.sh", sha256: sha(ANSWER), source: ANSWER }],
+      effect: "read",
+    });
+    const manifest = { placement: { runsOn: ["computer"] }, install: {}, recipes: [read] };
+    const readJob = { ...job({ manifest, recipe: "library-search", parameters: { query: "door" } }), inputs: {} };
+    readJob.spec = { ...readJob.spec, effect: "read" };
+    const { pod: p, deps } = pod();
+    deps.secrets = ["SEKRET"];
+    const out = await runJob(readJob, deps);
+    expect(out?.status, JSON.stringify(out?.steps)).toBe("done");
+    const output = p.finishes[0]!.output as { stdout: string; truncated?: boolean };
+    expect(JSON.parse(output.stdout)).toEqual({ rows: [{ key: "door" }], note: "[redacted]" });
+    expect(output.truncated).toBeUndefined();
+
+    // The same recipe queued as a write (no `effect`) that does NOT declare a
+    // JSON answer: what it printed stays on the computer.
+    const writeJob = { ...readJob, spec: { ...readJob.spec } };
+    delete (writeJob.spec as Record<string, unknown>).effect;
+    const second = pod();
+    await runJob(writeJob, second.deps);
+    expect(second.pod.finishes[0]!.output).toBeUndefined();
+
+    // Declared on the APPROVED recipe (`answer: "json"`): its printed answer
+    // reaches the pod (a library's `library-add` row, finding af2e24e1),
+    // masked the same way.
+    const declared = { ...read, effect: undefined, answer: "json" };
+    const optIn = { ...writeJob, installation: { ...writeJob.installation, manifest: { ...manifest, recipes: [declared] } } };
+    const third = pod();
+    third.deps.secrets = ["SEKRET"];
+    await runJob(optIn, third.deps);
+    expect(JSON.parse((third.pod.finishes[0]!.output as { stdout: string }).stdout)).toEqual({ rows: [{ key: "door" }], note: "[redacted]" });
+
+    // Or forwarded by the pod on the job's spec, the way `effect` travels.
+    const fourth = pod();
+    await runJob({ ...writeJob, spec: { ...writeJob.spec, answer: "json" } }, fourth.deps);
+    expect(fourth.pod.finishes[0]!.output).toBeDefined();
+  });
+
+  it("a recipe reads the installation's settings: {setting:<key>} filled from the lease (a folder's ~ expanded), and a read recipe's JSON answer reaches the pod (choicesFrom)", async () => {
+    // The recorder's `list-apps` shape (backend#1592's fixture): a READ recipe, answer json, that also reads a setting.
+    const LIST = `printf '[{"value":"com.apple.Safari","label":"Safari"},{"value":"%s"}]\\n' "$1"\n`;
+    const listApps = recipe({
+      name: "list-apps",
+      params: {},
+      steps: [{ program: "sh", args: ["{script:list.sh}", "{setting:storage}"] }],
+      scripts: [{ name: "list.sh", sha256: sha(LIST), source: LIST }],
+      effect: "read",
+      answer: "json",
+    });
+    const j = job({
+      recipe: "list-apps",
+      parameters: {},
+      manifest: {
+        placement: { runsOn: ["computer"] },
+        install: { [process.platform]: { steps: [] } },
+        settings: { version: 2, fields: [{ key: "storage", label: "Storage folder", type: "folder", required: true }] },
+        recipes: [listApps],
+      },
+    });
+    j.installation.settings = { storage: "~/Rec" };
+    j.installation.settingsVersion = 2;
+    j.spec = { ...j.spec, effect: "read" };
+    delete j.inputs;
+    const { pod: p, deps } = pod();
+    const out = await runJob(j, deps);
+    expect(out?.status, JSON.stringify(out?.steps)).toBe("done");
+    expect(p.runs[0]![2]).toBe(path.join(os.homedir(), "Rec"));
+    expect(JSON.parse((p.finishes[0]!.output as { stdout: string }).stdout)).toEqual([
+      { value: "com.apple.Safari", label: "Safari" },
+      { value: path.join(os.homedir(), "Rec") },
+    ]);
+  });
+
+  it("a write recipe's JSON answer is masked by shape: whole subtrees under credential keys, credential values; a row's key and a title saying Secret are kept", async () => {
+    const answer = {
+      row: { key: "a".repeat(64), title: "Secret: launch plan", note: "auth Bearer abc.def-123", author: "Antoine" },
+      token: "t0k3n",
+      tokens: ["a", "b"],
+      credentials: { pass: "x" },
+      auth: { value: "x" },
+      nested: { client_secret: "cs", list: [{ apiKey: "k1" }, { sessionId: "s" }, { cookie: "c" }] },
+      values: [
+        "ghp_abcdefghijklmnopqrstuv",
+        "github_pat_11ABCDEFGHIJKLMNOPQRSTUV",
+        "glpat-abcdefghijklmnopqrst",
+        "npm_abcdefghijklmnopqrstuvwxyz0123456789",
+        "xoxe-1234567890-abcdef",
+        "AKIAABCDEFGHIJKLMNOP",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop",
+      ],
+      added: true,
+    };
+    const LEAKY = `cat <<'JSON'\n${JSON.stringify(answer)}\nJSON\n`;
+    const write = recipe({
+      name: "library-add",
+      params: {},
+      steps: [{ program: "sh", args: ["{script:add.sh}"] }],
+      scripts: [{ name: "add.sh", sha256: sha(LEAKY), source: LEAKY }],
+      answer: "json",
+    });
+    const manifest = { placement: { runsOn: ["computer"] }, install: {}, recipes: [write] };
+    const writeJob = { ...job({ manifest, recipe: "library-add", parameters: {} }), inputs: {} };
+    const { pod: p, deps } = pod();
+    expect((await runJob(writeJob, deps))?.status, JSON.stringify(p.finishes[0]?.steps)).toBe("done");
+    const sent = JSON.parse((p.finishes[0]!.output as { stdout: string }).stdout);
+    expect(sent).toEqual({
+      row: { key: "a".repeat(64), title: "Secret: launch plan", note: "auth Bearer [redacted]", author: "Antoine" },
+      token: "[redacted]",
+      tokens: "[redacted]",
+      credentials: "[redacted]",
+      auth: "[redacted]",
+      nested: { client_secret: "[redacted]", list: [{ apiKey: "[redacted]" }, { sessionId: "[redacted]" }, { cookie: "[redacted]" }] },
+      values: Array(7).fill("[redacted]"),
+      added: true,
+    });
+  });
+
+  it("a write recipe that prints nothing, or plain text, sends no answer: its answer is its files", async () => {
+    // copy-through prints nothing.
+    const { pod: quiet, deps } = pod();
+    expect((await runJob(job(), deps))?.status).toBe("done");
+    expect(quiet.finishes[0]!.output).toBeUndefined();
+    expect(quiet.finishes[0]!.files).toHaveLength(1);
+
+    // A write recipe whose program chatters on stdout: not an answer.
+    const CHATTER = 'echo "copying $1"\ncp "$1" "$2"\n';
+    // Even with `answer: "json"` declared, plain text is not an answer.
+    const chatty = recipe({ answer: "json", steps: [{ program: "sh", args: ["{script:copy.sh}", "{in}", "{out}"] }], scripts: [{ name: "copy.sh", sha256: sha(CHATTER), source: CHATTER }] });
+    const manifest = { placement: { runsOn: ["computer"] }, install: {}, recipes: [chatty] };
+    const second = pod();
+    expect((await runJob(job({ manifest }), second.deps))?.status).toBe("done");
+    expect(second.pod.finishes[0]!.output).toBeUndefined();
+  });
+
+  it("a read recipe's stdout past the cap is cut at its start and says so", () => {
+    const big = "x".repeat(HOST_VERB_STDOUT_CAP + 10);
+    const out = readRecipeOutput(big);
+    expect(Buffer.byteLength(out.stdout, "utf8")).toBe(HOST_VERB_STDOUT_CAP);
+    expect(out.truncated).toBe(true);
+    expect(readRecipeOutput("{}")).toEqual({ stdout: "{}" });
+  });
+
   it("a pinned program replaces the bare name", async () => {
     const { pod: p, deps } = pod();
     const manifest = {
@@ -267,5 +417,106 @@ describe("a hosted verb on this computer", () => {
     const out = await runJob(j, deps);
     expect(out?.status).toBe("done");
     expect(paths[0]?.split(path.delimiter)[0]).toBe(full);
+  });
+});
+
+describe("library.add from a pod file (backend#1680): the runner downloads it, the engine files it", () => {
+  const SCREENLIB = path.resolve(__dirname, "../native/screenlib/screenlib");
+  // The catalog's `library-add` with a `file` param (the pod passes the pod file's id; the runner its local copy).
+  const libraryAdd = {
+    name: "library-add",
+    description: "File a clip in the library.",
+    params: {
+      location: { type: "string", description: "The library's location.", required: true },
+      file: { type: "file", description: "The clip, a pod file.", required: true },
+      meta: { type: "string", description: "The clip's info.", required: true },
+    },
+    steps: [{ program: "recorder", args: ["--root", "{setting:storage}", "recipe", "add", "--", "{location}", "{file}", "{meta}"] }],
+    gotchas: ["None."],
+    effect: "write",
+    answer: "json",
+  };
+
+  it("the downloaded file's path is one screenlib takes: copied into the library, its row the JSON answer, the job folder gone", async () => {
+    const lib = path.join(root, "library");
+    fs.mkdirSync(lib);
+    const j = job({
+      recipe: "library-add",
+      parameters: { location: `devbox:${lib}`, file: FILE_ID, meta: JSON.stringify({ app: "Mail", startedAt: "2026-12-07T10:00:00Z", bytes: 5 }) },
+      manifest: {
+        placement: { runsOn: ["computer"] },
+        install: { [process.platform]: { steps: [], bins: { recorder: SCREENLIB } } },
+        settings: { version: 1, fields: [{ key: "storage", label: "Storage folder", type: "folder", required: true }] },
+        recipes: [libraryAdd],
+      },
+    });
+    j.installation.settings = { storage: lib };
+    j.spec = { ...j.spec, answer: "json", libraryAdd: "lib-1", relayFile: FILE_ID };
+    j.inputs = { file: [{ fileEntityId: FILE_ID, url: INPUT_URL, expiresAt: "", name: "0-clip.mp4", mimeType: "video/mp4", size: 5 }] };
+    const { pod: p, deps } = pod();
+    const out = await runJob(j, deps);
+    expect(out?.status, JSON.stringify(out?.steps)).toBe("done");
+    // The engine was handed the runner's download (<work>/job-<id>/in/<name>), never a path the pod chose.
+    expect(p.runs[0]!.at(-2)).toBe(path.join(root, "work", `job-${j.id}`, "in", "0-clip.mp4"));
+    const answer = JSON.parse((p.finishes[0]!.output as { stdout: string }).stdout) as { added: boolean; row: { key: string; location: { path: string } } };
+    expect(answer.added).toBe(true);
+    expect(answer.row.key).toBe(sha("hello"));
+    const filed = answer.row.location.path.replace(/^devbox:/, "");
+    expect(fs.readFileSync(filed, "utf8")).toBe("hello");
+    expect(filed.startsWith(path.join(lib, "clips"))).toBe(true);
+    expect(fs.readdirSync(path.join(root, "work"))).toEqual([]);
+  });
+});
+
+describe("the job's inputs and folder (backend#1680 review round)", () => {
+  it("a download that is not the size the pod said fails the job before any step runs (incomplete)", async () => {
+    const j = job();
+    j.inputs = { in: [{ ...j.inputs!.in![0]!, size: 6 }] };
+    const { pod: p, deps } = pod();
+    const out = await runJob(j, deps);
+    expect(out?.status).toBe("failed");
+    expect(out?.steps?.find((s) => !s.ok)?.detail).toMatch(/arrived as 5 bytes, the pod said 6: incomplete/);
+    expect(p.runs).toEqual([]);
+  });
+
+  it("an input over the cap is never downloaded", async () => {
+    const j = job();
+    j.inputs = { in: [{ ...j.inputs!.in![0]!, size: RECIPE_INPUT_MAX_BYTES + 1 }] };
+    const { pod: p, deps } = pod();
+    const out = await runJob(j, deps);
+    expect(out?.status).toBe("failed");
+    expect(out?.steps?.find((s) => !s.ok)?.detail).toMatch(/over the \d+ a job takes/);
+    expect(p.runs).toEqual([]);
+  });
+
+  it("every step is told its job's folder (SYNAP_JOB_DIR): an engine checks a downloaded file is THIS job's", async () => {
+    const SAY = `printf '{"dir":"%s"}\\n' "$SYNAP_JOB_DIR"\n`;
+    const read = recipe({
+      name: "where",
+      params: {},
+      steps: [{ program: "sh", args: ["{script:say.sh}"] }],
+      scripts: [{ name: "say.sh", sha256: sha(SAY), source: SAY }],
+      effect: "read",
+    });
+    const j = { ...job({ manifest: { placement: { runsOn: ["computer"] }, install: {}, recipes: [read] }, recipe: "where", parameters: {} }), inputs: {} };
+    j.spec = { ...j.spec, effect: "read" };
+    const { pod: p, deps } = pod();
+    expect((await runJob(j, deps))?.status).toBe("done");
+    expect(JSON.parse((p.finishes[0]!.output as { stdout: string }).stdout).dir).toBe(path.join(root, "work", `job-${j.id}`));
+  });
+
+  it("a hosted verb's lease brings the tool's locations.json up to date (a library made after the install)", async () => {
+    const j = job();
+    const loc = { computerId: "c-1", computerName: "devbox", path: "/data/x", location: "devbox:/data/x", libraryId: "lib-late" };
+    j.installation.locations = { storeOn: loc };
+    const { deps } = pod();
+    expect((await runJob(j, deps))?.status).toBe("done");
+    const file = locationsFileOf(localPlaceholders(), "media-ffmpeg");
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({ storeOn: loc });
+    // A lease that says nothing about locations (an older pod) changes nothing.
+    const quiet = job();
+    expect((await runJob(quiet, pod().deps))?.status).toBe("done");
+    expect(fs.existsSync(file)).toBe(true);
+    fs.rmSync(file, { force: true });
   });
 });

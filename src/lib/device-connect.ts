@@ -113,6 +113,8 @@ export function buildDeviceRequestBody(opts: {
     // the pod offers "reuse this computer" only on exact equality with the hostname an
     // enrolled computer asked under (`agentMetadata->>'hostname'`, machine-connect.ts).
     // The create door takes no display name; the person names the computer on approval.
+    // The keys' label is `normalizeComputerName` of this same hostname (machine-instance.ts),
+    // and the pod applies that rule to both when it matches a key to this computer.
     hostname: opts.hostname.slice(0, 253) || "computer",
     platform: opts.platform,
     agents,
@@ -505,10 +507,15 @@ export async function ensureComputerEnrolled(
     confirm?: (message: string) => Promise<boolean>;
     connect?: typeof connectThisComputer;
   } = {}
-): Promise<{ enrolled: true; computerKey: string } | { enrolled: false; message: string }> {
+): Promise<{ enrolled: true; computerKey: string; computerName?: string } | { enrolled: false; message: string }> {
   const profiles = (deps.profiles ?? (await import("./pod.js")).listPodProfiles)();
   const enrolled = computerProfileFor(podUrl, profiles);
-  if (enrolled) return { enrolled: true, computerKey: enrolled.config.hubApiKey };
+  if (enrolled)
+    return {
+      enrolled: true,
+      computerKey: enrolled.config.hubApiKey,
+      ...(enrolled.config.computerName ? { computerName: enrolled.config.computerName } : {}),
+    };
   const command = enrolCommand(podUrl, profiles);
   const message = notEnrolledMessage(podUrl, then, command);
   const saved = profiles.find((p) => normPodUrl(p.config.podUrl) === normPodUrl(podUrl));
@@ -526,6 +533,6 @@ export async function ensureComputerEnrolled(
   if (!(await confirm(`Connect this computer to ${podHost(podUrl)} now?`))) return { enrolled: false, message };
   const connected = await (deps.connect ?? connectThisComputer)(podUrl, { name: saved.name });
   return connected?.credential === "computer"
-    ? { enrolled: true, computerKey: connected.hubApiKey }
+    ? { enrolled: true, computerKey: connected.hubApiKey, ...(connected.computerName ? { computerName: connected.computerName } : {}) }
     : { enrolled: false, message };
 }

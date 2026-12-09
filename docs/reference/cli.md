@@ -4,7 +4,7 @@
 
 Synap CLI — connect AI agents to your data pod
 
-246 commands. Hidden commands and hidden options are omitted here (5 hidden commands); `cli.json` lists them with `"hidden": true`.
+265 commands. Hidden commands and hidden options are omitted here (5 hidden commands); `cli.json` lists them with `"hidden": true`.
 
 Every command also accepts `-h, --help`.
 
@@ -25,6 +25,7 @@ Every command also accepts `-h, --help`.
 - [`synap versions`](#synap-versions) — Show LOCAL vs NPM vs CONTROL-PLANE vs POD version drift for workspace-templates, api-types, and capabilities
 - [`synap whoami`](#synap-whoami) — Show key owner vs EFFECTIVE user (+ isAgent), scopes/workspace, and flag env-vs-surface key divergence
 - [`synap wait`](#synap-wait) — Wait for a devbox job, a PR's checks or merge, or an Actions run; the status line shows the wait
+- [`synap ship`](#synap-ship) — Ship this branch: refuse a wrong tree, follow a merged base, run pnpm preflight, push once, gate the sha on the devbox, open the PR, mark it ready on green, record it and hold the session
 - [`synap update`](#synap-update) — Show how to update the CLI
 - [`synap switch`](#synap-switch) — Switch active pod (interactive picker if no name given)
 - [`synap connections`](#synap-connections) — Show everything connected: which pod each agent points at, and which tools the pod has connected
@@ -57,6 +58,21 @@ Every command also accepts `-h, --help`.
 - [`synap capture`](#synap-capture) — Capture knowledge: smart `capture "<free text>"` (AI structures it). For canonical typed Knowledge, use `create entity --profile=knowledge --props='{"knowledgeForm":"fact\|caution\|convention"}'`.
 - [`synap import`](#synap-import) — Import files, folders, or URLs into the pod (AI capture pipeline, or Superwhisper store-first)
 - [`synap upload`](#synap-upload) — Upload a file to the pod as an entity (>10MB goes direct to storage: video ≤500MB, audio ≤100MB, zip ≤200MB)
+- [`synap record`](#synap-record) — Record the windows of the apps you chose while one is in front (Synap Recorder, macOS), and send the clips to your screen library. It installs from Synap (capability screen-recorder); these commands ask the pod
+  - [`synap record install`](#synap-record-install) — Ask the pod to install Synap Recorder on this Mac (capability screen-recorder) with these settings, run the install here, and retire an earlier install's LaunchAgents
+  - [`synap record start`](#synap-record-start) — Turn Synap Recorder back on (its login item, written by Synap); the worker sends its clips every minute
+  - [`synap record stop`](#synap-record-stop) — Turn Synap Recorder off until `start` (as Login Items does; its open clip is finished); clips already recorded are still sent
+  - [`synap record status`](#synap-record-status) — What records now, what waits to be sent and why
+  - [`synap record apps`](#synap-record-apps) — The apps recorded while in front
+    - [`synap record apps list`](#synap-record-apps-list) — List the recorded apps
+    - [`synap record apps add`](#synap-record-apps-add) — Record an app, by bundle id, by name (Mail), or default-browser
+    - [`synap record apps defaults`](#synap-record-apps-defaults) — Record the suggested apps: Claude, the Synap browser, Mail, and Gmail windows of the default browser
+    - [`synap record apps remove`](#synap-record-apps-remove) — Stop recording an app (bundle id or name)
+  - [`synap record config`](#synap-record-config) — Print the recorder's settings (the ones Synap wrote for this Mac)
+    - [`synap record config set`](#synap-record-config-set) — Change one setting through the pod (storage, library, apps, windowTitles, mode, bufferMinutes, keepFreeGB, fps, maxHeight); --local: one of the sender's own (podUrl, key.source, keepLocalDays, expireUnsentDays, promoteWorkspaceId)
+  - [`synap record keep`](#synap-record-keep) — Buffer mode: keep and send the clips of the last N minutes
+  - [`synap record send`](#synap-record-send) — One pass over the outbox: copy each clip to the library and index it; the Mac's copy is deleted only once the pod confirms
+  - [`synap record promote`](#synap-record-promote) — Upload a library clip to the pod as a recording (content-asset, kind recording) and mark it promoted
 - [`synap subscribe`](#synap-subscribe) — Stream pod events as NDJSON (long-poll)
 - [`synap home`](#synap-home) — Show the active workspace's home bento layout (what cells are on screen)
 - [`synap context`](#synap-context) — Session-start context: knowledge, proposals, tasks, active sessions
@@ -154,6 +170,8 @@ Every command also accepts `-h, --help`.
 - [`synap agents`](#synap-agents) — Manage agent principals on your pod (one per program per computer; local keys are a cache)
   - [`synap agents list`](#synap-agents-list) — List your agents on this pod (one per program per computer). Use --local for ~/.synap cache only.
   - [`synap agents add`](#synap-agents-add) — Bring an agent into the pod: a program on this computer (claude-code, codex, hermes, … : one agent per computer), your own (--name → URL + key), or pick from this machine (no kind)
+  - [`synap agents duties`](#synap-agents-duties) — What an agent can be for on this pod: its duties (official and its own), each with one sentence
+    - [`synap agents duties add`](#synap-agents-duties-add) — Ask to add a duty to this pod: filed for your review with this computer's key, listed once approved
   - [`synap agents adopt`](#synap-agents-adopt) — Save the key this OS user already holds for an engine as the agent <job> (mints and revokes nothing)
   - [`synap agents create`](#synap-agents-create) — Deprecated — use `synap agents add` (same flags)
   - [`synap agents rotate-key`](#synap-agents-rotate-key) — Rotate the Hub Protocol API key for an agent (local cache only)
@@ -184,9 +202,10 @@ Every command also accepts `-h, --help`.
 - [`synap view`](#synap-view) — Manage views
   - [`synap view create`](#synap-view-create) — Create a view (table, kanban, bento, …)
   - [`synap view list`](#synap-view-list) — List views in the active workspace
-  - [`synap view arrange`](#synap-view-arrange) — Replace the widget arrangement of a bento view
+  - [`synap view arrange`](#synap-view-arrange) — Replace the cell arrangement of a bento view
 - [`synap explain`](#synap-explain) — Full capability map — what Synap can do and how (no network required)
 - [`synap open`](#synap-open) — Open in the Synap desktop app. Use: open <kind> <id> or open <id> (auto-resolves type)
+- [`synap surfaces`](#synap-surfaces) — Every surface one object carries: views, documents, bentos, cells and pages anchored to it
 - [`synap doc`](#synap-doc) — Create and update documents on the pod (markdown, or an html page)
   - [`synap doc create`](#synap-doc-create) — Create a new document: markdown, or an html page pod admin runs
   - [`synap doc update`](#synap-doc-update) — Update a document's content: the whole body, or one section (--section). Governed: an agent's edit is proposed.
@@ -194,8 +213,8 @@ Every command also accepts `-h, --help`.
 - [`synap cell`](#synap-cell) — Define and bundle frame cells for the Synap runtime
   - [`synap cell define`](#synap-cell-define) — Create or update a frame cell on the pod from ESM source
   - [`synap cell build`](#synap-cell-build) — Bundle a multi-file cell/app into a single ESM module the runtime expects
-- [`synap artifact`](#synap-artifact) — Create HTML artifacts as Synap cells: an HTML/JS page that opens in the desktop app and can read pod data
-  - [`synap artifact create`](#synap-artifact-create) — Define a cell from a local HTML file (governed: an agent key files a proposal)
+- [`synap artifact`](#synap-artifact) — Retired: an HTML artifact is an html document now (synap doc create --type html)
+  - [`synap artifact create`](#synap-artifact-create) — Retired alias of `synap doc create --type html --file <file>`: makes an html document (to define a cell from source: synap cell define)
 - [`synap connect-service`](#synap-connect-service) — Connect an external service (Google, GitHub, Notion, Linear, Slack, …)
 - [`synap tools`](#synap-tools) — Install, check and remove a capability's tool on this computer (connect/sync/disconnect/schema: deprecated, use `synap cap`)
   - [`synap tools list`](#synap-tools-list) — List the tools the pod records on this computer, with their state and last check
@@ -284,7 +303,8 @@ Full setup: connect to a Synap pod and install the skill
 | `--api-key <key>` | Hub Protocol API key (skip key generation) |  |
 | `-y, --yes` | Accept the defaults, no prompts (connects the agents found on this machine) |  |
 | `--agents <list>` | Agents to connect, comma-separated: claude-code,codex,cursor |  |
-| `--as <job>` | Give the agent this computer adds a job (e.g. --as "Agent sessions"); one engine |  |
+| `--as <duty>` | Give the agent this computer adds a duty of the pod's catalog, by slug or name (e.g. --as reviewer); one engine. List them: synap agents duties |  |
+| `--duty <duty>` | The same as --as |  |
 | `--json` | Print a JSON summary on stdout: {podUrl, connected, notApproved, failed, pairLink, exitCode} |  |
 
 ```text
@@ -524,6 +544,38 @@ Exit codes:
   1  failed (a red gate; a failed or cancelled check; closed unmerged; run failed)
   2  timeout (--timeout, default 4h)
   3  infra (devbox infra / died / refused / NOT-RUN), or the probe kept failing until the timeout
+```
+
+## `synap ship`
+
+```
+synap ship [options]
+```
+
+Ship this branch: refuse a wrong tree, follow a merged base, run pnpm preflight, push once, gate the sha on the devbox, open the PR, mark it ready on green, record it and hold the session
+
+| Option | Description | Default |
+|---|---|---|
+| `--session <id>` | The pod session (default: HEAD's Pod-Session trailer, else the bound session) |  |
+| `--dry-run` | Read everything, write nothing: print each step it would take |  |
+| `--base <branch>` | The branch this one is stacked on (default: the open PR's base) |  |
+| `--neg-ref <ref>` | Negative control (a negctl/<branch> ref): rides the gate as NEG_REF and must go red |  |
+| `--test <path>` | Also gate this test file (repeatable): the tests that reference a changed symbol | `[]` |
+| `--name <job>` | Devbox job name (default: from the branch) |  |
+| `--title <text>` | PR title (default: the first commit's subject) |  |
+| `--body-file <file>` | PR summary (default: the commit list); the gate lines and Pod session are added |  |
+| `--depends-on <ref>` | Depends-On: line, e.g. backend#1697 (repeatable) | `[]` |
+| `--companion <ref>` | Companion: line, e.g. app-bases@<branch> (repeatable) | `[]` |
+| `--split <kind>` | Split: deploy-first \| contract-first \| revert-unit (a second PR of the session) |  |
+| `--draft` | Keep the PR a draft (a lane waiting for its lead's review) |  |
+| `--no-wait` | Queue the gate and exit 4; run ship again to read it (it joins the job) |  |
+| `--no-fetch` | Do not fetch origin first |  |
+| `--gate-timeout <minutes>` | Stop waiting for the gate after this many minutes: exit 4 (default 90) |  |
+| `--host <host>` | The devbox ssh host (default devbox) |  |
+
+```text
+Exit: 0 shipped (or the dry-run plan) · 1 a problem or a red gate · 2 refused · 3 INFRA (not a verdict) · 4 still waiting (run it again: it joins the job).
+Never: a merge, an enqueue, --force, a push to main, HUSKY=0. A private repo (no PR) ends at the gate and prints the land line.
 ```
 
 ## `synap update`
@@ -1037,6 +1089,214 @@ Examples:
   synap upload ./launch.mp4 --workspace <id>
   synap upload ./report.pdf --open
 ```
+
+## `synap record`
+
+```
+synap record [options] [command]
+```
+
+Record the windows of the apps you chose while one is in front (Synap Recorder, macOS), and send the clips to your screen library. It installs from Synap (capability screen-recorder); these commands ask the pod
+
+Subcommands: [`install`](#synap-record-install), [`start`](#synap-record-start), [`stop`](#synap-record-stop), [`status`](#synap-record-status), [`apps`](#synap-record-apps), [`config`](#synap-record-config), [`keep`](#synap-record-keep), [`send`](#synap-record-send), [`promote`](#synap-record-promote)
+
+```text
+Examples:
+  synap record install --storage "~/Synap/Recordings" --library <library id> --default-apps
+  synap record apps add Mail
+  synap record apps add default-browser --window Gmail
+  synap record config set keepFreeGB 10
+  synap record config set storage /Volumes/T7/Recordings
+  synap record status
+  synap record stop | start            # turn it off / on at login (Login Items)
+```
+
+## `synap record install`
+
+```
+synap record install [options]
+```
+
+Ask the pod to install Synap Recorder on this Mac (capability screen-recorder) with these settings, run the install here, and retire an earlier install's LaunchAgents
+
+| Option | Description | Default |
+|---|---|---|
+| `--storage <folder>` | Where clips wait on this Mac (an external disk works; default ~/Synap/Recordings) |  |
+| `--library <id>` | The library the clips are sent to (e.g. your Screen library's id) |  |
+| `--mode <all\|buffer>` | all: send every clip; buffer: keep the last minutes, send what `keep` saves |  |
+| `--default-apps` | Record the suggested apps: Claude, the Synap browser, Mail, and Gmail windows of the default browser |  |
+
+## `synap record start`
+
+```
+synap record start [options]
+```
+
+Turn Synap Recorder back on (its login item, written by Synap); the worker sends its clips every minute
+
+## `synap record stop`
+
+```
+synap record stop [options]
+```
+
+Turn Synap Recorder off until `start` (as Login Items does; its open clip is finished); clips already recorded are still sent
+
+## `synap record status`
+
+```
+synap record status [options]
+```
+
+What records now, what waits to be sent and why
+
+| Option | Description | Default |
+|---|---|---|
+| `--json` | Output as JSON |  |
+
+## `synap record apps`
+
+```
+synap record apps [options] [command]
+```
+
+The apps recorded while in front
+
+Subcommands: [`list`](#synap-record-apps-list), [`add`](#synap-record-apps-add), [`defaults`](#synap-record-apps-defaults), [`remove`](#synap-record-apps-remove)
+
+## `synap record apps list`
+
+```
+synap record apps list [options]
+```
+
+List the recorded apps
+
+| Option | Description | Default |
+|---|---|---|
+| `--json` | Output as JSON |  |
+
+## `synap record apps add`
+
+```
+synap record apps add [options] <app>
+```
+
+Record an app, by bundle id, by name (Mail), or default-browser
+
+| Argument | Required | Description |
+|---|---|---|
+| `app` | yes |  |
+
+| Option | Description | Default |
+|---|---|---|
+| `--window <title>` | Only its windows whose title contains this text (e.g. Gmail) |  |
+| `--name <name>` | The name shown for it |  |
+
+## `synap record apps defaults`
+
+```
+synap record apps defaults [options]
+```
+
+Record the suggested apps: Claude, the Synap browser, Mail, and Gmail windows of the default browser
+
+## `synap record apps remove`
+
+```
+synap record apps remove [options] <app>
+```
+
+Stop recording an app (bundle id or name)
+
+| Argument | Required | Description |
+|---|---|---|
+| `app` | yes |  |
+
+| Option | Description | Default |
+|---|---|---|
+| `--window <title>` | Only the rule with this window title |  |
+
+## `synap record config`
+
+```
+synap record config [options] [command]
+```
+
+Print the recorder's settings (the ones Synap wrote for this Mac)
+
+| Option | Description | Default |
+|---|---|---|
+| `--json` | Output as JSON only |  |
+| `--path` | Print the settings file's path |  |
+
+Subcommands: [`set`](#synap-record-config-set)
+
+## `synap record config set`
+
+```
+synap record config set [options] <key> <value>
+```
+
+Change one setting through the pod (storage, library, apps, windowTitles, mode, bufferMinutes, keepFreeGB, fps, maxHeight); --local: one of the sender's own (podUrl, key.source, keepLocalDays, expireUnsentDays, promoteWorkspaceId)
+
+| Argument | Required | Description |
+|---|---|---|
+| `key` | yes |  |
+| `value` | yes |  |
+
+| Option | Description | Default |
+|---|---|---|
+| `--local` | Set the sender's own setting in ~/.synap/recorder.json |  |
+
+## `synap record keep`
+
+```
+synap record keep [options] <minutes>
+```
+
+Buffer mode: keep and send the clips of the last N minutes
+
+| Argument | Required | Description |
+|---|---|---|
+| `minutes` | yes |  |
+
+| Option | Description | Default |
+|---|---|---|
+| `--json` | Output as JSON |  |
+
+## `synap record send`
+
+```
+synap record send [options]
+```
+
+One pass over the outbox: copy each clip to the library and index it; the Mac's copy is deleted only once the pod confirms
+
+| Option | Description | Default |
+|---|---|---|
+| `--retry` | Try again the clips the library refused |  |
+| `--quiet` | Only what changed, timestamped (the worker's sender) |  |
+| `--json` | Output as JSON |  |
+
+## `synap record promote`
+
+```
+synap record promote [options] <clip>
+```
+
+Upload a library clip to the pod as a recording (content-asset, kind recording) and mark it promoted
+
+| Argument | Required | Description |
+|---|---|---|
+| `clip` | yes |  |
+
+| Option | Description | Default |
+|---|---|---|
+| `--workspace <id>` | The space to file it in (default: the promoteWorkspaceId setting) |  |
+| `--path <remotePath>` | The clip's path in the library, for a clip not sent from this Mac |  |
+| `--sha <sha256>` | The clip's sha256, with --path |  |
+| `--json` | Output as JSON |  |
 
 ## `synap subscribe`
 
@@ -1554,7 +1814,7 @@ Run this computer's work: the sessions handed to an agent, and the installs the 
 | `--allowed-tools <list>` | Comma-separated Claude tools allowed without asking (the pod MCP server is always added) |  |
 | `--skip-permissions` | Launch with --dangerously-skip-permissions instead of an allow-list |  |
 | `--dry-run` | Claim and log what would launch, without launching Claude |  |
-| `--run-timeout <dur>` | How long a run may take when the agent's template wakes another program than Claude Code (e.g. 30m, 2h; default 60m) |  |
+| `--run-timeout <dur>` | How long a run may take before it is stopped (e.g. 30m, 2h); default 180m for a Claude Code run, 60m for the program an agent's template wakes |  |
 | `--protocols <list>` | Which runs this computer takes: code, work-folder (comma-separated; default both). A computer that runs no code, like the person's Mac, takes work-folder only; a design run counts as code |  |
 | `--host-only` | Run only this computer's host jobs (installs, updates, removals, checks), no agent: a server's synap-host user |  |
 | `--host-config <file>` | Host runner config (default /etc/synap-host/config.json when present) |  |
@@ -2597,7 +2857,7 @@ synap agents [options] [command]
 
 Manage agent principals on your pod (one per program per computer; local keys are a cache)
 
-Subcommands: [`list`](#synap-agents-list), [`add`](#synap-agents-add), [`adopt`](#synap-agents-adopt), [`create`](#synap-agents-create), [`rotate-key`](#synap-agents-rotate-key), [`remove`](#synap-agents-remove), [`info`](#synap-agents-info)
+Subcommands: [`list`](#synap-agents-list), [`add`](#synap-agents-add), [`duties`](#synap-agents-duties), [`adopt`](#synap-agents-adopt), [`create`](#synap-agents-create), [`rotate-key`](#synap-agents-rotate-key), [`remove`](#synap-agents-remove), [`info`](#synap-agents-info)
 
 ## `synap agents list`
 
@@ -2633,7 +2893,37 @@ Bring an agent into the pod: a program on this computer (claude-code, codex, her
 | `--project <id>` | Focus on one project (composable with --workspace) |  |
 | `--api-key <key>` | Register a key you already hold, on this machine only (mints nothing) |  |
 | `--label <label>` | Human-readable description |  |
-| `--as <job>` | Give the agent a job (e.g. --as "CRM worker"): another agent than the engine's plain one, on this computer |  |
+| `--as <duty>` | Give the agent a duty of the pod's catalog, by slug or name (e.g. --as reviewer, --as "CRM keeper"): another agent than the engine's plain one, on this computer. List them: synap agents duties |  |
+| `--duty <duty>` | The same as --as |  |
+
+## `synap agents duties`
+
+```
+synap agents duties [options] [command]
+```
+
+What an agent can be for on this pod: its duties (official and its own), each with one sentence
+
+Subcommands: [`add`](#synap-agents-duties-add)
+
+## `synap agents duties add`
+
+```
+synap agents duties add [options] <name>
+```
+
+Ask to add a duty to this pod: filed for your review with this computer's key, listed once approved
+
+| Argument | Required | Description |
+|---|---|---|
+| `name` | yes |  |
+
+| Option | Description | Default |
+|---|---|---|
+| `--sentence <text>` | What it does, in one sentence (required) |  |
+| `--skills <list>` | Skills its agent loads, comma-separated slugs |  |
+| `--write-mode <mode>` | The write mode it suggests at approval: ask-first \| create-with-undo |  |
+| `--worker` | Meant to run headless (synap worker --agent <slug>) |  |
 
 ## `synap agents adopt`
 
@@ -3094,6 +3384,7 @@ Create a view (table, kanban, bento, …)
 | `--profile <slug>` | Entity profile to display (passed as profileId) |  |
 | `--name <name>` | View name |  |
 | `--workspace <id>` | Workspace ID |  |
+| `--for <kind:id>` | Make the view for one object, e.g. entity:<id>: the view and its link land in one act (a surface on it; see synap surfaces) |  |
 | `--json` | JSON output |  |
 | `--pod-url <url>` | Pod URL override |  |
 | `--api-key <key>` | API key override |  |
@@ -3120,7 +3411,7 @@ List views in the active workspace
 synap view arrange [options] <viewId>
 ```
 
-Replace the widget arrangement of a bento view
+Replace the cell arrangement of a bento view
 
 | Argument | Required | Description |
 |---|---|---|
@@ -3128,7 +3419,7 @@ Replace the widget arrangement of a bento view
 
 | Option | Description | Default |
 |---|---|---|
-| `--file <path>` | JSON file containing widget layout (array or { widgets: [...] }) |  |
+| `--file <path>` | JSON file containing the cell layout (array or { widgets: [...] }) |  |
 | `--workspace <id>` | Workspace ID |  |
 | `--json` | JSON output |  |
 | `--pod-url <url>` | Pod URL override |  |
@@ -3139,8 +3430,8 @@ Examples:
   synap view arrange <viewId> --file layout.json
   echo '[{"id":"w1","kind":"widget","x":0,"y":0,"w":6,"h":4}]' | synap view arrange <viewId>
 
-Layout format (array of BentoWidget):
-  [{ "id": "<widgetId>", "kind": "widget|view|entity", "x": 0, "y": 0, "w": 6, "h": 4, "config": {} }]
+Layout format (array of bento cells; "widget" is the wire name of a plain cell):
+  [{ "id": "<cellId>", "kind": "widget|view|entity", "x": 0, "y": 0, "w": 6, "h": 4, "config": {} }]
 ```
 
 ## `synap explain`
@@ -3168,6 +3459,40 @@ Open in the Synap desktop app. Use: open <kind> <id> or open <id> (auto-resolves
 | `kind-or-id` | yes |  |
 | `id` | no |  |
 
+| Option | Description | Default |
+|---|---|---|
+| `--surface <surfaceId>` | Open the object on one surface attached to it (needs <kind> <id>; list them with synap surfaces) |  |
+
+## `synap surfaces`
+
+```
+synap surfaces [options] <kind> <id>
+```
+
+Every surface one object carries: views, documents, bentos, cells and pages anchored to it
+
+| Argument | Required | Description |
+|---|---|---|
+| `kind` | yes |  |
+| `id` | yes |  |
+
+| Option | Description | Default |
+|---|---|---|
+| `--workspace <id>` | Read in this workspace |  |
+| `--json` | JSON output |  |
+| `--pod-url <url>` | Pod URL override |  |
+| `--api-key <key>` | API key override |  |
+
+```text
+<kind>: entity | profile | workspace | project | track | playbook | session (a profile also by its slug).
+A store the pod could not read is listed as "unavailable": that is not "nothing there".
+
+Examples:
+  synap surfaces entity <id>
+  synap surfaces profile task --json
+  synap open entity <id> --surface <surfaceId>
+```
+
 ## `synap doc`
 
 ```
@@ -3193,6 +3518,7 @@ Create a new document: markdown, or an html page pod admin runs
 | `--file <path>` | Read content from a file (.html / .htm means --type html) |  |
 | `--type <type>` | markdown (default) or html: a page pod admin runs at /open/<id> in an isolated frame (inline only, no CDN, at most 2 MB) |  |
 | `--workspace <id>` | Workspace to create the document in |  |
+| `--for <kind:id>` | Make the document for one object, e.g. entity:<id>: the document and its link land in one act (a surface on it; see synap surfaces) |  |
 | `--open` | Open in the Synap desktop app after creation |  |
 | `--json` | JSON output |  |
 | `--pod-url <url>` | Pod URL override |  |
@@ -3204,6 +3530,7 @@ Examples:
   synap doc create --title "My Notes" --file ./notes.md --open
   echo "# Draft" | synap doc create --title "Draft"
   synap doc create --title "Weekly report" --file ./report.html
+  synap doc create --title "Brief" --file ./brief.md --for entity:<id>
 ```
 
 ## `synap doc update`
@@ -3289,7 +3616,7 @@ Create or update a frame cell on the pod from ESM source
 | `--type-key <key>` | Explicit typeKey (default: generated:<slug>) |  |
 | `--deps <json>` | Dependency map JSON. Leave it out: the frame refuses runtime deps, so bundle libraries with `synap cell build` instead |  |
 | `--view-types <list>` | Comma-separated view types this cell can render as a VIEW RENDERER, e.g. "list,table,kanban". Omit to leave an existing affinity untouched; pass "" to clear it |  |
-| `--content-kind <kind>` | What this cell renders — entity-detail \| entity-card \| entity-profile \| collection \| widget (default: widget, which is placeable but never offered as a profile renderer) |  |
+| `--content-kind <kind>` | What this cell renders — entity-detail \| entity-card \| entity-profile \| collection \| widget (default: widget, the wire value of a plain cell: placeable, but never offered as a profile renderer) |  |
 | `--workspace <id>` | Workspace to scope the cell to (default: your active workspace lens — run `synap lens` to see it) |  |
 | `--description <text>` | Short description |  |
 | `--open` | Open in the Synap desktop app after define |  |
@@ -3333,7 +3660,7 @@ Bundle a multi-file cell/app into a single ESM module the runtime expects
 | `--type-key <key>` | Explicit typeKey (used with --define) |  |
 | `--deps <json>` | Override the emitted deps map (JSON). The frame refuses runtime deps; leave it out |  |
 | `--view-types <list>` | Comma-separated view-renderer affinity (used with --define), e.g. "list,table" |  |
-| `--content-kind <kind>` | entity-detail \| entity-card \| entity-profile \| collection \| widget (used with --define) |  |
+| `--content-kind <kind>` | entity-detail \| entity-card \| entity-profile \| collection \| widget (= a plain cell; used with --define) |  |
 | `--workspace <id>` | Workspace (used with --define) |  |
 | `--description <text>` | Description (used with --define) |  |
 | `--open` | Open in browser after define (used with --define) |  |
@@ -3362,7 +3689,7 @@ Examples:
 synap artifact [options] [command]
 ```
 
-Create HTML artifacts as Synap cells: an HTML/JS page that opens in the desktop app and can read pod data
+Retired: an HTML artifact is an html document now (synap doc create --type html)
 
 Subcommands: [`create`](#synap-artifact-create)
 
@@ -3372,12 +3699,12 @@ Subcommands: [`create`](#synap-artifact-create)
 synap artifact create [options]
 ```
 
-Define a cell from a local HTML file (governed: an agent key files a proposal)
+Retired alias of `synap doc create --type html --file <file>`: makes an html document (to define a cell from source: synap cell define)
 
 | Option | Description | Default |
 |---|---|---|
 | `--html <file>` | HTML file to upload (required) |  |
-| `--name <name>` | Cell name (default: filename) |  |
+| `--name <name>` | Document title (default: filename) |  |
 | `--workspace <id>` | Workspace context |  |
 | `--open` | Open in the Synap desktop app after creation |  |
 | `--json` | JSON output |  |

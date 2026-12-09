@@ -8,7 +8,14 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { deriveInstanceId, deriveInstanceLabel, readMachineId, machineInstanceId, type MachineIdSources } from "../src/lib/machine-instance.js";
+import {
+  deriveInstanceId,
+  deriveInstanceLabel,
+  normalizeComputerName,
+  readMachineId,
+  machineInstanceId,
+  type MachineIdSources,
+} from "../src/lib/machine-instance.js";
 
 const src = (over: Partial<MachineIdSources>): MachineIdSources => ({
   platform: "linux",
@@ -72,7 +79,7 @@ describe("the persisted fallback is stable across runs", () => {
 });
 
 describe("deriveInstanceLabel — the computer's NAME (display only)", () => {
-  it("is the hostname without its domain", () => {
+  it("is the hostname without the .local a Mac adds", () => {
     expect(deriveInstanceLabel("MacBook-Pro.local")).toBe("MacBook-Pro");
     expect(deriveInstanceLabel("devbox")).toBe("devbox");
   });
@@ -81,5 +88,29 @@ describe("deriveInstanceLabel — the computer's NAME (display only)", () => {
   });
   it("an empty hostname sends no name (the pod shows it unlabelled)", () => {
     expect(deriveInstanceLabel("  ")).toBeUndefined();
+  });
+});
+
+describe("normalizeComputerName — ONE rule for every door that names this computer", () => {
+  it("the hostname enrolment sends and the keys' label normalise to the same name", () => {
+    // 26 Nov: the keys said "Antoines-MacBook-Pro", the enrolled computer "Antoines-MacBook-Pro.local".
+    for (const raw of ["Antoines-MacBook-Pro.local", "Antoines-MacBook-Pro", "ip-10-0-0-1.ec2.internal", "devbox"]) {
+      expect(normalizeComputerName(raw)).toBe(deriveInstanceLabel(raw));
+    }
+    expect(normalizeComputerName("Antoines-MacBook-Pro.local")).toBe(normalizeComputerName("Antoines-MacBook-Pro"));
+  });
+  it("is the pod's rule (plainComputerName: trim, drop a trailing .local, any case), so a name normalised twice is the same", () => {
+    const podRule = (n: string) => n.trim().replace(/\.local$/i, "");
+    for (const raw of ["MacBook-Pro.local", "MacBook-Pro.LOCAL", "devbox", "ip-10-0-0-1.ec2.internal", " Antoines-MacBook-Pro.local "]) {
+      const once = normalizeComputerName(raw)!;
+      expect(once).toBe(podRule(raw));
+      expect(normalizeComputerName(once)).toBe(once);
+    }
+  });
+  it("control characters and whitespace collapse; capped at 64; nothing left = no name", () => {
+    expect(normalizeComputerName(" build\u0007  box.lan ")).toBe("build box.lan");
+    expect(normalizeComputerName("x".repeat(80))).toHaveLength(64);
+    expect(normalizeComputerName(" .local ")).toBeUndefined();
+    expect(normalizeComputerName(null)).toBeUndefined();
   });
 });

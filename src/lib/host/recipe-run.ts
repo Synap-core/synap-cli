@@ -20,13 +20,27 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { writeSecretFileNoFollow } from "../atomic-file.js";
 import { renderRecipe, findRecipe, type Recipe } from "./recipe.js";
 import { fillPlaceholders, redactSecrets, type PlaceholderValues } from "./tool.js";
 import { onPath, runProcess, toolsHome } from "./tool-run.js";
+import { readSettingsDeclaration } from "./tool-settings.js";
 import { HOST_VERB_MAX_FILES, type FinishStep, type HostHub, type HostJobFile, type LeasedHostJob } from "./wire.js";
+
+/**
+ * One input file is at most this many bytes (the pod's largest per-type cap:
+ * a video, 500 MB): a download past it is stopped and the job fails.
+ */
+export const RECIPE_INPUT_MAX_BYTES = 500 * 1024 * 1024;
+
+/**
+ * The job's folder, given to every step in its environment: an engine that
+ * takes a downloaded input (screenlib's `recipe add`) checks the path it was
+ * handed is inside THIS job's `in/`, never another file of the computer.
+ */
+export const JOB_DIR_ENV = "SYNAP_JOB_DIR";
 
 /** One step of a recipe runs at most this long (a 4K export is long; a hang is not). */
 export const RECIPE_STEP_TIMEOUT_MS = 2 * 60 * 60 * 1000;
@@ -92,6 +106,12 @@ export interface RecipeRunResult {
   files: HostJobFile[];
   /** Plain words for the log. */
   message: string;
+  /**
+   * What the LAST step printed on stdout, the computer's secrets masked. The
+   * runner sends it back for a read recipe (`output.stdout`): a read's answer
+   * is what it prints (a `library-search` recipe prints its rows).
+   */
+  stdout: string;
 }
 
 const sha256 = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
@@ -148,9 +168,24 @@ export async function runRecipe(job: LeasedHostJob, deps: RecipeRunDeps): Promis
       for (const f of files) {
         if (!BARE_NAME.test(f.name)) fail("download inputs", `${param}: ${JSON.stringify(f.name)} is not a bare file name`);
         const to = path.join(dir, "in", f.name);
+        if (f.size !== null && f.size > RECIPE_INPUT_MAX_BYTES) fail("download inputs", `${param}: ${f.name} is ${f.size} bytes, over the ${RECIPE_INPUT_MAX_BYTES} a job takes`);
         const res = await fetchImpl(f.url, { signal: deps.signal });
         if (!res.ok || !res.body) fail("download inputs", `${param}: the download answered HTTP ${res.status}`);
-        await pipeline(Readable.fromWeb(res.body as unknown as import("node:stream/web").ReadableStream), fs.createWriteStream(to));
+        // Counted as it arrives: past the cap it stops; at the end it must be the size the pod said.
+        let got = 0;
+        const count = new Transform({
+          transform(chunk: Buffer, _enc, done) {
+            got += chunk.length;
+            if (got > RECIPE_INPUT_MAX_BYTES) done(new RecipeFailure(`${param}: ${f.name} is over ${RECIPE_INPUT_MAX_BYTES} bytes: download stopped`));
+            else done(null, chunk);
+          },
+        });
+        try {
+          await pipeline(Readable.fromWeb(res.body as unknown as import("node:stream/web").ReadableStream), count, fs.createWriteStream(to));
+        } catch (err) {
+          fail("download inputs", (err as Error).message);
+        }
+        if (f.size !== null && got !== f.size) fail("download inputs", `${param}: ${f.name} arrived as ${got} bytes, the pod said ${f.size}: incomplete`);
         local.push(to);
       }
       values[param] = def.type === "files" ? local : local[0];
@@ -181,12 +216,21 @@ export async function runRecipe(job: LeasedHostJob, deps: RecipeRunDeps): Promis
 
     let rendered;
     try {
-      rendered = renderRecipe(recipe, values, { workdir: dir, scripts, bins: pinnedBins(job.installation.manifest ?? {}, deps.os, deps.values) });
+      // `{setting:<key>}` fills from the installation's approved settings (backend#1592).
+      rendered = renderRecipe(recipe, values, {
+        workdir: dir,
+        scripts,
+        bins: pinnedBins(job.installation.manifest ?? {}, deps.os, deps.values),
+        settings: job.installation.settings ?? {},
+        settingsDeclaration: readSettingsDeclaration(job.installation.manifest),
+        ...(deps.values.home ? { home: deps.values.home } : {}),
+      });
     } catch (err) {
       return fail("fill the recipe", (err as Error).message);
     }
 
     await deps.beforeSteps?.();
+    let lastStdout = "";
     for (const [i, st] of rendered.entries()) {
       deps.assertGoing?.();
       // A recipe says `python`; a Mac ships only `python3`.
@@ -195,7 +239,7 @@ export async function runRecipe(job: LeasedHostJob, deps: RecipeRunDeps): Promis
       say(`${name} ${st.args.length} argument(s)`);
       const s0 = Date.now();
       const r = await run([program, ...st.args], {
-        env: deps.env,
+        env: { ...deps.env, [JOB_DIR_ENV]: dir },
         cwd: dir,
         timeoutMs: deps.stepTimeoutMs ?? RECIPE_STEP_TIMEOUT_MS,
         signal: deps.signal,
@@ -206,6 +250,7 @@ export async function runRecipe(job: LeasedHostJob, deps: RecipeRunDeps): Promis
         fail(name, `${r.error ?? `exited ${r.exitCode}`}${said ? `: ${said}` : ""}`);
       }
       steps.push({ name, ok: true, durationMs: Date.now() - s0 });
+      lastStdout = r.stdout ?? "";
     }
 
     // Each output goes to the pod, as the work of whoever asked.
@@ -247,7 +292,13 @@ export async function runRecipe(job: LeasedHostJob, deps: RecipeRunDeps): Promis
       (e as RecipeFailure & { files: HostJobFile[] }).files = files;
       throw e;
     }
-    return { steps, files, message: `${recipe.name}: ${rendered.length} step(s), ${sent} file(s) returned` };
+    // The computer's own secrets are masked by value. Not the credential-shape
+    // masking of a step's detail (`redactSecrets`): it rewrites any
+    // `secret: …` it meets, which would corrupt a JSON answer (a sound titled
+    // "Secret: …"), and a read recipe prints data, not its environment.
+    let stdout = lastStdout;
+    for (const secret of deps.secrets ?? []) if (secret) stdout = stdout.split(secret).join("[redacted]");
+    return { steps, files, message: `${recipe.name}: ${rendered.length} step(s), ${sent} file(s) returned`, stdout };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

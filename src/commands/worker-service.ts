@@ -85,7 +85,7 @@ export interface ServiceOptions {
   skipPermissions?: boolean;
   /** Which runs this computer takes (`code`, `work-folder`); absent = the worker's default, every protocol. */
   protocols?: string;
-  /** How long a program engine's run may take (`--run-timeout`). */
+  /** How long a run may take (`--run-timeout`). */
   runTimeout?: string;
   /** Extra environment for the service, KEY=VALUE each. Never a secret. */
   env?: string[];

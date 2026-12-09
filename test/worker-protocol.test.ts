@@ -9,7 +9,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createWorker, parseProtocols, refusedProtocolLine, WORK_FOLDER_EXTRA_TOOLS } from "../src/commands/worker.js";
+import { createWorker, parseProtocols, refusedProtocolLine, refusedSessionIds, WORK_FOLDER_EXTRA_TOOLS } from "../src/commands/worker.js";
+import { REWAKE_MS } from "../src/commands/waker.js";
 import type { McpCallClient } from "../src/lib/mcp-call.js";
 
 const CODE = "33333333-3333-4333-8333-333333333333";
@@ -238,6 +239,83 @@ describe("--protocols: a computer takes only the runs it is for", () => {
     expect(pod.reads.filter((id) => id === CODE)).toHaveLength(1);
     expect(pod.reads.filter((id) => id === DESIGN)).toHaveLength(1);
     expect(said.join("\n")).toContain("takes work-folder runs only");
+  });
+
+  it("a refusal is kept: the next worker process (a --once worker the waker starts) neither reads nor refuses it again; one that takes it runs it", async () => {
+    const opts = { agent: "proto-keep", claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "synap-work"), protocols: "work-folder" };
+    const deps = (mcp: McpCallClient) => ({ mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} });
+    const first = recordingPod([CODE]);
+    const w1 = createWorker(opts, deps(first.mcp));
+    await w1.tick();
+    await w1.waitForChildren();
+    expect(first.posts).toHaveLength(1);
+    expect(Object.keys(w1.state.refused ?? {})).toEqual([CODE]);
+    // What the waker reads: refused for a worker that takes work-folder only, not for one that takes code.
+    expect([...refusedSessionIds("proto-keep", parseProtocols("work-folder"))]).toEqual([CODE]);
+    expect([...refusedSessionIds("proto-keep", parseProtocols(undefined))]).toEqual([]);
+
+    const second = recordingPod([CODE]);
+    const w2 = createWorker(opts, deps(second.mcp));
+    await w2.tick();
+    await w2.waitForChildren();
+    expect(second.reads).toEqual([]);
+    expect(second.posts).toEqual([]);
+
+    const third = recordingPod([CODE]);
+    const w3 = createWorker({ ...opts, protocols: undefined }, deps(third.mcp));
+    expect(w3.state.refused).toEqual({});
+    await w3.tick();
+    await w3.waitForChildren();
+    expect(fakeRuns()).toHaveLength(1);
+    expect(fakeRuns()[0].argv[1]).toContain(`Session: ${CODE}`);
+  });
+
+  it("a refusal stands for REWAKE_MS: an expired one is read again (and re-stamped, still refused) and is wakeable; a fresh one is not read", async () => {
+    const agentName = "proto-expire";
+    const old = new Date(Date.now() - REWAKE_MS - 60_000).toISOString();
+    const fresh = new Date().toISOString();
+    const file = path.join(os.homedir(), ".synap", "worker", agentName, "state.json");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ runs: {}, refused: { [CODE]: { protocol: "code", at: old }, [DESIGN]: { protocol: "code", at: fresh } } }));
+    // The waker wakes for the expired one only.
+    expect([...refusedSessionIds(agentName, parseProtocols("work-folder"))]).toEqual([DESIGN]);
+
+    const pod = recordingPod([CODE, DESIGN]);
+    const w = createWorker(
+      { agent: agentName, claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "synap-work"), maxParallel: "2", protocols: "work-folder" },
+      { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} }
+    );
+    await w.tick();
+    await w.waitForChildren();
+    expect(pod.reads).toEqual([CODE]);
+    expect(pod.posts.map((p) => p.channelId)).toEqual(["room-code"]);
+    expect(Date.parse(w.state.refused![CODE].at)).toBeGreaterThan(Date.parse(old));
+    expect(w.state.refused![DESIGN].at).toBe(fresh);
+    expect(fakeRuns()).toEqual([]);
+  });
+
+  it("a refusal whose room post failed is not kept (the next process tells the room); one no longer handed is forgotten", async () => {
+    const opts = { agent: "proto-blip", claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "synap-work"), protocols: "work-folder" };
+    const deps = (mcp: McpCallClient) => ({ mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} });
+    const blip = recordingPod([CODE]);
+    const refusing: McpCallClient = {
+      call: async (tool, args, extras) =>
+        tool === "synap_post_message" ? { isError: true, text: "post refused" } : blip.mcp.call(tool, args, extras),
+    };
+    const w1 = createWorker(opts, deps(refusing));
+    await w1.tick();
+    expect(w1.state.refused ?? {}).toEqual({});
+
+    const next = recordingPod([CODE]);
+    const w2 = createWorker(opts, deps(next.mcp));
+    await w2.tick();
+    expect(next.posts.map((p) => p.content)).toEqual([refusedProtocolLine("code", new Set(["work-folder"]))]);
+    expect(Object.keys(w2.state.refused ?? {})).toEqual([CODE]);
+
+    const gone = createWorker(opts, deps(recordingPod([]).mcp));
+    await gone.tick();
+    expect(gone.state.refused).toEqual({});
+    expect([...refusedSessionIds("proto-blip", parseProtocols("work-folder"))]).toEqual([]);
   });
 
   it("work-folder only: an answer in the room never resumes a code run launched before the filter", async () => {

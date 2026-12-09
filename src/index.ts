@@ -19,6 +19,7 @@ import { INIT_EXIT_HELP } from "./lib/init-exit.js";
 import { WAIT_HELP } from "./lib/wait-help.js";
 import { cliBuild, formatCliBuild } from "./lib/cli-build.js";
 import { CATALOG_KINDS } from "./commands/catalog.js";
+import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS } from "./commands/worker-timeouts.js";
 
 // The version AND the commit this build came from — a stale build is visible.
 const version = formatCliBuild(cliBuild());
@@ -48,7 +49,8 @@ program
   .addOption(new Option("--skip-is", "deprecated, ignored").hideHelp())
   .option("-y, --yes", "Accept the defaults, no prompts (connects the agents found on this machine)")
   .option("--agents <list>", "Agents to connect, comma-separated: claude-code,codex,cursor")
-  .option("--as <job>", "Give the agent this computer adds a job (e.g. --as \"Agent sessions\"); one engine")
+  .option("--as <duty>", "Give the agent this computer adds a duty of the pod's catalog, by slug or name (e.g. --as reviewer); one engine. List them: synap agents duties")
+  .option("--duty <duty>", "The same as --as")
   .option("--json", "Print a JSON summary on stdout: {podUrl, connected, notApproved, failed, pairLink, exitCode}")
   .addHelpText("after", INIT_EXIT_HELP)
   .action(async (opts) => {
@@ -270,6 +272,41 @@ program
   .action(async (kind: string, target: string, opts) => {
     const { waitCommand } = await import("./commands/wait.js");
     await waitCommand(kind, target, opts);
+  });
+
+program
+  .command("ship")
+  .description("Ship this branch: refuse a wrong tree, follow a merged base, run pnpm preflight, push once, gate the sha on the devbox, open the PR, mark it ready on green, record it and hold the session")
+  .option("--session <id>", "The pod session (default: HEAD's Pod-Session trailer, else the bound session)")
+  .option("--dry-run", "Read everything, write nothing: print each step it would take")
+  .option("--base <branch>", "The branch this one is stacked on (default: the open PR's base)")
+  .option("--neg-ref <ref>", "Negative control (a negctl/<branch> ref): rides the gate as NEG_REF and must go red")
+  .option("--test <path>", "Also gate this test file (repeatable): the tests that reference a changed symbol", collect, [])
+  .option("--name <job>", "Devbox job name (default: from the branch)")
+  .option("--title <text>", "PR title (default: the first commit's subject)")
+  .option("--body-file <file>", "PR summary (default: the commit list); the gate lines and Pod session are added")
+  .option("--depends-on <ref>", "Depends-On: line, e.g. backend#1697 (repeatable)", collect, [])
+  .option("--companion <ref>", "Companion: line, e.g. app-bases@<branch> (repeatable)", collect, [])
+  .option("--split <kind>", "Split: deploy-first | contract-first | revert-unit (a second PR of the session)")
+  .option("--draft", "Keep the PR a draft (a lane waiting for its lead's review)")
+  .option("--no-wait", "Queue the gate and exit 4; run ship again to read it (it joins the job)")
+  .option("--no-fetch", "Do not fetch origin first")
+  .option("--gate-timeout <minutes>", "Stop waiting for the gate after this many minutes: exit 4 (default 90)")
+  .option("--host <host>", "The devbox ssh host (default devbox)")
+  .addOption(new Option("--force", "refused: ship never force-pushes").hideHelp())
+  .addOption(new Option("--merge", "refused: ship never merges").hideHelp())
+  .addOption(new Option("--admin", "refused: ship never merges").hideHelp())
+  .addOption(new Option("--enqueue", "refused: the merge bot enqueues").hideHelp())
+  .addOption(new Option("--no-verify", "refused: the pre-push hook runs").hideHelp())
+  .addHelpText(
+    "after",
+    `
+Exit: 0 shipped (or the dry-run plan) · 1 a problem or a red gate · 2 refused · 3 INFRA (not a verdict) · 4 still waiting (run it again: it joins the job).
+Never: a merge, an enqueue, --force, a push to main, HUSKY=0. A private repo (no PR) ends at the gate and prints the land line.`
+  )
+  .action(async (opts) => {
+    const { shipCommand } = await import("./commands/ship.js");
+    await shipCommand(opts);
   });
 
 program
@@ -834,6 +871,147 @@ Examples:
     await uploadFile(path, opts);
   });
 
+// ─── synap record — Synap Recorder (menu-bar app + sender) ────────────────────
+const record = program
+  .command("record")
+  .description("Record the windows of the apps you chose while one is in front (Synap Recorder, macOS), and send the clips to your screen library. It installs from Synap (capability screen-recorder); these commands ask the pod")
+  .addHelpText("after", `
+Examples:
+  synap record install --storage "~/Synap/Recordings" --library <library id> --default-apps
+  synap record apps add Mail
+  synap record apps add default-browser --window Gmail
+  synap record config set keepFreeGB 10
+  synap record config set storage /Volumes/T7/Recordings
+  synap record status
+  synap record stop | start            # turn it off / on at login (Login Items)
+  `);
+
+record
+  .command("install")
+  .description("Ask the pod to install Synap Recorder on this Mac (capability screen-recorder) with these settings, run the install here, and retire an earlier install's LaunchAgents")
+  .option("--storage <folder>", "Where clips wait on this Mac (an external disk works; default ~/Synap/Recordings)")
+  .option("--library <id>", "The library the clips are sent to (e.g. your Screen library's id)")
+  .option("--mode <all|buffer>", "all: send every clip; buffer: keep the last minutes, send what `keep` saves")
+  .option("--default-apps", "Record the suggested apps: Claude, the Synap browser, Mail, and Gmail windows of the default browser")
+  .action(async (opts) => {
+    const { recordInstall } = await import("./commands/record.js");
+    await recordInstall(opts);
+  });
+
+record
+  .command("start")
+  .description("Turn Synap Recorder back on (its login item, written by Synap); the worker sends its clips every minute")
+  .action(async () => {
+    const { recordStart } = await import("./commands/record.js");
+    await recordStart();
+  });
+
+record
+  .command("stop")
+  .description("Turn Synap Recorder off until `start` (as Login Items does; its open clip is finished); clips already recorded are still sent")
+  .action(async () => {
+    const { recordStop } = await import("./commands/record.js");
+    await recordStop();
+  });
+
+record
+  .command("status")
+  .description("What records now, what waits to be sent and why")
+  .option("--json", "Output as JSON")
+  .action(async (opts) => {
+    const { recordStatus } = await import("./commands/record.js");
+    await recordStatus(opts);
+  });
+
+const recordApps = record.command("apps").description("The apps recorded while in front");
+
+recordApps
+  .command("list")
+  .description("List the recorded apps")
+  .option("--json", "Output as JSON")
+  .action(async (opts) => {
+    const { recordAppsList } = await import("./commands/record.js");
+    recordAppsList(opts);
+  });
+
+recordApps
+  .command("add <app>")
+  .description("Record an app, by bundle id, by name (Mail), or default-browser")
+  .option("--window <title>", "Only its windows whose title contains this text (e.g. Gmail)")
+  .option("--name <name>", "The name shown for it")
+  .action(async (app: string, opts) => {
+    const { recordAppsAdd } = await import("./commands/record.js");
+    await recordAppsAdd(app, opts);
+  });
+
+recordApps
+  .command("defaults")
+  .description("Record the suggested apps: Claude, the Synap browser, Mail, and Gmail windows of the default browser")
+  .action(async () => {
+    const { recordAppsDefaults } = await import("./commands/record.js");
+    await recordAppsDefaults();
+  });
+
+recordApps
+  .command("remove <app>")
+  .description("Stop recording an app (bundle id or name)")
+  .option("--window <title>", "Only the rule with this window title")
+  .action(async (app: string, opts) => {
+    const { recordAppsRemove } = await import("./commands/record.js");
+    await recordAppsRemove(app, opts);
+  });
+
+const recordConfigCmd = record
+  .command("config")
+  .description("Print the recorder's settings (the ones Synap wrote for this Mac)")
+  .option("--json", "Output as JSON only")
+  .option("--path", "Print the settings file's path")
+  .action(async (opts) => {
+    const { recordConfig } = await import("./commands/record.js");
+    recordConfig(opts);
+  });
+
+recordConfigCmd
+  .command("set <key> <value>")
+  .description("Change one setting through the pod (storage, library, apps, windowTitles, mode, bufferMinutes, keepFreeGB, fps, maxHeight); --local: one of the sender's own (podUrl, key.source, keepLocalDays, expireUnsentDays, promoteWorkspaceId)")
+  .option("--local", "Set the sender's own setting in ~/.synap/recorder.json")
+  .action(async (key: string, value: string, opts) => {
+    const { recordConfigSet } = await import("./commands/record.js");
+    await recordConfigSet(key, value, opts);
+  });
+
+record
+  .command("keep <minutes>")
+  .description("Buffer mode: keep and send the clips of the last N minutes")
+  .option("--json", "Output as JSON")
+  .action(async (minutes: string, opts) => {
+    const { recordKeep } = await import("./commands/record.js");
+    await recordKeep(minutes, opts);
+  });
+
+record
+  .command("send")
+  .description("One pass over the outbox: copy each clip to the library and index it; the Mac's copy is deleted only once the pod confirms")
+  .option("--retry", "Try again the clips the library refused")
+  .option("--quiet", "Only what changed, timestamped (the worker's sender)")
+  .option("--json", "Output as JSON")
+  .action(async (opts) => {
+    const { recordSend } = await import("./commands/record.js");
+    await recordSend(opts);
+  });
+
+record
+  .command("promote <clip>")
+  .description("Upload a library clip to the pod as a recording (content-asset, kind recording) and mark it promoted")
+  .option("--workspace <id>", "The space to file it in (default: the promoteWorkspaceId setting)")
+  .option("--path <remotePath>", "The clip's path in the library, for a clip not sent from this Mac")
+  .option("--sha <sha256>", "The clip's sha256, with --path")
+  .option("--json", "Output as JSON")
+  .action(async (clip: string, opts) => {
+    const { recordPromote } = await import("./commands/record.js");
+    await recordPromote(clip, opts);
+  });
+
 program
   .command("subscribe")
   .description("Stream pod events as NDJSON (long-poll)")
@@ -1236,7 +1414,10 @@ const worker = program
   .option("--allowed-tools <list>", "Comma-separated Claude tools allowed without asking (the pod MCP server is always added)")
   .option("--skip-permissions", "Launch with --dangerously-skip-permissions instead of an allow-list")
   .option("--dry-run", "Claim and log what would launch, without launching Claude")
-  .option("--run-timeout <dur>", "How long a run may take when the agent's template wakes another program than Claude Code (e.g. 30m, 2h; default 60m)")
+  .option(
+    "--run-timeout <dur>",
+    `How long a run may take before it is stopped (e.g. 30m, 2h); default ${DEFAULT_CLAUDE_RUN_TIMEOUT_MS / 60_000}m for a Claude Code run, ${DEFAULT_RUN_TIMEOUT_MS / 60_000}m for the program an agent's template wakes`
+  )
   .option(
     "--protocols <list>",
     "Which runs this computer takes: code, work-folder (comma-separated; default both). A computer that runs no code, like the person's Mac, takes work-folder only; a design run counts as code"
@@ -2133,10 +2314,31 @@ agents
   .addOption(new Option("--with-mcp", "deprecated, ignored: Raycast always gets the pod's MCP server").hideHelp())
   .option("--api-key <key>", "Register a key you already hold, on this machine only (mints nothing)")
   .option("--label <label>", "Human-readable description")
-  .option("--as <job>", "Give the agent a job (e.g. --as \"CRM worker\"): another agent than the engine's plain one, on this computer")
+  .option("--as <duty>", "Give the agent a duty of the pod's catalog, by slug or name (e.g. --as reviewer, --as \"CRM keeper\"): another agent than the engine's plain one, on this computer. List them: synap agents duties")
+  .option("--duty <duty>", "The same as --as")
   .action(async (kind: string | undefined, opts) => {
     const { agentsAdd } = await import("./commands/agents.js");
     await agentsAdd(kind, opts);
+  });
+
+const duties = agents
+  .command("duties")
+  .description("What an agent can be for on this pod: its duties (official and its own), each with one sentence")
+  .action(async () => {
+    const { agentsDuties } = await import("./commands/agents.js");
+    await agentsDuties();
+  });
+
+duties
+  .command("add <name>")
+  .description("Ask to add a duty to this pod: filed for your review with this computer's key, listed once approved")
+  .requiredOption("--sentence <text>", "What it does, in one sentence")
+  .option("--skills <list>", "Skills its agent loads, comma-separated slugs")
+  .option("--write-mode <mode>", "The write mode it suggests at approval: ask-first | create-with-undo")
+  .option("--worker", "Meant to run headless (synap worker --agent <slug>)")
+  .action(async (name: string, opts: { sentence?: string; skills?: string; writeMode?: string; worker?: boolean }) => {
+    const { agentsDutiesAdd } = await import("./commands/agents.js");
+    await agentsDutiesAdd(name, opts);
   });
 
 agents
@@ -2480,6 +2682,7 @@ view
   .option("--profile <slug>", "Entity profile to display (passed as profileId)")
   .option("--name <name>", "View name")
   .option("--workspace <id>", "Workspace ID")
+  .option("--for <kind:id>", "Make the view for one object, e.g. entity:<id>: the view and its link land in one act (a surface on it; see synap surfaces)")
   .option("--json", "JSON output")
   .option("--pod-url <url>", "Pod URL override")
   .option("--api-key <key>", "API key override")
@@ -2503,8 +2706,8 @@ view
 
 view
   .command("arrange <viewId>")
-  .description("Replace the widget arrangement of a bento view")
-  .option("--file <path>", "JSON file containing widget layout (array or { widgets: [...] })")
+  .description("Replace the cell arrangement of a bento view")
+  .option("--file <path>", "JSON file containing the cell layout (array or { widgets: [...] })")
   .option("--workspace <id>", "Workspace ID")
   .option("--json", "JSON output")
   .option("--pod-url <url>", "Pod URL override")
@@ -2514,8 +2717,8 @@ Examples:
   synap view arrange <viewId> --file layout.json
   echo '[{"id":"w1","kind":"widget","x":0,"y":0,"w":6,"h":4}]' | synap view arrange <viewId>
 
-Layout format (array of BentoWidget):
-  [{ "id": "<widgetId>", "kind": "widget|view|entity", "x": 0, "y": 0, "w": 6, "h": 4, "config": {} }]
+Layout format (array of bento cells; "widget" is the wire name of a plain cell):
+  [{ "id": "<cellId>", "kind": "widget|view|entity", "x": 0, "y": 0, "w": 6, "h": 4, "config": {} }]
   `)
   .action(async (viewId: string, opts) => {
     const { viewArrange } = await import("./commands/view.js");
@@ -2537,20 +2740,33 @@ program
 program
   .command("open <kind-or-id> [id]")
   .description("Open in the Synap desktop app. Use: open <kind> <id> or open <id> (auto-resolves type)")
-  .action(async (kindOrId: string, id?: string) => {
-    if (id) {
-      // open <kind> <id> — the browser's object-nav.ts is the one route
-      // table for openable kinds (21 and growing); the CLI doesn't
-      // duplicate it here. An unroutable kind still opens the app and
-      // is reported via the printed deep link (objectNavTarget decides
-      // routability on the other side).
-      const { openInBrowser } = await import("./commands/open.js");
-      await openInBrowser({ kind: kindOrId, id });
-    } else {
-      // open <id> — resolve type automatically
-      const { resolveAndOpen } = await import("./commands/open.js");
-      await resolveAndOpen(kindOrId);
-    }
+  .option("--surface <surfaceId>", "Open the object on one surface attached to it (needs <kind> <id>; list them with synap surfaces)")
+  .action(async (kindOrId: string, id: string | undefined, opts: { surface?: string }) => {
+    const { openCommand } = await import("./commands/open.js");
+    await openCommand(kindOrId, id, opts);
+  });
+
+// ─── surfaces ─────────────────────────────────────────────────────────────────
+
+program
+  .command("surfaces <kind> <id>")
+  .description("Every surface one object carries: views, documents, bentos, cells and pages anchored to it")
+  .option("--workspace <id>", "Read in this workspace")
+  .option("--json", "JSON output")
+  .option("--pod-url <url>", "Pod URL override")
+  .option("--api-key <key>", "API key override")
+  .addHelpText("after", `
+<kind>: entity | profile | workspace | project | track | playbook | session (a profile also by its slug).
+A store the pod could not read is listed as "unavailable": that is not "nothing there".
+
+Examples:
+  synap surfaces entity <id>
+  synap surfaces profile task --json
+  synap open entity <id> --surface <surfaceId>
+  `)
+  .action(async (kind: string, id: string, opts) => {
+    const { surfacesList } = await import("./commands/surfaces.js");
+    await surfacesList(kind, id, opts);
   });
 
 // ─── doc ──────────────────────────────────────────────────────────────────────
@@ -2570,6 +2786,7 @@ doc
     "markdown (default) or html: a page pod admin runs at /open/<id> in an isolated frame (inline only, no CDN, at most 2 MB)"
   )
   .option("--workspace <id>", "Workspace to create the document in")
+  .option("--for <kind:id>", "Make the document for one object, e.g. entity:<id>: the document and its link land in one act (a surface on it; see synap surfaces)")
   .option("--open", "Open in the Synap desktop app after creation")
   .option("--json", "JSON output")
   .option("--pod-url <url>", "Pod URL override")
@@ -2580,6 +2797,7 @@ Examples:
   synap doc create --title "My Notes" --file ./notes.md --open
   echo "# Draft" | synap doc create --title "Draft"
   synap doc create --title "Weekly report" --file ./report.html
+  synap doc create --title "Brief" --file ./brief.md --for entity:<id>
   `)
   .action(async (opts) => {
     const { docCreate } = await import("./commands/doc.js");
@@ -2650,7 +2868,7 @@ cell
   )
   .option(
     "--content-kind <kind>",
-    "What this cell renders — entity-detail | entity-card | entity-profile | collection | widget (default: widget, which is placeable but never offered as a profile renderer)"
+    "What this cell renders — entity-detail | entity-card | entity-profile | collection | widget (default: widget, the wire value of a plain cell: placeable, but never offered as a profile renderer)"
   )
   // NOT "omit for pod-wide": `cell.ts` resolves `opts.workspace ?? cfg.workspaceId`,
   // and `cfg.workspaceId` is the resolved lens (session › directory › env ›
@@ -2705,7 +2923,7 @@ cell
     "Override the emitted deps map (JSON). The frame refuses runtime deps; leave it out"
   )
   .option("--view-types <list>", 'Comma-separated view-renderer affinity (used with --define), e.g. "list,table"')
-  .option("--content-kind <kind>", "entity-detail | entity-card | entity-profile | collection | widget (used with --define)")
+  .option("--content-kind <kind>", "entity-detail | entity-card | entity-profile | collection | widget (= a plain cell; used with --define)")
   .option("--workspace <id>", "Workspace (used with --define)")
   .option("--description <text>", "Description (used with --define)")
   .option("--open", "Open in browser after define (used with --define)")
@@ -2735,13 +2953,13 @@ Examples:
 
 const artifact = program
   .command("artifact")
-  .description("Create HTML artifacts as Synap cells: an HTML/JS page that opens in the desktop app and can read pod data");
+  .description("Retired: an HTML artifact is an html document now (synap doc create --type html)");
 
 artifact
   .command("create")
-  .description("Define a cell from a local HTML file (governed: an agent key files a proposal)")
+  .description("Retired alias of `synap doc create --type html --file <file>`: makes an html document (to define a cell from source: synap cell define)")
   .requiredOption("--html <file>", "HTML file to upload")
-  .option("--name <name>", "Cell name (default: filename)")
+  .option("--name <name>", "Document title (default: filename)")
   .option("--workspace <id>", "Workspace context")
   .option("--open", "Open in the Synap desktop app after creation")
   .option("--json", "JSON output")

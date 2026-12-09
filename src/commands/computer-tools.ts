@@ -27,7 +27,8 @@ import { log } from "../utils/logger.js";
 export const REQUEST_PATH = "/installations/request";
 export const LIST_PATH = "/installations";
 
-export type ToolAction = "install" | "verify" | "remove";
+/** `update` re-applies the tool with changed settings (`synap record config set`); `synap tools` asks the other three. */
+export type ToolAction = "install" | "update" | "verify" | "remove";
 
 export interface RequestAnswer {
   /** approved: a job is queued for this computer. proposed: it waits for the person. */
@@ -53,7 +54,8 @@ export interface InstallationRow {
 export interface InstallationsDoor {
   /** With the person's key: their ask is approved; an agent's waits for them. */
   /** The pod derives the kind from the capability's manifest. */
-  request(body: { capabilityKey: string; action: ToolAction; computer: "me"; sessionId?: string }): Promise<RequestAnswer>;
+  /** `settings` (install / update only): the tool's settings on this computer, merged by the pod over the kept ones. */
+  request(body: { capabilityKey: string; action: ToolAction; computer: "me"; sessionId?: string; settings?: Record<string, unknown> }): Promise<RequestAnswer>;
   /** With the computer's key: what the pod records on this computer. */
   list(): Promise<InstallationRow[]>;
 }
@@ -155,6 +157,8 @@ export interface ToolsCommandOpts extends ManifestSourceOpts {
   skipModels?: boolean;
   session?: string;
   json?: boolean;
+  /** install / update: the tool's settings on this computer (`synap record`). */
+  settings?: Record<string, unknown>;
 }
 
 /** `--computer` names this computer only: installing on another one is that computer's runner. */
@@ -166,7 +170,7 @@ function computerRefusal(opts: ToolsCommandOpts): string | undefined {
   return `synap tools runs on the computer it is typed on (${computerName()}). To install on ${opts.computer}, run it there.`;
 }
 
-const PAST: Record<ToolAction, string> = { install: "Installed", verify: "Checked", remove: "Removed" };
+const PAST: Record<ToolAction, string> = { install: "Installed", update: "Updated", verify: "Checked", remove: "Removed" };
 
 /** The words for a finished job, from what it reported. */
 function finishWords(action: ToolAction, slug: string, f: FinishBody, message: string | undefined): { ok: boolean; line: string } {
@@ -191,11 +195,17 @@ export async function toolViaPod(
   action: ToolAction,
   slug: string,
   env: ToolsEnv,
-  opts: Pick<ToolsCommandOpts, "session" | "manifest">
+  opts: Pick<ToolsCommandOpts, "session" | "manifest"> & { settings?: Record<string, unknown> }
 ): Promise<{ ok: boolean; lines: Array<{ level: "success" | "error" | "warn" | "info"; text: string }> }> {
   let answer: RequestAnswer;
   try {
-    answer = await env.door.request({ capabilityKey: slug, action, computer: "me", ...(opts.session ? { sessionId: opts.session } : {}) });
+    answer = await env.door.request({
+      capabilityKey: slug,
+      action,
+      computer: "me",
+      ...(opts.session ? { sessionId: opts.session } : {}),
+      ...(opts.settings && (action === "install" || action === "update") ? { settings: opts.settings } : {}),
+    });
   } catch (err) {
     if (!isMissingDoor(err)) return { ok: false, lines: [{ level: "error", text: `${env.pod} did not take the request: ${(err as Error).message}` }] };
     if (action !== "verify") {
@@ -238,12 +248,13 @@ function say(lines: Array<{ level: "success" | "error" | "warn" | "info"; text: 
   for (const l of lines) log[l.level](l.text);
 }
 
-async function toolsAction(action: ToolAction, slug: string, opts: ToolsCommandOpts): Promise<void> {
+/** Ask the pod for one action on THIS computer and run it here. Resolves whether it is done (or asked, waiting for the person). */
+export async function toolsAction(action: ToolAction, slug: string, opts: ToolsCommandOpts): Promise<boolean> {
   const refused = computerRefusal(opts);
   if (refused) {
     log.error(refused);
     process.exitCode = 1;
-    return;
+    return false;
   }
   const ctx = defaultContext({ skipModels: opts.skipModels, say: (l) => log.info(l) });
 
@@ -253,7 +264,7 @@ async function toolsAction(action: ToolAction, slug: string, opts: ToolsCommandO
     if ("error" in loaded) {
       log.error(loaded.error);
       process.exitCode = 1;
-      return;
+      return false;
     }
     log.dim(`manifest: ${loaded.source}`);
     const dry = { ...ctx, dryRun: true };
@@ -263,7 +274,7 @@ async function toolsAction(action: ToolAction, slug: string, opts: ToolsCommandO
     else if (r.status === "dry-run") log.success(r.message);
     else log.error(r.message);
     if (r.status !== "dry-run") process.exitCode = 1;
-    return;
+    return r.status === "dry-run";
   }
 
   const { resolveHubConfig } = await import("../lib/hub-client.js");
@@ -273,7 +284,7 @@ async function toolsAction(action: ToolAction, slug: string, opts: ToolsCommandO
   if (!enrol.enrolled) {
     log.error(enrol.message);
     process.exitCode = 1;
-    return;
+    return false;
   }
   const pod = new URL(cfg.podUrl).host;
   const door = await installationsDoor(cfg.podUrl, cfg.apiKey, enrol.computerKey);
@@ -300,6 +311,7 @@ async function toolsAction(action: ToolAction, slug: string, opts: ToolsCommandO
   if (opts.json) console.log(JSON.stringify({ slug, action, ok: r.ok, lines: r.lines.map((l) => l.text) }, null, 2));
   else say(r.lines);
   if (!r.ok) process.exitCode = 1;
+  return r.ok;
 }
 
 export const toolsInstallCommand = (slug: string, opts: ToolsCommandOpts) => toolsAction("install", slug, opts);

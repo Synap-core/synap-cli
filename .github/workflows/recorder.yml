@@ -1,0 +1,349 @@
+name: Recorder (macOS)
+
+# Builds Synap Recorder (native/recorder), the small menu-bar app that records
+# the windows of the apps the person chose. This macOS runner is the only
+# place the app is compiled. synap-cli is public, so the
+# runner is free.
+#
+# Signing, in order of preference:
+#   1. Developer ID Application certificate + notarization, when the secrets
+#      exist (MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD, APPLE_TEAM_ID,
+#      NOTARY_KEY_ID, NOTARY_ISSUER_ID, NOTARY_KEY_P8_BASE64). They live in the
+#      protected environment `recorder-release` (deployment branches: main
+#      only), so only a build of main can read them: a pull request's build is
+#      always ad-hoc and never sees the certificate. macOS keys the
+#      Screen Recording permission to the signing team + bundle id
+#      (live.synap.recorder), so the permission holds across updates, and
+#      Gatekeeper opens the app without a warning.
+#   2. Ad-hoc (`codesign -s -`) otherwise, so the workflow is green before the
+#      secrets exist. macOS then asks for Screen Recording again after each
+#      new build (the ad-hoc signature changes with every binary).
+#
+# Release: a push to main whose native/recorder/VERSION has no release yet
+# publishes the zipped app AND the library engine (native/screenlib/screenlib)
+# as the GitHub release `recorder-v<VERSION>` (`--latest=false`: the CLI's own
+# releases are npm versions, never a GitHub release). The catalog capability
+# `screen-recorder` (synap-app, packages/workspace-templates) pins both by
+# sha256; the release then opens the catalog bump: a branch on synap-app made
+# by scripts/recorder-catalog-bump.mjs, which a person gates and lands
+# (landing on synap-app main publishes it).
+
+on:
+  pull_request:
+    paths:
+      - "native/recorder/**"
+      - "native/screenlib/**"
+      - "scripts/recorder-catalog-bump.mjs"
+      - ".github/workflows/recorder.yml"
+  push:
+    branches: [main]
+    paths:
+      - "native/recorder/**"
+      - "native/screenlib/**"
+      - "scripts/recorder-catalog-bump.mjs"
+      - ".github/workflows/recorder.yml"
+  workflow_dispatch:
+    inputs:
+      bump_version:
+        description: "Re-run only the catalog bump for this released version (e.g. 0.2.0); empty = build"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: recorder-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    if: github.event_name != 'workflow_dispatch' || inputs.bump_version == ''
+    runs-on: macos-latest
+    # The signing secrets are environment secrets of `recorder-release`,
+    # limited to main: a pull request runs with no environment and no secret.
+    environment: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && 'recorder-release' || '' }}
+    permissions:
+      contents: write # the release step on main only
+    outputs:
+      released: ${{ steps.release.outputs.created }}
+      version: ${{ steps.release.outputs.version }}
+    env:
+      # Secrets cannot be read in a step's `if:`; their presence is read here.
+      HAS_CERT: ${{ secrets.MACOS_CERT_P12_BASE64 != '' && secrets.MACOS_CERT_PASSWORD != '' && secrets.APPLE_TEAM_ID != '' }}
+      HAS_NOTARY: ${{ secrets.NOTARY_KEY_ID != '' && secrets.NOTARY_ISSUER_ID != '' && secrets.NOTARY_KEY_P8_BASE64 != '' }}
+    defaults:
+      run:
+        working-directory: native/recorder
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      # The privacy-critical rules (which app, which windows, settings that
+      # fail closed): Tests/RecorderCoreTests.
+      - name: Test (swift test)
+        run: swift test
+
+      # The tests above must SEE a broken rule: each mutation is applied to a
+      # copy, checked to have landed, and must turn `swift test` red.
+      - name: Negative controls (a loosened rule must fail the tests)
+        run: |
+          set -u
+          mutate() { # name, old text, new text
+            rm -rf "$RUNNER_TEMP/neg" && mkdir -p "$RUNNER_TEMP/neg"
+            cp -R Package.swift Sources Tests "$RUNNER_TEMP/neg/"
+            python3 - "$RUNNER_TEMP/neg/Sources/RecorderCore/Core.swift" "$2" "$3" <<'PY'
+          import sys
+          path, old, new = sys.argv[1:4]
+          src = open(path).read()
+          if src.count(old) != 1:
+              sys.exit(f"mutation did not apply: {old!r} found {src.count(old)}x")
+          open(path, "w").write(src.replace(old, new))
+          PY
+            if (cd "$RUNNER_TEMP/neg" && swift test > "$RUNNER_TEMP/neg.log" 2>&1); then
+              echo "::error::negative control '$1' stayed GREEN: the tests did not see it"
+              exit 1
+            fi
+            echo "negative control '$1': red (good)"
+            grep -E "error: -\[|XCTAssert|failed" "$RUNNER_TEMP/neg.log" | head -3
+          }
+          mutate "title rule by substring" 'return separators.contains { t.hasSuffix($0 + wanted) }' 'return t.contains(wanted)'
+          mutate "broken settings read as the defaults" 'return .failure(SettingsError("the settings file is not a JSON object"))' 'return .success(s)'
+          mutate "panels selected as windows" '$0.pid == pid && $0.layer == 0 && titleMatches(' '$0.pid == pid && titleMatches('
+          mutate "the browser name stripped at any separator" 'let last = separators.compactMap' 'let last = separators.prefix(1).compactMap'
+          # The capability's files (synap-cli#136's contract): settings.json read, state.json written.
+          mutate "window titles ignored: the whole app recorded" 'rules += narrowed.map { AppRule(bundleId: id, windowTitle: $0.title) }' 'rules += [AppRule(bundleId: id)]'
+          mutate "a relative storage folder accepted" 'guard storage.hasPrefix("/"), !storage.split' 'guard !storage.split'
+          mutate "no library read as running" 'if c.noLibrary { return (.stopped,' 'if false && c.noLibrary { return (.stopped,'
+          mutate "a reason with newlines kept" 'if isControl || scalar == " " {' 'if scalar == " " {'
+          mutate "a browser chosen whole and narrowed recorded whole" 'if !whole.isEmpty && !titled.isEmpty {' 'if false {'
+          mutate "only the first window title of a browser" 'return RuleChoice(rule: titled.first { titleMatches($0, title: title, appName: appName) })' 'return RuleChoice(rule: titled.first)'
+          mutate "the sender's silence not said" 'if waitingClips > 0, attempt.map' 'if false, attempt.map'
+          # backend#1680: where the clips go (locations.json), keep-free as a size, list-apps under the runner's cap.
+          mutate "the storeOn library ignored" 'if let locations {' 'if let locations, false {'
+          mutate "keep-free bytes guessed by size, not the settings version" 'version >= 2 ? value / 1e9 : value' 'value > 10_000 ? value / 1e9 : value'
+          mutate "an ignored library id not said" 'config.libraryNote = libraryNote' ''
+          mutate "the icons' bytes miscounted (slashes escaped)" '.sortedKeys, .withoutEscapingSlashes]' '.sortedKeys]'
+          mutate "icons past the runner's cap" 'while out.count > budget, let last = withIcon.popLast() {' 'while false, let last = withIcon.popLast() {'
+
+      - name: Build (release, arm64 + x86_64)
+        run: swift build -c release --arch arm64 --arch x86_64
+
+      - name: Bundle SynapRecorder.app
+        run: scripts/bundle.sh
+
+      # The `list-apps` recipe's answer, on a real Mac's apps (this runner's): every app with a 32 px icon where it
+      # fits, the whole under the host runner's 64 KB stdout cap (a cut answer is no answer: HOST_VERB_STDOUT_CAP).
+      - name: Measure list-apps (under the runner's 64 KB)
+        run: |
+          build/SynapRecorder.app/Contents/MacOS/SynapRecorder list-apps > "$RUNNER_TEMP/list-apps.json"
+          python3 - "$RUNNER_TEMP/list-apps.json" <<'PY'
+          import json, sys
+          raw = open(sys.argv[1], "rb").read()
+          apps = json.loads(raw)
+          icons = [a for a in apps if a.get("icon")]
+          sizes = sorted(len(a["icon"]) for a in icons)
+          print(f"list-apps: {len(raw)} bytes, {len(apps)} apps, {len(icons)} with an icon"
+                + (f" (icon {sizes[0]}..{sizes[-1]} chars, median {sizes[len(sizes)//2]})" if sizes else ""))
+          if len(raw) >= 64 * 1024:
+              sys.exit(f"::error::list-apps printed {len(raw)} bytes: over the runner's 64 KB cap")
+          if not all(a["icon"].startswith("data:image/png;base64,") and len(a["icon"]) <= 16384 for a in icons):
+              sys.exit("::error::an icon is not a small PNG data URI")
+          if len(apps) > 10 and not icons:
+              sys.exit("::error::no app carries an icon")
+          PY
+
+      # ── 1. Developer ID (when its secrets exist) ─────────────────────────────
+      - name: Import the Developer ID Application certificate
+        if: env.HAS_CERT == 'true'
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/cert.p12"
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | grep "Developer ID Application" | grep "($APPLE_TEAM_ID)" | head -1 | awk '{print $2}')"
+          if [ -z "$IDENTITY" ]; then
+            echo "::error::No 'Developer ID Application' identity for team $APPLE_TEAM_ID in MACOS_CERT_P12_BASE64"
+            exit 1
+          fi
+          echo "SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
+      - name: Sign with Developer ID (hardened runtime)
+        if: env.HAS_CERT == 'true'
+        run: |
+          codesign --force --timestamp --options runtime \
+            --entitlements Resources/SynapRecorder.entitlements \
+            --sign "$SIGN_IDENTITY" build/SynapRecorder.app
+
+      - name: Notarize and staple
+        if: env.HAS_CERT == 'true' && env.HAS_NOTARY == 'true'
+        env:
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          NOTARY_KEY_P8_BASE64: ${{ secrets.NOTARY_KEY_P8_BASE64 }}
+        run: |
+          KEY="$RUNNER_TEMP/AuthKey_$NOTARY_KEY_ID.p8"
+          echo "$NOTARY_KEY_P8_BASE64" | base64 --decode > "$KEY"
+          ditto -c -k --keepParent build/SynapRecorder.app "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
+            --key "$KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER_ID" \
+            --wait --timeout 30m --output-format json | tee "$RUNNER_TEMP/notary.json"
+          rm -f "$KEY"
+          STATUS="$(plutil -extract status raw -o - "$RUNNER_TEMP/notary.json" 2>/dev/null || python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"])' "$RUNNER_TEMP/notary.json")"
+          if [ "$STATUS" != "Accepted" ]; then
+            echo "::error::Notarization status: $STATUS (read the log: xcrun notarytool log <id>)"
+            exit 1
+          fi
+          xcrun stapler staple build/SynapRecorder.app
+          xcrun stapler validate build/SynapRecorder.app
+
+      # ── 2. Ad-hoc (no certificate yet) ───────────────────────────────────────
+      - name: Sign ad-hoc (no Developer ID secrets on this repo)
+        if: env.HAS_CERT != 'true'
+        run: |
+          echo "::warning::Ad-hoc signature: macOS will ask for Screen Recording again after each new build. Add the Developer ID secrets to sign and notarize."
+          codesign --force --sign - --entitlements Resources/SynapRecorder.entitlements build/SynapRecorder.app
+
+      - name: Verify the signature
+        run: |
+          codesign --verify --deep --strict --verbose=2 build/SynapRecorder.app
+          codesign -dv --verbose=2 build/SynapRecorder.app 2>&1 | grep -E "Identifier|Authority|TeamIdentifier|Signature|Runtime" || true
+          if [ "$HAS_CERT" = "true" ] && [ "$HAS_NOTARY" = "true" ]; then
+            spctl --assess --type execute --verbose=2 build/SynapRecorder.app
+          fi
+          test "$(defaults read "$PWD/build/SynapRecorder.app/Contents/Info" CFBundleIdentifier)" = "live.synap.recorder"
+
+      - name: Zip
+        run: |
+          ditto -c -k --keepParent build/SynapRecorder.app build/SynapRecorder.zip
+          shasum -a 256 build/SynapRecorder.zip | tee build/SynapRecorder.zip.sha256
+          ls -l build/SynapRecorder.zip
+          # The library engine ships in the same release (the capability's Linux half).
+          cp ../screenlib/screenlib build/screenlib
+          (cd build && shasum -a 256 screenlib | tee screenlib.sha256)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SynapRecorder
+          path: |
+            native/recorder/build/SynapRecorder.zip
+            native/recorder/build/SynapRecorder.zip.sha256
+            native/recorder/build/screenlib
+            native/recorder/build/screenlib.sha256
+          if-no-files-found: error
+
+      - name: Release recorder-v<VERSION> (main, new version only)
+        id: release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          TAG="recorder-v$VERSION"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "$TAG already released: bump native/recorder/VERSION to publish a new build."
+            exit 0
+          fi
+          SIGNED="ad-hoc signed (macOS asks for Screen Recording again after an update)"
+          if [ "$HAS_CERT" = "true" ] && [ "$HAS_NOTARY" = "true" ]; then SIGNED="Developer ID signed and notarized"; fi
+          gh release create "$TAG" build/SynapRecorder.zip build/SynapRecorder.zip.sha256 build/screenlib build/screenlib.sha256 \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
+            --title "Synap Recorder $VERSION" \
+            --notes "Synap Recorder $VERSION ($SIGNED) and the screen library engine screenlib, built from $GITHUB_SHA. Installs from Synap: the capability screen-recorder (synap record install)."
+          echo "created=true" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  # The release opens the catalog bump: a branch on synap-app (Synap-core/app-bases,
+  # private) that a person gates and lands (landing publishes the catalog). Its own
+  # job, so a failed bump re-runs alone: Actions › Recorder › Run workflow with
+  # bump_version. The branch push is idempotent (the same content is not pushed
+  # again; a different one replaces the bot's branch).
+  #
+  # Token (owed): SYNAP_APP_CATALOG_TOKEN in the recorder-release environment
+  # (required reviewer, main only): a GitHub App installation token or a deploy key
+  # whose app-bases ruleset lets it create and update ONLY `chore/screen-recorder-*`
+  # branches (no main, no other branch). It is passed as an http.extraheader, never
+  # in a URL. Without it, the job summary carries the exact commands to run by hand.
+  catalog-bump:
+    needs: build
+    if: >-
+      always() &&
+      ((github.event_name == 'push' && needs.build.outputs.released == 'true') ||
+       (github.event_name == 'workflow_dispatch' && inputs.bump_version != ''))
+    runs-on: ubuntu-latest
+    environment: recorder-release
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.18.0"
+
+      - name: Bump the catalog capability screen-recorder
+        env:
+          APP_TOKEN: ${{ secrets.SYNAP_APP_CATALOG_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.bump_version || needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="recorder-v$VERSION"
+          ASSETS="$RUNNER_TEMP/assets" && mkdir -p "$ASSETS"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$ASSETS" --pattern SynapRecorder.zip --pattern screenlib
+          ZIP_SHA="$(sha256sum "$ASSETS/SynapRecorder.zip" | cut -d' ' -f1)"
+          LIB_SHA="$(sha256sum "$ASSETS/screenlib" | cut -d' ' -f1)"
+          SIGNING=adhoc
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body | grep -q "Developer ID signed"; then SIGNING=developer-id; fi
+          ARGS="--version $VERSION --zip-sha256 $ZIP_SHA --screenlib-sha256 $LIB_SHA --signing $SIGNING"
+          FILE=packages/workspace-templates/capabilities/screen-recorder.capability.json
+          BRANCH="chore/screen-recorder-v$VERSION"
+          if [ -z "${APP_TOKEN:-}" ]; then
+            {
+              echo "### Catalog bump owed (no SYNAP_APP_CATALOG_TOKEN)"
+              echo "In a synap-app worktree, on main (or on the branch that adds the capability, until it lands):"
+              echo '```'
+              echo "git switch -c $BRANCH"
+              echo "node <synap-cli>/scripts/recorder-catalog-bump.mjs --file $FILE $ARGS"
+              echo "git commit -am \"chore(catalog): screen-recorder $TAG\" && git push -u origin $BRANCH"
+              echo '```'
+              echo "Then gate the branch and land it."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::$TAG is released; the catalog bump is owed by hand (see the job summary)."
+            exit 0
+          fi
+          AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$APP_TOKEN" | base64 -w0)"
+          echo "::add-mask::$AUTH"
+          git_app() { git -c http.https://github.com/.extraheader="$AUTH" "$@"; }
+          WORK="$RUNNER_TEMP/app-bases"
+          git_app clone --depth 1 https://github.com/Synap-core/app-bases.git "$WORK"
+          cd "$WORK"
+          if [ ! -f "$FILE" ]; then git_app fetch --depth 1 origin feat/screen-recorder-capability && git checkout -q FETCH_HEAD; fi
+          node "$GITHUB_WORKSPACE/scripts/recorder-catalog-bump.mjs" --file "$FILE" $ARGS
+          if git_app ls-remote --exit-code --heads origin "$BRANCH" > /dev/null; then
+            git_app fetch --depth 1 origin "$BRANCH"
+            if git diff --quiet FETCH_HEAD -- "$FILE"; then
+              echo "$BRANCH already carries $TAG: nothing pushed." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          git switch -c "$BRANCH"
+          git -c user.name="synap-recorder-release" -c user.email="actions@users.noreply.github.com" \
+            commit -am "chore(catalog): screen-recorder $TAG ($SIGNING), from $GITHUB_REPOSITORY@$GITHUB_SHA"
+          git_app push --force origin "$BRANCH"
+          echo "Pushed $BRANCH on Synap-core/app-bases: gate it, then land it." >> "$GITHUB_STEP_SUMMARY"

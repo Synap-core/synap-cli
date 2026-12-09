@@ -14,6 +14,7 @@
 
 import { envKeySetBy, type KeyLocation } from "./key-locations.js";
 import type { KeyState } from "./key-state.js";
+import type { AgentHost } from "./agent-binding.js";
 
 export type DiagnosisCode =
   | "ok"
@@ -27,7 +28,8 @@ export type DiagnosisCode =
   | "unverifiable"
   | "stale_copies"
   | "env_shadow"
-  | "person_key_dead";
+  | "person_key_dead"
+  | "not_on_this_computer";
 
 /** The single thing `doctor --fix` does for a diagnosis. */
 export type FixAction = "approve_and_wait" | "reprovision" | "rewrite" | "edit_shell_rc" | "login" | "none";
@@ -66,6 +68,12 @@ export interface DiagnoseInput {
   labelOf?: (surface: string) => string;
   /** This computer's instance ids for a pod agentType (`thisComputerInstanceIds`). */
   instanceIdsForAgentType?: (agentType: string) => Set<string>;
+  /**
+   * Where each live agent key's agent runs (`agent-binding.ts` `hostOf`), when
+   * this computer is enrolled and a surface holds two working keys. A key with
+   * no entry is `unknown`: the rule of an older pod.
+   */
+  hosts?: Map<string, AgentHost>;
 }
 
 const day = (iso?: string | null) => (iso ? iso.replace("T", " ").slice(0, 16) + " UTC" : "an unknown time");
@@ -98,6 +106,10 @@ export function describeKeyState(s: KeyState): string {
 
 const tail = (k: string) => (k.length <= 8 ? "…" : `…${k.slice(-6)}`);
 
+/** What a working key's agent is, when it is not this computer's own. */
+const hostNote = (h: AgentHost) =>
+  h === "none" ? ", but it is the key of an agent on no computer" : h === "elsewhere" ? ", but it is another computer's agent (a copied key)" : "";
+
 function agentDiagnosis(input: DiagnoseInput, surface: string, group: KeyLocation[]): Diagnosis {
   const label = (input.labelOf ?? ((x: string) => x))(surface);
   const copies = group.filter((l) => l.kind !== "pending");
@@ -107,7 +119,36 @@ function agentDiagnosis(input: DiagnoseInput, surface: string, group: KeyLocatio
   const agentUserIdOf = (k: string) => group.find((l) => l.key === k && l.agentUserId)?.agentUserId;
 
   if (live.length > 0) {
-    const liveKey = live.includes(primaryLoc.key) ? primaryLoc.key : live[0]!;
+    // Two working keys can be two AGENTS: this computer's own, and one with no
+    // computer (made from a person's key) or copied from another computer. The
+    // key whose agent runs HERE wins (26 Nov 2026: `doctor --fix` spread a
+    // computer-less agent's key over this computer's Claude Code).
+    const hostOfKey = (k: string): AgentHost => input.hosts?.get(k) ?? "unknown";
+    const here = live.filter((k) => hostOfKey(k) === "here");
+    const pick = (ks: string[]) => (ks.includes(primaryLoc.key) ? primaryLoc.key : ks[0]!);
+    const liveKey = pick(here.length ? here : live);
+    // Never spread a computer-less agent's key over a computer's agent: with no
+    // key of this computer's own, this computer gets one (the mint uses its key).
+    const hostedElsewhere = live.filter((k) => k !== liveKey && hostOfKey(k) === "elsewhere");
+    if (!here.length && hostOfKey(liveKey) === "none" && hostedElsewhere.length) {
+      const holding = (k: string) => copies.filter((l) => l.key === k).map((l) => l.label).join(", ");
+      return {
+        code: "not_on_this_computer",
+        severity: "warn",
+        surface,
+        label,
+        title: `${label}: its copies hold two different agents' keys, neither of them this computer's`,
+        lines: [
+          `${holding(liveKey)} hold${copies.filter((l) => l.key === liveKey).length === 1 ? "s" : ""} ${tail(liveKey)}, an agent on no computer.`,
+          ...hostedElsewhere.map((k) => `${holding(k)} hold ${tail(k)}, the agent of another computer (a copied key).`),
+          `Copying either over the other would hide the problem: this computer gets its own ${label} key instead.`,
+        ],
+        command: "synap doctor --fix   (asks the pod for this computer's own key, waits for your approval, then writes it everywhere)",
+        action: "reprovision",
+        agentType: stateOf(input, liveKey).agentType ?? undefined,
+        locations: copies,
+      };
+    }
     const stale = copies.filter((l) => l.key !== liveKey);
     if (stale.length === 0)
       return { code: "ok", severity: "ok", surface, label, title: `${label}: key works`, lines: [], action: "none", key: liveKey, locations: copies };
@@ -119,7 +160,7 @@ function agentDiagnosis(input: DiagnoseInput, surface: string, group: KeyLocatio
       title: `${label}: ${stale.length} cop${stale.length === 1 ? "y holds" : "ies hold"} an old key`,
       lines: [
         `The working key (${tail(liveKey)}) is in ${copies.filter((l) => l.key === liveKey).map((l) => l.label).join(", ")}.`,
-        ...stale.map((l) => `${l.label} has ${tail(l.key)}, which ${describeKeyState(stateOf(input, l.key))}.`),
+        ...stale.map((l) => `${l.label} has ${tail(l.key)}, which ${describeKeyState(stateOf(input, l.key))}${hostNote(hostOfKey(l.key))}.`),
       ],
       command: "synap doctor --fix",
       action: "rewrite",

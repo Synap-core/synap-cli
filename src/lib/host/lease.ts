@@ -29,7 +29,9 @@
  * CLI config it was started with.
  */
 
+import { findRecipe } from "./recipe.js";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   planInstallation,
@@ -49,10 +51,33 @@ import {
   type ProviderPlan,
 } from "./provider-ops.js";
 import { readComputerManifest } from "./tool.js";
-import { defaultContext, envWithPrerequisites, installTool, removeTool, verifyTool, type RunContext } from "./tool-run.js";
-import { runRecipe, type RecipeRunDeps } from "./recipe-run.js";
+import { defaultContext, envWithPrerequisites, installTool, removeTool, runProcess, verifyTool, type RunContext } from "./tool-run.js";
 import {
+  applyToolSetup,
+  checkRemovable,
+  hasToolSetup,
+  planToolSetup,
+  readToolState,
+  refreshLocations,
+  removeHasLoginItem,
+  removeToolFiles,
+  stateFileOf,
+  stopToolLoginItem,
+  turnedOffState,
+  verifyToolSetup,
+  type ToolSetupContext,
+  type ToolSetupInput,
+  type ToolSetupPlan,
+} from "./tool-setup.js";
+import { capabilityKeyOk } from "./tool-settings.js";
+import { runRecipe, type RecipeRunDeps } from "./recipe-run.js";
+import { checkComputerFilesJob, runComputerFiles } from "./computer-files.js";
+import {
+  COMPUTER_FILES_CAPABILITY,
   fitFinishBody,
+  HOST_LEASE_WAIT_SECONDS,
+  HOST_VERB_STDOUT_CAP,
+  capLogEnd,
   HostDoorClosedError,
   HostLeaseLostError,
   HostRequestRefusedError,
@@ -63,6 +88,7 @@ import {
   type HostHub,
   type HostJobFile,
   type HostLog,
+  type HostToolState,
   type LeasedHostJob,
   type ToolCheck,
 } from "./wire.js";
@@ -341,6 +367,8 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
   };
 
   let toolCheck: ToolCheck | undefined;
+  /** What the tool says about itself (`state.json`), for the finish. */
+  let toolState: HostToolState | undefined;
   /** A hosted verb's outputs, uploaded (or why not): the finish carries them. */
   let verbFiles: HostJobFile[] | undefined;
   const kind = installationKind(job);
@@ -357,13 +385,70 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
           return { ...m, version: job.installation.capabilityVersion ?? m.version };
         });
         const tctx: RunContext = deps.toolContext?.() ?? defaultContext({ interactive: false, say: (l) => deps.log(`job ${job.id}: ${l}`) });
+        // Its settings, folders and login item (tool-setup.ts), read and filled
+        // BEFORE anything runs: a refusal there changes nothing on this computer.
+        const setupInput: ToolSetupInput = {
+          capabilityKey: job.installation.capabilityKey,
+          manifest: job.installation.manifest ?? {},
+          ...(job.installation.settings !== undefined ? { settings: job.installation.settings } : {}),
+          ...(job.installation.settingsVersion !== undefined ? { settingsVersion: job.installation.settingsVersion } : {}),
+          ...(job.installation.locations !== undefined ? { locations: job.installation.locations } : {}),
+        };
+        const setupCtx: ToolSetupContext = { os: tctx.os, values: tctx.values, run: tctx.run ?? runProcess, ...(tctx.uid !== undefined ? { uid: tctx.uid } : {}) };
+        let setup: ToolSetupPlan | null = null;
+        if (job.kind !== "remove" && hasToolSetup(setupInput, setupCtx)) {
+          setup = await step("check the settings and the login item", async () => planToolSetup(setupInput, setupCtx));
+        }
+        // A remove refuses a login item file Synap did not write before anything runs, too.
+        if (job.kind === "remove" && removeHasLoginItem(setupInput, setupCtx)) {
+          await step("check the login item", async () => checkRemovable(setupInput, setupCtx));
+        }
         await goRunning();
+        const toolStarted = Date.now();
+        if (job.kind === "remove") {
+          // The login item stops before its program is removed.
+          try {
+            await stopToolLoginItem(setupInput, setupCtx, steps);
+          } catch (err) {
+            throw new StepFailure((err as Error).message);
+          }
+        }
         const r =
           job.kind === "remove" ? await removeTool(read, tctx) : job.kind === "verify" ? await verifyTool(read, tctx) : await installTool(read, tctx);
         assertHeld();
         steps.push(...r.steps);
         toolCheck = r.check;
         deps.log(`job ${job.id}: ${r.message}`);
+        let setupProblem: string | null = null;
+        // A state written before the old program was gone is not the new program's word.
+        let stateSince = toolStarted;
+        /** The person turned the login item off: the tool reads paused, never re-enabled. */
+        let turnedOff = false;
+        if (r.status === "installed" || r.status === "drifted") {
+          try {
+            if (setup && job.kind === "verify") {
+              const v = await verifyToolSetup(setup, setupCtx, steps);
+              setupProblem = v.problem;
+              turnedOff = !!v.turnedOff;
+            } else if (setup) {
+              const applied = await applyToolSetup(setup, setupCtx, steps);
+              turnedOff = applied.disabled;
+              if (applied.startedAt !== undefined) stateSince = applied.startedAt;
+            }
+          } catch (err) {
+            setupProblem = (err as Error).message;
+          }
+          assertHeld();
+        }
+        if (r.status === "removed" && tctx.values.tools) removeToolFiles(setupInput, setupCtx, steps);
+        // What the tool says about itself: on a verify whatever it last wrote;
+        // after an install or an update only what the NEW program wrote; never on a remove.
+        if (turnedOff) toolState = turnedOffState(tctx.os);
+        else if (job.kind !== "remove" && tctx.values.tools && capabilityKeyOk(job.installation.capabilityKey)) {
+          const said = readToolState(stateFileOf(tctx.values, job.installation.capabilityKey), job.kind === "verify" ? undefined : stateSince);
+          if (said.problem) deps.log(`job ${job.id}: ${said.problem}`);
+          toolState = said.state;
+        }
         // Drift (a working tool outside the manifest's range) is the pod's to derive from the version reported.
         if (r.status !== "installed" && r.status !== "drifted" && r.status !== "removed") {
           // The finish says why in the step that failed (a check that "failed" has no detail of its own).
@@ -371,6 +456,7 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
           if (failed && !failed.detail) failed.detail = r.message.slice(0, 1000);
           throw new StepFailure(r.message);
         }
+        if (setupProblem) throw new StepFailure(`${read.name} works, but ${setupProblem}`);
       } else
       switch (job.kind) {
         case "verify": {
@@ -516,9 +602,35 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
         }
 
         case "verb": {
+          const tctx: RunContext = deps.toolContext?.() ?? defaultContext({ interactive: false });
+          // Every job of a tool brings its locations.json to this lease's (a library made since the install).
+          if (kind === "tool") {
+            await refreshLocations(
+              { capabilityKey: job.installation.capabilityKey, locations: job.installation.locations },
+              tctx.values,
+              steps,
+              job.installation.locations !== undefined
+            );
+          }
+          // A BUILT-IN capability (backend#1680): run here, natively, never a
+          // manifest recipe or a program. Its answer is one JSON object.
+          if (job.spec?.builtin !== undefined) {
+            if (job.spec.builtin !== COMPUTER_FILES_CAPABILITY) throw new StepFailure(`this runner has no built-in capability ${JSON.stringify(job.spec.builtin)}: update synap`);
+            const home = tctx.values.home ?? os.homedir();
+            const { recipe } = await step("check the built-in job", async () => checkComputerFilesJob(job, home));
+            await goRunning();
+            const r = await step(`computer-files ${recipe}`, async () => {
+              const out = runComputerFiles(job, { home, os: tctx.os });
+              deps.log(`job ${job.id}: ${out.detail}`);
+              return out;
+            });
+            const last = steps[steps.length - 1];
+            if (last) last.detail = r.detail.slice(0, 1000);
+            contractOutput = readRecipeOutput(JSON.stringify(r.answer));
+            break;
+          }
           // A recipe of a tool installed here (recipe-run.ts): the RUNNING
           // heartbeat comes once the inputs are down and before the first step.
-          const tctx: RunContext = deps.toolContext?.() ?? defaultContext({ interactive: false });
           // The tool's prerequisites' pinned programs come first on PATH (a
           // recipe step that calls a bare `ffmpeg` gets the approved one).
           const approved = readComputerManifest(job.installation.manifest ?? {}, job.installation.capabilityKey);
@@ -540,6 +652,14 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
             });
             steps.push(...r.steps);
             verbFiles = r.files;
+            // A READ recipe's answer is what it printed (Libraries P3: the pod
+            // waits up to 10 s for it and hands it to the agent that asked).
+            // A WRITE recipe that prints a JSON answer sends it too (a library's
+            // `library-add` prints the row it indexed, which the pod's
+            // `library.add` door confirms to the device: finding af2e24e1);
+            // one that prints nothing, or plain text, answers with its files.
+            const answer = recipeAnswer(job.spec?.effect, answerModeOf(job), r.stdout);
+            if (answer) contractOutput = answer;
             deps.log(`job ${job.id}: ${r.message}`);
           } catch (err) {
             const partial = err as Error & { steps?: FinishStep[]; files?: HostJobFile[] };
@@ -600,6 +720,7 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
     ...(contractOutput ? { output: contractOutput } : {}),
     ...(cleanedUp.length ? { cleanedUp } : {}),
     ...(toolCheck ?? {}),
+    ...(toolState ? { toolState } : {}),
     ...(verbFiles?.length ? { files: verbFiles } : {}),
   });
   try {
@@ -609,7 +730,8 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
       if (!(err instanceof HostRequestRefusedError)) throw err;
       // Refused as malformed: send the outcome alone (verdict, check, a verb's files), once.
       deps.log(`job ${job.id}: ${err.message}; finishing again with the outcome only (steps and log are in this computer's log)`);
-      const { steps: _s, log: _l, output: _o, cleanedUp: _c, ...outcome } = body;
+      // The tool's own state goes too: if it is what the pod refused, the outcome still lands.
+      const { steps: _s, log: _l, output: _o, cleanedUp: _c, toolState: _t, ...outcome } = body;
       body = outcome;
       await deps.hub.finish(job, body);
     }
@@ -629,6 +751,14 @@ export interface ServeOptions {
   errorWaitMs: number;
   /** How long to wait after the pod said this computer may not lease (default 10 min). */
   closedWaitMs?: number;
+  /**
+   * How long the pod may hold an empty lease open for a job to arrive
+   * (default {@link HOST_LEASE_WAIT_SECONDS}; 0 = never). A pod that held it
+   * open is asked again at once: a job queued while it waited starts in about
+   * a second instead of at the next `idleMs` pass. A pod that answered at once
+   * (one that does not know the wait) is asked again after `idleMs`, as before.
+   */
+  leaseWaitSeconds?: number;
   once?: boolean;
   signal?: AbortSignal;
   sleep?: (ms: number) => Promise<void>;
@@ -641,8 +771,121 @@ export interface ServeOptions {
 }
 
 /** Lease and work jobs until the signal aborts (or one pass with `once`). */
+/**
+ * A read recipe's stdout as the finish's `output`: at most
+ * {@link HOST_VERB_STDOUT_CAP} UTF-8 bytes, its START kept (a JSON answer cut
+ * at the end is said so with `truncated`, never passed off as whole).
+ */
+export function readRecipeOutput(stdout: string): { stdout: string; truncated?: true } {
+  const kept = capLogEnd(stdout, "head", HOST_VERB_STDOUT_CAP);
+  return Buffer.byteLength(stdout, "utf8") > HOST_VERB_STDOUT_CAP ? { stdout: kept, truncated: true } : { stdout: kept };
+}
+
+/**
+ * Whether a write recipe declared a JSON answer (`answer: "json"`): on the
+ * job's spec when the pod forwards it (the way `effect` travels), else on the
+ * recipe in the manifest AS APPROVED that the job carries.
+ */
+export function answerModeOf(job: { spec?: Record<string, unknown>; installation: { manifest?: Record<string, unknown> } }): "json" | undefined {
+  if (job.spec?.answer === "json") return "json";
+  const name = job.spec?.recipe;
+  if (typeof name !== "string") return undefined;
+  const found = findRecipe(job.installation.manifest ?? {}, name);
+  return "error" in found ? undefined : found.answer === "json" ? "json" : undefined;
+}
+
+/**
+ * What a recipe's finish sends as `output`: a read recipe's stdout always; a
+ * write recipe's ONLY when the recipe declares `answer: "json"` and printed a
+ * JSON object or array, masked by shape (`redactJsonAnswer`), capped the same
+ * way. Any other write recipe's stdout stays on the computer: its answer is
+ * its files.
+ */
+export function recipeAnswer(effect: unknown, answerMode: "json" | undefined, stdout: string): { stdout: string; truncated?: true } | undefined {
+  if (effect === "read") return readRecipeOutput(stdout);
+  if (answerMode !== "json") return undefined;
+  const answer = jsonAnswerOf(stdout);
+  return answer === undefined ? undefined : readRecipeOutput(JSON.stringify(redactJsonAnswer(answer)));
+}
+
+function jsonAnswerOf(stdout: string): object | undefined {
+  const text = stdout.trim();
+  if (!text.startsWith("{") && !text.startsWith("[")) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    // Not JSON: plain text a write recipe printed is not its answer.
+    return undefined;
+  }
+  return typeof parsed === "object" && parsed !== null ? parsed : undefined;
+}
+
+/**
+ * The words of a key that name a credential (split on camelCase, `_`, `-`,
+ * `.`): `tokens`, `client_secret`, `apiKey`, `credentials.pass`, `auth`.
+ * NOT a bare `key`: a library row's identity is its `key` (the sha256 of the
+ * clip, search_library's row shape), and masking it would break the door
+ * that reads the answer. A key word only counts next to another word
+ * (`apiKey`, `privateKey`, `ssh_key`, `accessKey`).
+ */
+const SECRET_WORDS = new Set([
+  "token", "tokens", "secret", "secrets", "password", "passwords", "passwd", "pass", "passphrase", "pwd",
+  "auth", "authorization", "authentication", "credential", "credentials", "cookie", "cookies",
+  "session", "sessions", "jwt", "otp", "apikey", "bearer", "signature",
+]);
+
+export function isSecretKey(key: string): boolean {
+  const words = key
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  if (words.some((w) => SECRET_WORDS.has(w))) return true;
+  return words.length > 1 && words.includes("key");
+}
+
+/** Credential shapes inside any string value. */
+const SECRET_VALUES: RegExp[] = [
+  /(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi,
+  /\b(?:sk|hf|ghp|gho|ghs|ghu|ghr)[-_][A-Za-z0-9_-]{12,}/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}/g,
+  /\bglpat-[A-Za-z0-9_-]{16,}/g,
+  /\bnpm_[A-Za-z0-9]{30,}/g,
+  /\bxox[a-z]-[A-Za-z0-9-]{10,}/g,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
+  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+];
+
+/**
+ * A write recipe may run a program that prints its own JSON, and only the
+ * computer's KNOWN secrets are masked by value upstream (recipe-run.ts). So a
+ * write answer is masked by shape, inside the parsed JSON (never by rewriting
+ * the text, which would corrupt it): the WHOLE value under a credential-named
+ * key, whatever its type (`{"tokens": ["a"]}`, `{"auth": {"value": "x"}}`),
+ * and a credential shape anywhere in a string. A title that merely says
+ * "Secret" is kept.
+ */
+export function redactJsonAnswer(value: unknown, key = ""): unknown {
+  if (key && isSecretKey(key)) return "[redacted]";
+  if (Array.isArray(value)) return value.map((v) => redactJsonAnswer(v));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, redactJsonAnswer(v, k)]));
+  }
+  if (typeof value === "string") {
+    let out = value;
+    for (const re of SECRET_VALUES) out = out.replace(re, (m, bearer?: string) => (typeof bearer === "string" && /^Bearer/i.test(m) ? `${bearer}[redacted]` : "[redacted]"));
+    return out;
+  }
+  return value;
+}
+
+/** The pause between two long polls the pod held open (never a spin). */
+const LONG_POLL_PAUSE_MS = 250;
+
 export async function serveHost(deps: RunnerDeps, opts: ServeOptions): Promise<void> {
   const sleep = opts.sleep ?? realSleep;
+  const waitSeconds = Math.max(0, Math.floor(opts.leaseWaitSeconds ?? HOST_LEASE_WAIT_SECONDS));
   let closedSaid: string | undefined;
   while (!opts.signal?.aborted) {
     const release = opts.lock ? opts.lock() : () => {};
@@ -652,8 +895,12 @@ export async function serveHost(deps: RunnerDeps, opts: ServeOptions): Promise<v
       continue;
     }
     let job: LeasedHostJob | null = null;
+    let heldOpen = false;
     try {
-      job = await deps.hub.lease();
+      const askedAt = Date.now();
+      job = waitSeconds > 0 ? await deps.hub.lease(undefined, { waitSeconds }) : await deps.hub.lease();
+      // Held open for a good part of the wait: the pod long-polls, so ask again now.
+      heldOpen = waitSeconds > 0 && Date.now() - askedAt >= Math.min(5_000, (waitSeconds * 1000) / 2);
       closedSaid = undefined;
       if (job) {
         deps.log(`leased job ${job.id} (${job.kind}, ${job.installation.capabilityKey})`);
@@ -678,7 +925,7 @@ export async function serveHost(deps: RunnerDeps, opts: ServeOptions): Promise<v
       release();
     }
     if (opts.once) return;
-    if (!job) await sleep(opts.idleMs);
+    if (!job) await sleep(heldOpen ? Math.min(opts.idleMs, LONG_POLL_PAUSE_MS) : opts.idleMs);
   }
 }
 
