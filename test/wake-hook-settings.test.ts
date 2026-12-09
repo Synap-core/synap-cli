@@ -164,6 +164,23 @@ describe("nudgeStepForInit (synap init, W5.7): no nudge hook where synap-bridge 
     }
   });
 
+  it("a project-scoped synap-bridge counts in its own project only", async () => {
+    const { nudgeStepForInit } = await import("../src/commands/hooks.js");
+    const mine = project();
+    fs.mkdirSync(path.join(mine.dir, ".git"));
+    const other = project();
+    fs.mkdirSync(path.join(other.dir, ".git"));
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "nudge-proj-"));
+    fs.mkdirSync(path.join(home, ".claude", "plugins"), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, ".claude", "plugins", "installed_plugins.json"),
+      JSON.stringify({ version: 2, plugins: { "synap-bridge@synap-bridge": [{ scope: "project", projectPath: mine.dir }] } })
+    );
+    expect(nudgeStepForInit(mine.dir, home)).toBe("bridge");
+    expect(nudgeStepForInit(other.dir, home)).toBe("hook");
+    expect(fs.existsSync(other.file)).toBe(true);
+  });
+
   it("no synap-bridge, or turned off: the hook is added as before", async () => {
     const { nudgeStepForInit } = await import("../src/commands/hooks.js");
     for (const home of [fs.mkdtempSync(path.join(os.tmpdir(), "nudge-none-")), homeWithBridge(false)]) {

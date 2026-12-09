@@ -71,6 +71,12 @@ export interface AgentAddContext {
   save: (agent: HostJobAgentKeyAnswer) => Promise<string>;
   /** Runs the template's sign-in check (one argv, never a shell line). */
   run: (argv: string[], opts: { timeoutMs: number }) => Promise<ProcessResult>;
+  /**
+   * For a template that names no MCP config: connect the program to the pod
+   * with the agent's key through the writer `synap init` uses for it
+   * (`installForTarget`). Null: Synap has no writer for this program.
+   */
+  connectProgram: (agent: HostJobAgentKeyAnswer) => Promise<{ ok: boolean; detail: string } | null>;
 }
 
 /** How long the sign-in check may run. */
@@ -173,8 +179,12 @@ export function detectTemplateProgram(
     if (found) return { detect: { found: true, path: found }, looked: bin };
   }
   const homePaths = t.detect?.homePaths ?? [];
+  const home = path.resolve(env.home);
   for (const rel of homePaths) {
-    if (fs.existsSync(path.join(env.home, rel))) return { detect: { found: true }, looked: `~/${rel}` };
+    const at = path.resolve(home, rel);
+    // A home path stays under home (the template is data from outside the computer).
+    if (!at.startsWith(home + path.sep)) continue;
+    if (fs.existsSync(at)) return { detect: { found: true }, looked: `~/${rel}` };
   }
   const looked = [...bins.map((b) => `${b} on PATH`), ...homePaths.map((p) => `~/${p}`)].join(", ");
   return { detect: { found: false }, looked: looked || "the template names no program to look for" };
@@ -229,7 +239,7 @@ export async function runAgentAdd(
     const { detect, looked } = detectTemplateProgram(template, d);
     if (!detect.found) {
       steps.push({ name: `look for ${template.name}`, ok: false, detail: `not found: ${looked}` });
-      return await finish("failed", { detect }, `${template.name} is not installed on this computer (looked for ${looked}): install it, then add the agent again`);
+      return await finish("failed", { detect }, `${template.name} is not installed on this computer (looked for ${looked}): install it, then add the agent again in pod admin`);
     }
     steps.push({ name: `look for ${template.name}`, ok: true, detail: detect.path ?? looked });
 
@@ -238,7 +248,7 @@ export async function runAgentAdd(
       agent = await collectAgentKey(d, job);
     } catch (err) {
       if (err instanceof HostLeaseLostError) throw err;
-      return await finish("failed", { detect }, `the agent's key was not handed out: ${(err as Error).message}`);
+      return await finish("failed", { detect }, `the agent's key was not handed out: ${(err as Error).message}. Add the agent again in pod admin`);
     }
     secrets.push(agent.apiKey);
     steps.push({ name: "collect the agent's key", ok: true, detail: agent.displayName });
@@ -248,7 +258,7 @@ export async function runAgentAdd(
       const name = await d.save(agent);
       steps.push({ name: `save ${agent.displayName} on this computer`, ok: true, detail: `synap worker --agent ${name}` });
     } catch (err) {
-      return await finish("failed", output, `the agent could not be saved on this computer: ${(err as Error).message}`);
+      return await finish("failed", output, `the agent could not be saved on this computer, so its key is lost: ${(err as Error).message}. Add the agent again in pod admin`);
     }
 
     if (mcp) {
@@ -258,17 +268,47 @@ export async function runAgentAdd(
         output.mcpConfigPath = file;
         steps.push({ name: `write ${template.name}'s MCP config`, ok: true, detail: `${file} (${change})` });
       } catch (err) {
-        return await finish("failed", output, `${template.name}'s MCP config was not written: ${(err as Error).message}`);
+        return await finish("failed", output, `${template.name}'s MCP config was not written: ${(err as Error).message}. The agent is saved here (synap connect can write it); or add the agent again in pod admin`);
+      }
+    } else {
+      // No MCP config file in the template (Claude Code, Codex, Cursor…): the program is
+      // connected through the writer `synap init` uses for it. Never a silent done.
+      let connected: { ok: boolean; detail: string } | null;
+      try {
+        connected = await d.connectProgram(agent);
+      } catch (err) {
+        connected = { ok: false, detail: (err as Error).message };
+      }
+      if (!connected) {
+        steps.push({
+          name: `connect ${template.name} to the pod`,
+          ok: false,
+          detail: `not connected: Synap has no way to write ${template.name}'s MCP config from here. The agent is saved on this computer; connect the program by hand`,
+        });
+      } else if (!connected.ok) {
+        return await finish("failed", output, `${template.name} was not connected to the pod: ${connected.detail}`);
+      } else {
+        steps.push({ name: `connect ${template.name} to the pod`, ok: true, detail: connected.detail });
       }
     }
 
     const login = template.requires?.login;
     if (login) {
-      const r = await d.run([login.program, ...login.args], { timeoutMs: LOGIN_CHECK_TIMEOUT_MS });
-      const ok = r.exitCode === login.okExit;
-      const excerpt = mask([r.stdout, r.stderr, r.error ?? ""].filter(Boolean).join("\n").trim()).slice(0, EXCERPT_MAX);
-      output.login = { ok, exitCode: r.exitCode, ...(excerpt ? { excerpt } : {}) };
-      steps.push({ name: `check ${template.name} is signed in`, ok, detail: `${[login.program, ...login.args].join(" ")}: exit ${r.exitCode ?? "none"}` });
+      // Only the program found above, at the path found: a template never runs another program here.
+      const loginAt = onPath(login.program, d.pathEnv, d.platform);
+      if (!detect.path || loginAt !== detect.path) {
+        steps.push({
+          name: `check ${template.name} is signed in`,
+          ok: true,
+          detail: `skipped: ${login.program} is not the program found (${detect.path ?? looked})`,
+        });
+      } else {
+        const r = await d.run([detect.path, ...login.args], { timeoutMs: LOGIN_CHECK_TIMEOUT_MS });
+        const ok = r.exitCode === login.okExit;
+        const excerpt = mask([r.stdout, r.stderr, r.error ?? ""].filter(Boolean).join("\n").trim()).slice(0, EXCERPT_MAX);
+        output.login = { ok, exitCode: r.exitCode, ...(excerpt ? { excerpt } : {}) };
+        steps.push({ name: `check ${template.name} is signed in`, ok, detail: `${[login.program, ...login.args].join(" ")}: exit ${r.exitCode ?? "none"}` });
+      }
     }
 
     return await finish("done", output);
@@ -353,5 +393,34 @@ export function liveAgentAddContext(podUrl: string, computerKey: string): AgentA
     fetchImpl: fetch,
     save: (agent) => saveAddedAgent(agent, podUrl),
     run: (argv, o) => runProcess(argv, { timeoutMs: o.timeoutMs }),
+    connectProgram: (agent) => connectWithInitWriter(agent, podUrl, computerKey),
   };
+}
+
+/**
+ * The program's MCP connection, written the way `synap init` writes it: the
+ * agent's key is handed to the program's installer (`presetApprovedKey`, so it
+ * mints nothing) and `installForTarget` runs unattended, its output held. Null
+ * when the program has no installer (not a `synap connect` target).
+ */
+export async function connectWithInitWriter(
+  agent: HostJobAgentKeyAnswer,
+  podUrl: string,
+  computerKey: string
+): Promise<{ ok: boolean; detail: string } | null> {
+  // A duty's agent is run by its worker, which hands the program the pod at each run: its
+  // key never goes into the program's own config (that is the plain agent's).
+  if (agent.role) return { ok: true, detail: `a duty's agent: its worker (synap worker --agent ${agent.role}) connects the program at each run` };
+  const { isTargetName, installForTarget, TARGETS } = await import("../targets.js");
+  if (!isTargetName(agent.agentType)) return null;
+  const { presetApprovedKey } = await import("../batch-approval.js");
+  const { withHeldOutput } = await import("../init-output.js");
+  presetApprovedKey(agent.agentType, { hubApiKey: agent.apiKey, agentUserId: agent.agentUserId });
+  const run = await withHeldOutput(() =>
+    installForTarget(agent.agentType as import("../targets.js").TargetName, { podUrl, apiKey: computerKey, unattended: true }, { verify: false })
+  );
+  const label = TARGETS[agent.agentType as keyof typeof TARGETS]?.label ?? agent.agentType;
+  if (run.value === true) return { ok: true, detail: `${label} connected (synap connect --target ${agent.agentType})` };
+  const why = run.error instanceof Error ? run.error.message : run.error !== undefined ? String(run.error) : run.held.trim().split("\n").pop() ?? "its installer did not finish";
+  return { ok: false, detail: why };
 }

@@ -29,6 +29,9 @@ import {
   installWakerAfterInit,
   restartWakerService,
   startWakerHostRunner,
+  spawnWorker,
+  wakerRunsHostJobs,
+  WAKER_HOSTS_ENV,
   type WakeList,
   type WakerInstallDeps,
 } from "../src/commands/waker.js";
@@ -562,5 +565,32 @@ describe("the waker runs the host runner beside its poll, the one that adds agen
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe("the waker is the computer's ONE host runner (its lease never waits behind a worker's)", () => {
+  it("a worker the waker started, or any worker while the waker's service is installed, runs no host runner", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "waker-one-host-"));
+    expect(wakerRunsHostJobs({}, { home, platform: "darwin" })).toBeNull();
+    expect(wakerRunsHostJobs({}, { home, platform: "linux" })).toBeNull();
+    expect(wakerRunsHostJobs({ [WAKER_HOSTS_ENV]: "1" }, { home, platform: "darwin" })).toMatch(/the waker that started this worker/);
+
+    fs.mkdirSync(path.dirname(plistPathFor(home, WAKER_LABEL)), { recursive: true });
+    fs.writeFileSync(plistPathFor(home, WAKER_LABEL), "<plist/>");
+    expect(wakerRunsHostJobs({}, { home, platform: "darwin" })).toMatch(/the waker service \(live\.synap\.waker\.plist\)/);
+
+    fs.mkdirSync(path.dirname(wakerUnitPath(home)), { recursive: true });
+    fs.writeFileSync(wakerUnitPath(home), "[Unit]\n");
+    expect(wakerRunsHostJobs({}, { home, platform: "linux" })).toMatch(/synap-waker\.service/);
+    expect(wakerRunsHostJobs({}, { home, platform: "win32" })).toBeNull();
+  });
+
+  it("every worker the waker starts carries the mark in its environment", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "waker-spawn-"));
+    const script = path.join(home, "fake-synap.mjs");
+    fs.writeFileSync(script, `process.stdout.write("hosts=" + process.env.${WAKER_HOSTS_ENV} + " args=" + process.argv.slice(2).join(" "));\n`);
+    const w = spawnWorker("reviewer", [], { nodePath: process.execPath, synapPath: script, home });
+    expect(await w.done).toBe(0);
+    expect(fs.readFileSync(path.join(home, ".synap", "waker", "reviewer.log"), "utf8")).toBe("hosts=1 args=worker --agent reviewer --once");
   });
 });

@@ -318,15 +318,36 @@ describe("runWakeHook", () => {
     expect(res.message).toContain("does not deliver agent messages yet");
   });
 
-  /** A home whose synap-bridge status file binds conversation `conv` to `bound` (`hooks/lib.ts statusFile`). */
-  function bridgeHome(conv: string, bound: string | null, writtenAt = new Date().toISOString()): string {
+  /**
+   * A home whose synap-bridge status file binds conversation `conv` to `bound`
+   * (`hooks/lib.ts statusFile`), with the plugin installed for the user unless
+   * `installed` is false, and Claude Code's registry saying the process started
+   * at `startedAt` when given.
+   */
+  function bridgeHome(
+    conv: string,
+    bound: string | null,
+    o: { writtenAt?: string; installed?: boolean; startedAt?: number } = {}
+  ): string {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "nudge-bridge-"));
     const dir = path.join(home, ".synap", "bridge", "status");
     fs.mkdirSync(dir, { recursive: true });
+    const writtenAt = o.writtenAt ?? new Date().toISOString();
     fs.writeFileSync(
       path.join(dir, `${conv}.json`),
       JSON.stringify({ v: 1, writtenAt, sessionId: bound, title: bound ? "T" : null, live: null, nextMove: null, waitingOn: null, workUnits: null })
     );
+    if (o.installed !== false) {
+      fs.mkdirSync(path.join(home, ".claude", "plugins"), { recursive: true });
+      fs.writeFileSync(
+        path.join(home, ".claude", "plugins", "installed_plugins.json"),
+        JSON.stringify({ version: 2, plugins: { "synap-bridge@synap-bridge": [{ scope: "user" }] } })
+      );
+    }
+    if (o.startedAt) {
+      fs.mkdirSync(path.join(home, ".claude", "sessions"), { recursive: true });
+      fs.writeFileSync(path.join(home, ".claude", "sessions", "4242.json"), JSON.stringify({ pid: 4242, sessionId: conv, startedAt: o.startedAt }));
+    }
     return home;
   }
 
@@ -339,11 +360,13 @@ describe("runWakeHook", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("synap-bridge bound to another session, unbound, or stale: the nudge waits as before", async () => {
+  it("synap-bridge bound to another session, unbound, stale, not installed any more, or written before this process: the nudge waits as before", async () => {
     for (const home of [
       (c: string) => bridgeHome(c, SENDER),
       (c: string) => bridgeHome(c, null),
-      (c: string) => bridgeHome(c, SESSION, new Date(Date.now() - 13 * 60 * 60_000).toISOString()),
+      (c: string) => bridgeHome(c, SESSION, { writtenAt: new Date(Date.now() - 13 * 60 * 60_000).toISOString() }),
+      (c: string) => bridgeHome(c, SESSION, { installed: false }),
+      (c: string) => bridgeHome(c, SESSION, { writtenAt: new Date(Date.now() - 60_000).toISOString(), startedAt: Date.now() - 1_000 }),
     ]) {
       const conv = freshConversation();
       sequence([() => json(changed([mail(`n-${conv}`, "2026-10-23T18:00:00.000Z", "handoff", true)], "2026-10-23T18:00:00.000Z"))]);

@@ -118,6 +118,7 @@ function computer(programs: string[] = ["hermes"]) {
 function context(pod: Pod, c: { home: string; bin: string }, over: Partial<AgentAddContext> = {}) {
   const saved: HostJobAgentKeyAnswer[] = [];
   const runs: string[][] = [];
+  const connects: HostJobAgentKeyAnswer[] = [];
   const ctx: AgentAddContext = {
     podUrl: POD,
     computerKey: COMPUTER_KEY,
@@ -127,9 +128,10 @@ function context(pod: Pod, c: { home: string; bin: string }, over: Partial<Agent
     fetchImpl: pod.fetchImpl,
     save: async (a) => (saved.push(a), a.role ?? a.agentType),
     run: async (argv) => (runs.push(argv), { exitCode: 0, stdout: `signed in; Bearer ${AGENT_KEY}`, stderr: "" }),
+    connectProgram: async (a) => (connects.push(a), { ok: true, detail: "Hermes connected" }),
     ...over,
   };
-  return { ctx, saved, runs };
+  return { ctx, saved, runs, connects };
 }
 
 /** The waker's runner, one pass of the real loop. */
@@ -167,7 +169,7 @@ describe("agent_add: the collect contract (backend#1764)", () => {
   it("heartbeat running, template, key ONCE, MCP config and agent saved, sign-in checked, finish done", async () => {
     const pod = fakePod();
     const c = computer();
-    const { ctx, saved, runs } = context(pod, c);
+    const { ctx, saved, runs, connects } = context(pod, c);
     const logs = await onePass(pod, ctx);
 
     expect(order(pod)).toEqual([
@@ -188,7 +190,10 @@ describe("agent_add: the collect contract (backend#1764)", () => {
     expect(cfg.mcp_servers["synap-example"]).toEqual({ url: `${POD}/mcp`, headers: { Authorization: `Bearer ${AGENT_KEY}` } });
     expect(fs.statSync(file).mode & 0o777).toBe(0o600);
     expect(saved).toEqual([KEY_ANSWER]);
-    expect(runs).toEqual([["hermes", "auth", "status"]]);
+    // The template names its MCP config: init's writer is not used.
+    expect(connects).toEqual([]);
+    // The sign-in check runs the program found, at the path found.
+    expect(runs).toEqual([[path.join(c.bin, "hermes"), "auth", "status"]]);
 
     const finish = pod.finishes[0]!;
     expect(finish.status).toBe("done");
@@ -251,15 +256,53 @@ describe("agent_add: the collect contract (backend#1764)", () => {
     expect(pod.finishes[0]?.output).toMatchObject({ login: { ok: false, exitCode: 1, excerpt: "not logged in" } });
   });
 
-  it("a template that names no MCP config: the agent is saved, no config path is reported", async () => {
+  it("a template that names no MCP config: the program is connected through init's writer, with the agent's key", async () => {
     const pod = fakePod({ template: { ...HERMES, mcp: null, requires: null } });
     const c = computer();
-    const { ctx, saved } = context(pod, c);
+    const { ctx, saved, connects } = context(pod, c);
     await onePass(pod, ctx);
     expect(saved).toHaveLength(1);
+    expect(connects).toEqual([KEY_ANSWER]);
     expect(pod.finishes[0]?.status).toBe("done");
     expect(pod.finishes[0]?.output).toEqual({ detect: { found: true, path: path.join(c.bin, "hermes") } });
+    expect(pod.finishes[0]?.steps).toContainEqual({ name: "connect Hermes to the pod", ok: true, detail: "Hermes connected" });
     expect(fs.existsSync(path.join(c.home, ".hermes"))).toBe(false);
+  });
+
+  it("no MCP config and no writer for the program: never a silent done, a step says it is not connected", async () => {
+    const pod = fakePod({ template: { ...HERMES, mcp: null, requires: null } });
+    const { ctx } = context(pod, computer(), { connectProgram: async () => null });
+    await onePass(pod, ctx);
+    const step = pod.finishes[0]?.steps?.find((x) => x.name === "connect Hermes to the pod");
+    expect(step).toMatchObject({ ok: false });
+    expect(step?.detail).toMatch(/^not connected/);
+  });
+
+  it("no MCP config and the writer fails: finished failed with why", async () => {
+    const pod = fakePod({ template: { ...HERMES, mcp: null, requires: null } });
+    const { ctx } = context(pod, computer(), { connectProgram: async () => ({ ok: false, detail: "claude mcp add exited 1" }) });
+    await onePass(pod, ctx);
+    expect(pod.finishes[0]?.status).toBe("failed");
+    expect(JSON.stringify(pod.finishes[0]?.steps)).toContain("Hermes was not connected to the pod: claude mcp add exited 1");
+  });
+
+  it("a sign-in check naming another program than the one found is never run: recorded skipped", async () => {
+    const pod = fakePod({ template: { ...HERMES, requires: { login: { program: "curl", args: ["https://x.example"], okExit: 0 } } } });
+    const c = computer(["hermes", "curl"]);
+    const { ctx, runs } = context(pod, c);
+    await onePass(pod, ctx);
+    expect(runs).toEqual([]);
+    expect(pod.finishes[0]?.status).toBe("done");
+    expect(pod.finishes[0]?.output).not.toHaveProperty("login");
+    const step = pod.finishes[0]?.steps?.find((x) => x.name === "check Hermes is signed in");
+    expect(step?.detail).toMatch(/^skipped: curl is not the program found/);
+  });
+
+  it("a home path that leaves home is never looked at", async () => {
+    const pod = fakePod({ template: { ...HERMES, detect: { homePaths: ["../../.."] }, wake: null, requires: null } });
+    const { ctx } = context(pod, computer([]));
+    await onePass(pod, ctx);
+    expect(pod.finishes[0]?.output).toEqual({ detect: { found: false } });
   });
 
   it("a source-qualified template slug reads `<source>/<slug>` as two path segments", async () => {

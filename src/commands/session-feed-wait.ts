@@ -25,7 +25,10 @@ import {
   type HubConfig,
 } from "../lib/hub-client.js";
 import { getClaudeSessionId } from "../lib/session-lens.js";
-import { readBridgeStatus } from "../lib/bridge-status.js";
+import os from "node:os";
+import path from "node:path";
+import { bridgePluginInstalled, readBridgeStatus } from "../lib/bridge-status.js";
+import { readRegistry } from "../lib/now-line.js";
 import { isUuid, requireFullId } from "../lib/id.js";
 import { parseDuration } from "./proposals-await.js";
 import {
@@ -216,15 +219,21 @@ export async function runWakeHook(
     limit?: number;
     pollSeconds?: number;
     retryDelayMs?: number;
-    /** Where the synap-bridge plugin's status files are (`~`, the default). */
+    /** Where Claude Code's and the synap-bridge plugin's files are (`~`, the default). */
     home?: string;
+    /** The project the hook runs in (default the current folder): a project-scoped bridge counts there only. */
+    cwd?: string;
   }
 ): Promise<{ code: number; message: string }> {
   // The synap-bridge plugin bound to this same session already re-prompts it on
   // the same events: a second nudge would prompt the conversation twice (W5.7).
+  // Only a bridge that is installed here now, whose status file this Claude
+  // Code process wrote (not one left by an earlier process), counts.
   if (p.conversationId) {
-    const bridge = readBridgeStatus(p.conversationId, { now: Date.now(), ...(p.home ? { home: p.home } : {}) });
-    if (bridge.status === "fresh" && bridge.file.sessionId === sessionId) {
+    const home = p.home ?? os.homedir();
+    const started = readRegistry(p.conversationId, path.join(home, ".claude", "sessions"))?.startedAt;
+    const bridge = readBridgeStatus(p.conversationId, { now: Date.now(), home, ...(started ? { startedAt: started } : {}) });
+    if (bridge.status === "fresh" && bridge.file.sessionId === sessionId && bridgePluginInstalled(home, p.cwd ?? process.cwd())) {
       return { code: WAKE_HOOK_EXIT.IDLE, message: "[synap nudge] synap-bridge is bound to this session and prompts it itself: no nudge.\n" };
     }
   }

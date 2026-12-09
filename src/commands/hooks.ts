@@ -89,7 +89,7 @@ export function installWakeHookForProject(dir = process.cwd()): void {
  * the bridge, the hook is not added. Answers which way it went.
  */
 export function nudgeStepForInit(dir = process.cwd(), home = os.homedir()): "bridge" | "hook" {
-  if (bridgePluginInstalled(home)) {
+  if (bridgePluginInstalled(home, dir)) {
     log.dim("synap-bridge is installed for Claude Code: it nudges your sessions itself, so no nudge hook is added.");
     return "bridge";
   }

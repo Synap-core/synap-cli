@@ -19,12 +19,16 @@ const ROOT = path.join(__dirname, "..");
 const CLI = path.join(ROOT, "src/index.ts");
 const GLOBAL_SYNAP = "/usr/local/lib/node_modules/@synap-core/cli/dist/index.js";
 
-function mac(o: { installed?: boolean; running?: boolean } = {}) {
+const WORKER = "live.synap.worker-reviewer";
+
+function mac(o: { installed?: boolean; running?: boolean; worker?: boolean } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "update-mac-"));
-  if (o.installed) {
-    fs.mkdirSync(path.dirname(plistPathFor(home, WAKER_LABEL)), { recursive: true });
-    fs.writeFileSync(plistPathFor(home, WAKER_LABEL), "<plist/>");
-  }
+  const plist = (label: string) => {
+    fs.mkdirSync(path.dirname(plistPathFor(home, label)), { recursive: true });
+    fs.writeFileSync(plistPathFor(home, label), `<plist><dict><key>Label</key><string>${label}</string></dict></plist>`);
+  };
+  if (o.installed) plist(WAKER_LABEL);
+  if (o.worker) plist(WORKER);
   const calls: string[] = [];
   const service: ServiceDeps = {
     home,
@@ -39,13 +43,17 @@ function mac(o: { installed?: boolean; running?: boolean } = {}) {
   return { service, calls };
 }
 
-function update(service: ServiceDeps, over: { synapPath?: string; npmExit?: number | null; run?: Parameters<typeof runUpdate>[0]["run"] } = {}) {
+function update(
+  service: ServiceDeps,
+  over: { synapPath?: string; npmExit?: number | null; refreshExit?: number | null; run?: Parameters<typeof runUpdate>[0]["run"] } = {}
+) {
   const order: string[] = [];
   const said: string[] = [];
   const done = runUpdate({
     synapPath: over.synapPath ?? GLOBAL_SYNAP,
     service,
     npm: async (args) => (order.push(`npm ${args.join(" ")}`), over.npmExit === undefined ? 0 : over.npmExit),
+    refreshWaker: async () => (order.push("new synap: waker install"), over.refreshExit === undefined ? 0 : over.refreshExit),
     ...(over.run ? { run: over.run } : {}),
     say: (l) => said.push(l),
     warn: (l) => said.push(`warn: ${l}`),
@@ -54,13 +62,29 @@ function update(service: ServiceDeps, over: { synapPath?: string; npmExit?: numb
 }
 
 describe("synap update", () => {
-  it("installs the newest synap globally, then kickstarts the waker that runs, and says so", async () => {
+  it("installs the newest synap globally, has the NEW synap rewrite the waker's service, then kickstarts it", async () => {
     const m = mac({ installed: true, running: true });
     const u = update(m.service);
     expect(await u.done).toBe(0);
-    expect(u.order).toEqual([`npm install -g ${CLI_LATEST}`]);
+    expect(u.order).toEqual([`npm install -g ${CLI_LATEST}`, "new synap: waker install"]);
     expect(m.calls).toContain(`kickstart -k gui/501/${WAKER_LABEL}`);
-    expect(u.said.join("\n")).toContain(`The waker restarted on the new version (${WAKER_LABEL})`);
+    expect(u.said.join("\n")).toContain(`The waker restarted on the new version (the login service ${WAKER_LABEL})`);
+  });
+
+  it("the new synap cannot rewrite the service: said, and the waker is still restarted", async () => {
+    const m = mac({ installed: true, running: true });
+    const u = update(m.service, { refreshExit: null });
+    expect(await u.done).toBe(0);
+    expect(m.calls).toContain(`kickstart -k gui/501/${WAKER_LABEL}`);
+    expect(u.said.join("\n")).toContain("could not rewrite the waker's service (it was not found)");
+  });
+
+  it("per-agent worker services are restarted on the new version too", async () => {
+    const m = mac({ worker: true, running: true });
+    const u = update(m.service);
+    expect(await u.done).toBe(0);
+    expect(m.calls).toContain(`kickstart -k gui/501/${WORKER}`);
+    expect(u.said.join("\n")).toContain(`Restarted on the new version: ${WORKER}.`);
   });
 
   it("no waker service on this computer: updated, nothing restarted, and the one command to have one", async () => {
@@ -68,6 +92,7 @@ describe("synap update", () => {
     const u = update(m.service);
     expect(await u.done).toBe(0);
     expect(m.calls.some((c) => c.startsWith("kickstart"))).toBe(false);
+    expect(u.order).toEqual([`npm install -g ${CLI_LATEST}`]);
     expect(u.said.join("\n")).toContain("No waker service runs on this computer, so nothing was restarted.");
     expect(u.said.join("\n")).toContain("synap waker install");
   });
@@ -80,6 +105,7 @@ describe("synap update", () => {
     const run = async (cmd: "systemctl" | "loginctl", args: string[]) => (calls.push(`${cmd} ${args.join(" ")}`), { code: 0, stdout: "", stderr: "" });
     const u = update({ home, uid: 1000, platform: "linux", launchctl: async () => ({ code: 1, stdout: "", stderr: "" }) }, { run });
     expect(await u.done).toBe(0);
+    expect(u.order).toEqual([`npm install -g ${CLI_LATEST}`, "new synap: waker install"]);
     expect(calls).toEqual([`systemctl --user restart ${WAKER_UNIT}`]);
   });
 

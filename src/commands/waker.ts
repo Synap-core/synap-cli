@@ -333,7 +333,7 @@ export function spawnWorker(
   const child = spawn(
     ctx.nodePath ?? process.execPath,
     [ctx.synapPath ?? path.resolve(process.argv[1] ?? ""), "worker", "--agent", name, "--once", ...extraArgs],
-    { stdio: ["ignore", out, out], env: process.env }
+    { stdio: ["ignore", out, out], env: { ...process.env, [WAKER_HOSTS_ENV]: "1" } }
   );
   const done = new Promise<number | null>((resolve) => {
     child.on("error", () => resolve(null));
@@ -525,6 +525,9 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
   const extra = opts.protocols ? ["--protocols", opts.protocols] : [];
   const { createDeviceReporter } = await import("../lib/device-manifest.js");
   const device = createDeviceReporter({ reporter: "waker", log: (l) => console.error(`[synap-waker] device: ${l}`) });
+  // THE host runner of this computer: the workers it starts, and any worker while its service
+  // is installed, run none (`wakerRunsHostJobs`), so its lease never waits behind theirs.
+  const host = await startWakerHostRunner(podUrl, computerKey, device);
   const waker = createWaker({
     podUrl,
     computerKey,
@@ -532,15 +535,49 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
     // Its workers take the same --protocols: a session they refused wakes nothing.
     refused: (name) => refusedSessionIds(name, takes),
     // The poll (every 5-60 s) is the waker's timer: the report goes when due or when "Wakes agents" changed.
-    onPoll: (list) => void device.report(podUrl, computerKey, { wakesAgents: list.wakesAgents }),
+    onPoll: (list) => void device.report(podUrl, computerKey, { wakesAgents: list.wakesAgents, hostsServices: !!host }),
   });
   console.log(`[synap-waker] waking this computer's agents for ${podUrl}, every ${intervalMs / 1000}s`);
   const stop = new AbortController();
   for (const sig of ["SIGTERM", "SIGINT"] as const) process.once(sig, () => stop.abort());
-  const host = await startWakerHostRunner(podUrl, computerKey, device);
   const hostLoop = host ? host(opts.once === true, stop.signal) : Promise.resolve();
-  await runWakerLoop({ waker, intervalMs, once: opts.once, signal: stop.signal });
-  await hostLoop;
+  // The screen recorder's clips go with the host runner (the workers no longer start it here).
+  const { startRecorderSenderOnMac } = await import("./worker.js");
+  const stopSender = host && !opts.once ? await startRecorderSenderOnMac((l) => console.log(`[synap-waker] ${l}`)) : () => {};
+  try {
+    await runWakerLoop({ waker, intervalMs, once: opts.once, signal: stop.signal });
+    await hostLoop;
+  } finally {
+    stopSender();
+  }
+}
+
+/** Set by the waker on every worker it starts: the waker runs this computer's host jobs. */
+export const WAKER_HOSTS_ENV = "SYNAP_WAKER_HOSTS";
+
+/**
+ * Why a `synap worker` here must NOT run the host runner, or null when it may:
+ * the waker is THE computer's one host runner (it alone adds agents). The host
+ * lock is taken per pass, so a worker holding it through a 20 s long poll would
+ * leave the waker's lease, and every `agent_add`, almost never a turn. A worker
+ * the waker started says so in its environment; any other worker defers while
+ * the waker's service is installed on this computer.
+ */
+export function wakerRunsHostJobs(env: NodeJS.ProcessEnv, at: { home: string; platform: NodeJS.Platform }): string | null {
+  if (env[WAKER_HOSTS_ENV] === "1") return "the waker that started this worker runs this computer's host jobs";
+  const service = wakerServiceFile(at.home, at.platform);
+  return service ? `the waker service (${path.basename(service)}) runs this computer's host jobs` : null;
+}
+
+/** The waker's service file when it is installed here (launchd plist, systemd unit), else null. */
+export function wakerServiceFile(home: string, platform: NodeJS.Platform): string | null {
+  const file =
+    platform === "darwin"
+      ? path.join(home, "Library", "LaunchAgents", `${WAKER_LABEL}.plist`)
+      : platform === "linux"
+        ? wakerUnitPath(home)
+        : null;
+  return file && fs.existsSync(file) ? file : null;
 }
 
 /**
@@ -695,7 +732,7 @@ export async function restartWakerService(d: {
   }
   if (d.service.platform === "linux") {
     if (!fs.existsSync(wakerUnitPath(home))) return "none";
-    await systemctlUser({ home, user: "", run: d.run ?? defaultRunCommand }, ["restart", WAKER_UNIT], "Restarting the waker");
+    await systemctlUser({ home, user: os.userInfo().username, run: d.run ?? defaultRunCommand }, ["restart", WAKER_UNIT], "Restarting the waker");
     return "restarted";
   }
   return "unsupported";

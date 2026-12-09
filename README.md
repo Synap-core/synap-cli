@@ -34,7 +34,7 @@ One flow for every machine: find or create a pod, connect this computer (the pod
 
 The waker (`synap waker`, a launchd login service on a Mac, a systemd user unit on Linux) starts this computer's agents when work is handed to them, and adds the agents you add to this computer in pod admin: after `npm install -g @synap-core/cli && synap init`, nothing else needs a terminal. `--no-waker` skips it. From `npx`, init says the one global install instead (a service cannot run from npx's cache).
 
-`synap update` installs the newest synap globally and restarts the waker service on it.
+`synap update` installs the newest synap globally, has it rewrite the waker's service (`synap waker install`), and restarts the waker and any `synap worker install` service on it. While the waker runs (or its service is installed), it is this computer's one host runner: the workers leave installs and added agents to it.
 
 For the first key, "Connect this computer" is the recommended option; "Advanced: paste an API key" comes last.
 
