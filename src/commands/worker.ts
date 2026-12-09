@@ -2458,10 +2458,14 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   // what the person approved on the pod gets installed, updated, removed and
   // checked here, as THIS computer (its own key), one runner per computer.
   const device = createDeviceReporter({ reporter: "worker", log: (l) => say(`device: ${l}`) });
-  const host = await startHostRunner(cfg.podUrl, enrol.computerKey, opts, device);
+  // The waker is the computer's one host runner (it alone adds agents): defer to it.
+  const { wakerRunsHostJobs } = await import("./waker.js");
+  const wakerHosts = wakerRunsHostJobs(process.env, { home: os.homedir(), platform: process.platform });
+  if (wakerHosts) say(`host: ${wakerHosts}; this worker runs none`);
+  const host = wakerHosts ? undefined : await startHostRunner(cfg.podUrl, enrol.computerKey, opts, device);
   // On a timer, not beside each poll: a poll can wait hours (`--interval`, backoff), and
   // capabilities the pod has not heard about for 30 min are dropped.
-  const stopReporting = device.keepReporting(cfg.podUrl, enrol.computerKey, { hostsServices: !!host });
+  const stopReporting = device.keepReporting(cfg.podUrl, enrol.computerKey, { hostsServices: !!host || !!wakerHosts });
   // The screen recorder's clips, sent every minute while it is installed here (lib/recorder/sender-loop.ts).
   const stopSender = host && !opts.once ? await startRecorderSenderOnMac((l) => say(l)) : () => {};
   const stopAll = () => {
@@ -2518,7 +2522,7 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
 }
 
 /** The recorder's sender beside the host runner, on a Mac only (the recorder is macOS-only). */
-async function startRecorderSenderOnMac(say: (line: string) => void): Promise<() => void> {
+export async function startRecorderSenderOnMac(say: (line: string) => void): Promise<() => void> {
   if (process.platform !== "darwin") return () => {};
   const { startRecorderSender } = await import("../lib/recorder/sender-loop.js");
   return startRecorderSender({ log: say }).stop;

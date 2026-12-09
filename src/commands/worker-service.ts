@@ -122,15 +122,18 @@ const SECRET_NAME = /(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE|CREDENTIAL|A
 const SYSTEM_PATH = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 
 /** A synap entry a service can keep running from, or why not. */
-export function checkSynapEntry(synapPath: string): string | null {
+export function checkSynapEntry(synapPath: string, then = "synap worker install"): string | null {
   if (/\.[cm]?tsx?$/.test(synapPath)) {
-    return `This synap runs from source (${synapPath}). Install it first (npm install -g @synap-core/cli), then run \`synap worker install\` from that one.`;
+    return `This synap runs from source (${synapPath}). Install it first (${CLI_INSTALL_COMMAND}), then run \`${then}\` from that one.`;
   }
   if (/[/\\]_npx[/\\]/.test(synapPath)) {
-    return `This synap runs from npx's cache (${synapPath}), which can be emptied at any time. Install it first (npm install -g @synap-core/cli), then run \`synap worker install\` again.`;
+    return `This synap runs from npx's cache (${synapPath}), which can be emptied at any time. Install it first (${CLI_INSTALL_COMMAND}), then run \`${then}\` again.`;
   }
   return null;
 }
+
+/** The one command that installs this CLI for good (a service runs that copy, never npx's cache). */
+export const CLI_INSTALL_COMMAND = "npm install -g @synap-core/cli";
 
 export function buildServiceSpec(opts: ServiceOptions, ctx: ServiceContext): ServiceSpec {
   const label = serviceLabel(opts.agent);

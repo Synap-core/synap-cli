@@ -26,7 +26,7 @@ Every command also accepts `-h, --help`.
 - [`synap whoami`](#synap-whoami) — Show key owner vs EFFECTIVE user (+ isAgent), scopes/workspace, and flag env-vs-surface key divergence
 - [`synap wait`](#synap-wait) — Wait for a devbox job, a PR's checks or merge, or an Actions run; the status line shows the wait
 - [`synap ship`](#synap-ship) — Ship this branch: refuse a wrong tree, follow a merged base, run pnpm preflight, push once, gate the sha on the devbox, open the PR, mark it ready on green, record it and hold the session
-- [`synap update`](#synap-update) — Show how to update the CLI
+- [`synap update`](#synap-update) — Install the newest synap (npm install -g) and restart this computer's waker on it
 - [`synap switch`](#synap-switch) — Switch active pod (interactive picker if no name given)
 - [`synap connections`](#synap-connections) — Show everything connected: which pod each agent points at, and which tools the pod has connected
 - [`synap app`](#synap-app) — Connect an app in this repo to your pod (synap.app.json)
@@ -127,10 +127,10 @@ Every command also accepts `-h, --help`.
   - [`synap session current`](#synap-session-current) — Show the active session for this terminal (SYNAP_SESSION_ID, Claude-session lens, or .synap/lens.json)
   - [`synap session evidence`](#synap-session-evidence) — Post your own pass/fail report for one evidence-checked acceptance criterion
   - [`synap session evaluate`](#synap-session-evaluate) — Run every pending acceptance-criterion check (evidence, capability, judge) and print the verdicts
-  - [`synap session wait`](#synap-session-wait) — Block until the human replies in the session room (or, with --events, until the session changes), then print it. Session: the argument, else the one attached to this terminal. Exit 0 replied · 1 timeout · 2 failure (auth/network/broken read); with --hook: 2 wake · 0 anything else
+  - [`synap session wait`](#synap-session-wait) — Block until the human replies in the session room (or, with --events, until the session changes), then print it. Session: the argument, else the one attached to this terminal. Exit 0 replied · 1 timeout · 2 failure (auth/network/broken read); with --hook: 2 nudge · 0 anything else
   - [`synap session post`](#synap-session-post) — Message ANOTHER of your sessions' agent: blocked_on_you / handoff may wake it, done / fyi never do. Replying to a message that woke you? Pass its id as --cause. Exit 0 delivered · 1 pod does not deliver agent messages · 2 failure
 - [`synap hooks`](#synap-hooks) — Claude Code hooks that connect a terminal to its Synap session
-  - [`synap hooks install-wake`](#synap-hooks-install-wake) — Add the wake hook (a Stop hook running `synap session wait --hook`) to this project's .claude/settings.json — idempotent, other hooks kept
+  - [`synap hooks install-wake`](#synap-hooks-install-wake) — Add the nudge hook (a Stop hook running `synap session wait --hook`) to this project's .claude/settings.json — idempotent, other hooks kept
 - [`synap playbook`](#synap-playbook) — Run playbooks — governed, reusable processes
   - [`synap playbook run`](#synap-playbook-run) — Run a playbook by name or id, optionally on a subject entity
 - [`synap track`](#synap-track) — Manage tracks — the goals a project pursues
@@ -306,6 +306,7 @@ Full setup: connect to a Synap pod and install the skill
 | `--as <duty>` | Give the agent this computer adds a duty of the pod's catalog, by slug or name (e.g. --as reviewer); one engine. List them: synap agents duties |  |
 | `--duty <duty>` | The same as --as |  |
 | `--json` | Print a JSON summary on stdout: {podUrl, connected, notApproved, failed, pairLink, exitCode} |  |
+| `--no-waker` | Do not install the waker service (it wakes this computer's agents and adds the agents you add in pod admin) |  |
 
 ```text
 Exit codes:
@@ -584,7 +585,7 @@ Never: a merge, an enqueue, --force, a push to main, HUSKY=0. A private repo (no
 synap update [options]
 ```
 
-Show how to update the CLI
+Install the newest synap (npm install -g) and restart this computer's waker on it
 
 ## `synap switch`
 
@@ -2152,7 +2153,7 @@ Run every pending acceptance-criterion check (evidence, capability, judge) and p
 synap session wait [options] [sessionId]
 ```
 
-Block until the human replies in the session room (or, with --events, until the session changes), then print it. Session: the argument, else the one attached to this terminal. Exit 0 replied · 1 timeout · 2 failure (auth/network/broken read); with --hook: 2 wake · 0 anything else
+Block until the human replies in the session room (or, with --events, until the session changes), then print it. Session: the argument, else the one attached to this terminal. Exit 0 replied · 1 timeout · 2 failure (auth/network/broken read); with --hook: 2 nudge · 0 anything else
 
 | Argument | Required | Description |
 |---|---|---|
@@ -2165,7 +2166,7 @@ Block until the human replies in the session room (or, with --events, until the 
 | `--wake-only` | Stop only on what the pod marks `wake` (answers, owner messages, agent messages sent to wake you, decided proposals, merged or closed PRs, finished checks, ended blockers, signals, a pause it resumed); the rest is read and skipped. The default when --events is not given |  |
 | `--once` | One read, no waiting loop |  |
 | `--peek` | Mark nothing picked up or read (a watcher that is not the agent doing the work) |  |
-| `--hook` | Run as a Claude Code asyncRewake Stop hook: wait for a wake-worthy event, print it on stderr, exit 2 (see: synap hooks install-wake) |  |
+| `--hook` | Run as the nudge, a Claude Code asyncRewake Stop hook: wait for an event worth a nudge, print it on stderr, exit 2 (see: synap hooks install-wake) |  |
 | `--timeout <duration>` | Give up after this long (e.g. 30m, 2h) | `"30m"` |
 | `--interval <duration>` | Delay between checks of the answer-only wait (e.g. 10s) | `"10s"` |
 | `--limit <n>` | Max answers / events per page, 1-100 | `"20"` |
@@ -2212,11 +2213,11 @@ Subcommands: [`install-wake`](#synap-hooks-install-wake)
 synap hooks install-wake [options]
 ```
 
-Add the wake hook (a Stop hook running `synap session wait --hook`) to this project's .claude/settings.json — idempotent, other hooks kept
+Add the nudge hook (a Stop hook running `synap session wait --hook`) to this project's .claude/settings.json — idempotent, other hooks kept
 
 | Option | Description | Default |
 |---|---|---|
-| `--uninstall` | Remove the wake hook instead |  |
+| `--uninstall` | Remove the nudge hook instead |  |
 | `--user` | Use ~/.claude/settings.json (every project) instead of the project's |  |
 | `--dir <path>` | The project directory (default: the current one) |  |
 | `--json` | Output the result as JSON |  |
