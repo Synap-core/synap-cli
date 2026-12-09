@@ -273,15 +273,15 @@ const RUN_DETACHED = process.platform !== "win32";
 /** Signal a print run and, when it leads its own process group, everything it started. */
 function signalRun(child: ChildProcess, sig: NodeJS.Signals): void {
   if (RUN_DETACHED && child.pid) {
+    // empty-ok: the group is gone or cannot be signalled; the child itself is signalled below
     try {
       process.kill(-child.pid, sig);
       return;
-    } catch {
-      // The group is gone or cannot be signalled: the child itself, below.
-    }
+    } catch {}
   }
   child.kill(sig);
 }
+
 /** How much of a program run's output is kept to read its verdict from. */
 const PROGRAM_OUTPUT_KEEP = 64 * 1024;
 
