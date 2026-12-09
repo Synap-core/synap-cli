@@ -34,7 +34,10 @@ export interface Recipe {
   scripts?: Array<{ name: string; sha256: string; source: string }>;
   needs?: { filters?: string[]; encoders?: string[] };
   gotchas: string[];
-  /** `read` or `write` (absent: write), as the pod's manifest schema declares it. */
+  /**
+   * `read` or `write` (absent: write), as the pod's manifest schema declares
+   * it. A read runs confined (confine.ts) or not at all.
+   */
   effect?: "read" | "write";
   /**
    * `json`: a WRITE recipe whose last step prints a JSON answer the pod reads

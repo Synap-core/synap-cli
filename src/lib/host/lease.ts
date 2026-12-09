@@ -52,6 +52,7 @@ import {
 } from "./provider-ops.js";
 import { readComputerManifest } from "./tool.js";
 import { defaultContext, envWithPrerequisites, installTool, removeTool, runProcess, verifyTool, type RunContext } from "./tool-run.js";
+import { thisComputerReadConfinement, type ConfinementProbe, type ReadConfinement } from "./confine.js";
 import {
   applyToolSetup,
   checkRemovable,
@@ -70,7 +71,7 @@ import {
   type ToolSetupPlan,
 } from "./tool-setup.js";
 import { capabilityKeyOk } from "./tool-settings.js";
-import { runRecipe, type RecipeRunDeps } from "./recipe-run.js";
+import { isReadJob, runRecipe, type RecipeRunDeps } from "./recipe-run.js";
 import { checkComputerFilesJob, runComputerFiles } from "./computer-files.js";
 import { runAgentAddJob, type AgentAddContext } from "./agent-add.js";
 import {
@@ -139,6 +140,11 @@ export interface RunnerDeps {
    * `synap tools` at the keyboard does, so admin steps and scripts are asked.
    */
   toolContext?: () => RunContext;
+  /**
+   * How this computer confines a read-only recipe (default: probed once per
+   * process, `thisComputerReadConfinement`). Asked only for a read job.
+   */
+  readConfinement?: () => Promise<ConfinementProbe>;
 }
 
 /** A step failed: the job ends failed (or timeout / stopped / infra), after cleanup. */
@@ -381,6 +387,8 @@ export async function runJob(leased: LeasedJob, deps: RunnerDeps): Promise<Finis
   let toolState: HostToolState | undefined;
   /** A hosted verb's outputs, uploaded (or why not): the finish carries them. */
   let verbFiles: HostJobFile[] | undefined;
+  /** A read job's confinement, said in its finish (`none`: it was refused). */
+  let readConfinement: ReadConfinement | undefined;
   const kind = installationKind(job);
 
   try {
@@ -645,6 +653,8 @@ export async function runJob(leased: LeasedJob, deps: RunnerDeps): Promise<Finis
           // recipe step that calls a bare `ffmpeg` gets the approved one).
           const approved = readComputerManifest(job.installation.manifest ?? {}, job.installation.capabilityKey);
           const env = "error" in approved ? tctx.env : await envWithPrerequisites(approved, tctx);
+          // A read runs confined or is refused (recipe-run.ts); a write runs as it always did.
+          const confinement = isReadJob(job) ? await (deps.readConfinement ?? thisComputerReadConfinement)() : undefined;
           try {
             const r = await runRecipe(job, {
               hub: deps.hub,
@@ -659,9 +669,11 @@ export async function runJob(leased: LeasedJob, deps: RunnerDeps): Promise<Finis
               ...(deps.workRoot ? { workRoot: deps.workRoot } : {}),
               secrets: deps.secrets,
               log: (l) => deps.log(`job ${job.id}: ${l}`),
+              ...(confinement ? { confinement } : {}),
             });
             steps.push(...r.steps);
             verbFiles = r.files;
+            readConfinement = r.readConfinement;
             // A READ recipe's answer is what it printed (Libraries P3: the pod
             // waits up to 10 s for it and hands it to the agent that asked).
             // A WRITE recipe that prints a JSON answer sends it too (a library's
@@ -672,8 +684,10 @@ export async function runJob(leased: LeasedJob, deps: RunnerDeps): Promise<Finis
             if (answer) contractOutput = answer;
             deps.log(`job ${job.id}: ${r.message}`);
           } catch (err) {
-            const partial = err as Error & { steps?: FinishStep[]; files?: HostJobFile[] };
+            const partial = err as Error & { steps?: FinishStep[]; files?: HostJobFile[]; readConfinement?: ReadConfinement };
             if (partial.steps) steps.push(...partial.steps);
+            // What confined it, or `none` when it was refused for want of a sandbox that holds.
+            readConfinement = partial.readConfinement;
             if (partial.files) verbFiles = partial.files;
             if (err instanceof LeaseGone || err instanceof StepFailure) throw err;
             if (err instanceof HostLeaseLostError) {
@@ -732,6 +746,7 @@ export async function runJob(leased: LeasedJob, deps: RunnerDeps): Promise<Finis
     ...(toolCheck ?? {}),
     ...(toolState ? { toolState } : {}),
     ...(verbFiles?.length ? { files: verbFiles } : {}),
+    ...(readConfinement ? { readConfinement } : {}),
   });
   try {
     try {

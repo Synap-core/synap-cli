@@ -18,6 +18,30 @@ permissions:
   contents: read
 
 jobs:
+  # The read-only recipe sandbox on macOS (sandbox-exec, src/lib/host/confine.ts):
+  # its real-sandbox tests run here for real; SYNAP_REQUIRE_SANDBOX=1 makes them
+  # FAIL, not skip, when the sandbox does not hold. The Linux half runs in `test`.
+  confine-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: synap-cli
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.18.0"
+
+      - name: Install dependencies
+        working-directory: synap-cli
+        run: npm install --no-audit --no-fund
+
+      - name: Test the read-only recipe sandbox (sandbox-exec)
+        working-directory: synap-cli
+        env:
+          SYNAP_REQUIRE_SANDBOX: "1"
+        run: npx vitest run test/host-confine-read.test.ts test/host-recipe-run.test.ts
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -47,8 +71,21 @@ jobs:
         working-directory: synap-cli
         run: npx tsc --noEmit
 
+      # The read-only recipe sandbox (src/lib/host/confine.ts) is tested for
+      # real here: bwrap installed, and the runner image's AppArmor limit on
+      # unprivileged user namespaces lifted (this throwaway VM only).
+      # SYNAP_REQUIRE_SANDBOX=1 makes test/host-confine-read.test.ts FAIL,
+      # not skip, when the sandbox does not start.
+      - name: Install bubblewrap (the read-only recipe sandbox)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
       - name: Test
         working-directory: synap-cli
+        env:
+          SYNAP_REQUIRE_SANDBOX: "1"
         run: npx vitest run
 
       # The screen library engine (native/screenlib, the Linux half of the

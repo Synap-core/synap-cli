@@ -94,6 +94,24 @@ interface Pod {
   runs: string[][];
 }
 
+/**
+ * A READ recipe runs only inside a sandbox (confine.ts; the real one is tested
+ * in host-confine-read.test.ts). Here the sandbox is simulated, so these tests
+ * answer the same on every computer: its check holds (the write in the job's
+ * folder lands, nothing else), and a wrapped step runs, and is recorded, as
+ * the recipe's own argv.
+ */
+const SIM_BWRAP = "/usr/bin/bwrap";
+function ownArgv(argv: string[]): string[] | "check" {
+  if (argv[0] !== SIM_BWRAP) return argv;
+  const own = argv.slice(argv.indexOf("--") + 1);
+  if (own[0] === process.execPath && own[1] === "-e") {
+    fs.writeFileSync(path.join(own[3]!, "proof"), "x");
+    return "check";
+  }
+  return own;
+}
+
 function pod(opts: { stopOnceRunning?: boolean } = {}): { pod: Pod; deps: RunnerDeps } {
   const p: Pod = { order: [], finishes: [], uploads: [], puts: [], runs: [] };
   const hub: HostHub = {
@@ -136,13 +154,16 @@ function pod(opts: { stopOnceRunning?: boolean } = {}): { pod: Pod; deps: Runner
     fetchImpl: fetchImpl as RunnerDeps["fetchImpl"],
     workRoot: path.join(root, "work"),
     heartbeatMs: 20,
+    readConfinement: async () => ({ kind: "bwrap", program: SIM_BWRAP }),
     toolContext: () =>
       defaultContext({
         interactive: false,
         run: async (argv, o) => {
-          p.order.push(`run:${path.basename(argv[0]!)}`);
-          p.runs.push(argv);
-          return runProcess(argv, o);
+          const own = ownArgv(argv);
+          if (own === "check") return { exitCode: 0, stdout: "", stderr: "" };
+          p.order.push(`run:${path.basename(own[0]!)}`);
+          p.runs.push(own);
+          return runProcess(own, o);
         },
       }),
   };
@@ -247,6 +268,42 @@ describe("a hosted verb on this computer", () => {
       { value: "com.apple.Safari", label: "Safari" },
       { value: path.join(os.homedir(), "Rec") },
     ]);
+  });
+
+  it("an output that is a link to, or a second name of, another file on this computer is never sent", async () => {
+    const secret = path.join(root, "secret.txt");
+    fs.writeFileSync(secret, "SEKRET");
+    for (const [name, LINK] of [
+      ["symlink", 'ln -s "$1" "$2"\n'],
+      ["hard link", 'ln "$1" "$2"\n'],
+    ] as const) {
+      const r = recipe({
+        name: "link-out",
+        params: { out: { type: "output", description: "The result.", required: true } },
+        steps: [{ program: "sh", args: ["{script:link.sh}", secret, "{out}"] }],
+        scripts: [{ name: "link.sh", sha256: sha(LINK), source: LINK }],
+      });
+      const j = job({ recipe: "link-out", parameters: { out: "x.txt" }, manifest: { placement: { runsOn: ["computer"] }, install: {}, recipes: [r] } });
+      delete j.inputs;
+      const { pod: p, deps } = pod();
+      const out = await runJob(j, deps);
+      expect(out?.status, name).toBe("failed");
+      expect(p.puts, name).toEqual([]);
+      expect(p.finishes[0]!.files?.[0]?.error, name).toMatch(/not a plain file of its own/);
+    }
+    // Control: the same recipe that copies the file sends it (the test tells the two apart).
+    const COPY_OUT = 'cp "$1" "$2"\n';
+    const r = recipe({
+      name: "copy-out",
+      params: { out: { type: "output", description: "The result.", required: true } },
+      steps: [{ program: "sh", args: ["{script:cp.sh}", secret, "{out}"] }],
+      scripts: [{ name: "cp.sh", sha256: sha(COPY_OUT), source: COPY_OUT }],
+    });
+    const j = job({ recipe: "copy-out", parameters: { out: "x.txt" }, manifest: { placement: { runsOn: ["computer"] }, install: {}, recipes: [r] } });
+    delete j.inputs;
+    const { pod: p, deps } = pod();
+    expect((await runJob(j, deps))?.status).toBe("done");
+    expect(p.puts.map((x) => x.body)).toEqual(["SEKRET"]);
   });
 
   it("a write recipe's JSON answer is masked by shape: whole subtrees under credential keys, credential values; a row's key and a title saying Secret are kept", async () => {
