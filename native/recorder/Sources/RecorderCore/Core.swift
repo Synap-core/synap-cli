@@ -336,34 +336,32 @@ extension RecorderSettings {
             if let x = try number(values["maxHeight"], "maxHeight", 240...4320) { s.maxHeight = Int(x) }
             if v.intValue >= appsListFromVersion {
                 if let a = values["apps"], !(a is NSNull) { s.apps = try rulesFromAppList(a) }
-                var config = ToolConfig(settings: s, storage: storage, library: library, version: v.intValue)
-                config.libraryNote = libraryNote
-                return .success(config)
-            }
-            var titles: [(app: String, title: String)] = []
-            if let w = values["windowTitles"], !(w is NSNull) {
-                guard let list = w as? [[String: Any]] else { throw SettingsError("windowTitles must be a list of {app, title}") }
-                for item in list {
-                    guard let app = item["app"] as? String, !app.isEmpty,
-                          let title = item["title"] as? String, !title.isEmpty else {
-                        throw SettingsError("each windowTitles item needs an app and a title")
-                    }
-                    titles.append((app, title))
-                }
-            }
-            if let a = values["apps"], !(a is NSNull) {
-                guard let ids = a as? [String] else { throw SettingsError("apps must be a list of app ids") }
-                var rules: [AppRule] = []
-                for id in ids where !id.isEmpty {
-                    let narrowed = titles.filter { $0.app == id }
-                    if narrowed.isEmpty {
-                        rules.append(AppRule(bundleId: id))
-                    } else {
-                        // An app with window titles records ONLY its windows so titled.
-                        rules += narrowed.map { AppRule(bundleId: id, windowTitle: $0.title) }
+            } else {
+                var titles: [(app: String, title: String)] = []
+                if let w = values["windowTitles"], !(w is NSNull) {
+                    guard let list = w as? [[String: Any]] else { throw SettingsError("windowTitles must be a list of {app, title}") }
+                    for item in list {
+                        guard let app = item["app"] as? String, !app.isEmpty,
+                              let title = item["title"] as? String, !title.isEmpty else {
+                            throw SettingsError("each windowTitles item needs an app and a title")
+                        }
+                        titles.append((app, title))
                     }
                 }
-                s.apps = rules
+                if let a = values["apps"], !(a is NSNull) {
+                    guard let ids = a as? [String] else { throw SettingsError("apps must be a list of app ids") }
+                    var rules: [AppRule] = []
+                    for id in ids where !id.isEmpty {
+                        let narrowed = titles.filter { $0.app == id }
+                        if narrowed.isEmpty {
+                            rules.append(AppRule(bundleId: id))
+                        } else {
+                            // An app with window titles records ONLY its windows so titled.
+                            rules += narrowed.map { AppRule(bundleId: id, windowTitle: $0.title) }
+                        }
+                    }
+                    s.apps = rules
+                }
             }
             var config = ToolConfig(settings: s, storage: storage, library: library, version: v.intValue)
             config.libraryNote = libraryNote
