@@ -39,18 +39,54 @@ export function clientHeader(
 }
 
 /**
- * The worker's stamp, `synap-worker/<version>`: sent ONLY by `synap worker` on
- * its own orient poll. The pod records, per key, the last time a request
- * carried it (`servedAt`): proof that a process serves that agent, which a key
- * merely being used is not. Interactive commands and the MCP bridge never send
- * it, or every use of a key would read as "a worker runs".
+ * The worker's stamp, `synap-worker/<version>`: sent ONLY by `synap worker`, on
+ * its own orient poll and by the runs it launched (their MCP config and their end
+ * report), so the pod knows which program launched a runner. The pod records,
+ * per key, the last time a request carried it (`servedAt`): proof that a process
+ * serves that agent, which a key merely being used is not; never from a `once`
+ * request (`RUNNER_MODE_HEADER`). Interactive commands and the MCP bridge never
+ * send it, or every use of a key would read as "a worker runs".
  */
 export const RUNNER_HEADER = "X-Synap-Runner";
 
-/** `{ "X-Synap-Runner": "synap-worker/<version>" }`; the version is the package's. */
-export function workerRunnerHeader(version: string = cliBuild().version): Record<string, string> {
-  return { [RUNNER_HEADER]: `synap-worker/${headerVersion(version)}` };
+/**
+ * How the worker runs, beside its runner stamp: `once` for a `--once` worker (the
+ * waker starts one per wake). The pod never reads a `once` poll as a worker that
+ * keeps serving the agent (it does not stamp `servedAt`).
+ */
+export const RUNNER_MODE_HEADER = "X-Synap-Runner-Mode";
+
+/**
+ * `{ "X-Synap-Runner": "synap-worker/<version>" }`, plus `X-Synap-Runner-Mode: once`
+ * for a `--once` worker; the version is the package's.
+ */
+export function workerRunnerHeader(version: string = cliBuild().version, mode?: "once"): Record<string, string> {
+  return { [RUNNER_HEADER]: `synap-worker/${headerVersion(version)}`, ...(mode ? { [RUNNER_MODE_HEADER]: mode } : {}) };
 }
+
+/**
+ * The worker's poll names every run still alive (`X-Synap-Running: <process>[,<process>…]`,
+ * each an `X-Synap-Process` value): the pod keeps those runner rows live (their heartbeat).
+ */
+export const RUNNING_HEADER = "X-Synap-Running";
+
+/** `{ "X-Synap-Running": "<p1>,<p2>" }`, or nothing when no run is alive. */
+export function runningHeader(processes: readonly string[]): Record<string, string> {
+  return processes.length ? { [RUNNING_HEADER]: processes.join(",") } : {};
+}
+
+/**
+ * Which focus session a run works (`X-Synap-Session`), in its MCP config beside its
+ * process and state: the pod records that runner row on that session.
+ */
+export const SESSION_HEADER = "X-Synap-Session";
+
+/**
+ * How a run ended, on the call that says `ended`: its exit code (an integer, or the
+ * signal's name when a signal stopped it) and its verdict (`done` | `blocked` | `failed`).
+ */
+export const RUN_EXIT_HEADER = "X-Synap-Run-Exit";
+export const RUN_VERDICT_HEADER = "X-Synap-Run-Verdict";
 
 /**
  * A computer's waker's stamp, `synap-waker/<version>`: sent ONLY by `synap

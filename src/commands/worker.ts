@@ -62,6 +62,10 @@ import {
   reportableModel,
   workerRunnerHeader,
   clientHeader,
+  runningHeader,
+  RUN_EXIT_HEADER,
+  RUN_VERDICT_HEADER,
+  SESSION_HEADER,
 } from "../lib/conversation-headers.js";
 import { hubGet, resolveHubConfig } from "../lib/hub-client.js";
 import { unknownAgentMessage } from "../lib/agents-config.js";
@@ -173,6 +177,8 @@ export interface RunRecord {
   pid?: number;
   claudeSessionId?: string;
   exitCode?: number | null;
+  /** The signal that stopped the latest launch's process, when one did (its exit code is then null). */
+  exitSignal?: string;
   result?: string;
   /** How many times a room follow-up resumed this Claude conversation. */
   resumes?: number;
@@ -223,6 +229,8 @@ export interface PendingSettle {
   claudeSessionId?: string;
   /** The verdict to record; absent: the pod only hears the runner ended. */
   verdict?: { status: VerdictStatus; sentence: string };
+  /** How the launch's process ended (`runExit`), sent as `X-Synap-Run-Exit`. */
+  exit?: string;
   /** The Result post's `idempotencyKey`: a retry returns the post that already landed. */
   key: string;
   attempts: number;
@@ -433,7 +441,12 @@ export function runMcpConfig(
   /** The launch's process identity (`runProcessIdentity`): the pod keeps one runner row per process. */
   processIdentity?: string,
   /** The model the run is known to use (a resume: what its first launch said), when known. */
-  model?: string
+  model?: string,
+  /**
+   * The focus session the run works (`X-Synap-Session`: the pod records the runner row on it),
+   * and how its worker runs (`once` for a `--once` worker), sent with the worker's runner stamp.
+   */
+  run: { sessionId?: string; mode?: "once" } = {}
 ): { mcpServers: Record<string, unknown> } {
   const conversation = claudeCodeConversation(claudeSessionId);
   return {
@@ -449,6 +462,9 @@ export function runMcpConfig(
           // wait for the person's answer included, as the bridge reports an interactive turn).
           // Its end is reported by the worker when the process exits (`runEndHeaders`).
           ...(conversation && processIdentity ? { [PROCESS_HEADER]: processIdentity, [RUNNER_STATE_HEADER]: "busy" } : {}),
+          ...(run.sessionId ? { [SESSION_HEADER]: run.sessionId } : {}),
+          // Which program launched it (the pod's `launched_by`); a `once` run never stamps the key served.
+          ...workerRunnerHeader(undefined, run.mode),
           // What the run runs on: the provider always (the subscription), the model once known.
           ...modelHeaders(model, WORKER_MODEL_PROVIDER),
         },
@@ -469,19 +485,40 @@ export function runProcessIdentity(launchedAtMs: number, hostname: string = os.h
 
 /**
  * The headers of the worker's calls once a run's process exited: the run's
- * conversation and process, state `ended`, so the pod ends that runner at once
- * rather than when its live window runs out. None for a run that never named
- * its conversation or process.
+ * process (the worker's own `runProcessIdentity`), state `ended`, so the pod ends
+ * that runner at once rather than when its live window runs out, with how it ended
+ * when known: its exit (`X-Synap-Run-Exit`, `runExit`) and its verdict's status
+ * (`X-Synap-Run-Verdict`). The run's focus session (`X-Synap-Session`) and the
+ * worker's runner stamp ride along, as in the run's own config. Keyed on what the
+ * worker always knows: a run that died before Claude Code named its conversation (a
+ * login failure, a missing binary) is still reported, its conversation sent only
+ * when known. None only for a record with no process (one from before processes).
  */
-export function runEndHeaders(rec: Pick<RunRecord, "claudeSessionId" | "process" | "model">): Record<string, string> | undefined {
+export function runEndHeaders(
+  rec: Pick<RunRecord, "claudeSessionId" | "process" | "model"> & {
+    sessionId?: string;
+    exit?: string;
+    verdict?: { status: VerdictStatus };
+  },
+  mode?: "once"
+): Record<string, string> | undefined {
+  if (!rec.process) return undefined;
   const conversation = claudeCodeConversation(rec.claudeSessionId);
-  if (!conversation || !rec.process) return undefined;
   return {
-    [CONVERSATION_HEADER]: conversation,
+    ...(conversation ? { [CONVERSATION_HEADER]: conversation } : {}),
     [PROCESS_HEADER]: rec.process,
     [RUNNER_STATE_HEADER]: "ended",
+    ...(rec.sessionId ? { [SESSION_HEADER]: rec.sessionId } : {}),
+    ...workerRunnerHeader(undefined, mode),
     ...modelHeaders(rec.model, WORKER_MODEL_PROVIDER),
+    ...(rec.exit ? { [RUN_EXIT_HEADER]: rec.exit } : {}),
+    ...(rec.verdict ? { [RUN_VERDICT_HEADER]: rec.verdict.status } : {}),
   };
+}
+
+/** How a run's process ended, as the pod reads it: its exit code, or the name of the signal that stopped it. */
+export function runExit(rec: Pick<RunRecord, "exitCode" | "exitSignal">): string | undefined {
+  return typeof rec.exitCode === "number" ? String(rec.exitCode) : rec.exitSignal;
 }
 
 /** Writes the run config owner-only (it holds the key) and returns its path. */
@@ -657,7 +694,68 @@ export interface RunEnd {
   /** Set when the run's LAST main-thread turn was refused by a usage limit. */
   limit?: LimitHit;
   isError?: boolean;
+  /**
+   * The Claude API error category the run last hit and no healthy turn got past
+   * (`system/api_retry`'s `error`, or an API-error assistant message's): authentication_failed,
+   * billing_error, rate_limit, overloaded… Read only to say why a run failed (`failureReason`).
+   */
+  apiError?: string;
+  /** The `result` said the login failed (Claude Code prints that failure as the result). */
+  authFailed?: boolean;
+  /** MCP servers that did not start: `system/init`'s `mcp_server_errors`, and `mcp_servers` with status `failed`. */
+  mcpFailed?: string[];
+  /** Plugins that did not load: `system/init`'s `plugin_errors`. */
+  pluginFailed?: string[];
 }
+
+/** The names in an init array (`mcp_server_errors[].name`, `plugin_errors[].plugin`), at most 5. */
+function initNames(list: unknown, key: "name" | "plugin", keep: (o: Record<string, unknown>) => boolean = () => true): string[] {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((o): o is Record<string, unknown> => !!o && typeof o === "object" && keep(o as Record<string, unknown>))
+    .map((o) => o[key])
+    .filter((n): n is string => typeof n === "string" && n.length > 0)
+    .slice(0, 5);
+}
+
+/**
+ * A `result` text that says the run could not sign in (Claude Code prints a login
+ * failure as the run's result on stdout): "Not logged in · Please run /login",
+ * "Invalid API key · Please run /login", "Failed to authenticate: OAuth session expired".
+ */
+const AUTH_FAILURE_TEXT = /not logged in|please run \/login|invalid api key|failed to authenticate|oauth (?:session|token) (?:has )?expired/i;
+
+/**
+ * Why a run could not do its work, in plain words, from its own events; undefined
+ * when they say nothing. A usage limit is not here: it has its own path (`endedOnLimit`).
+ */
+export function failureReason(end: RunEnd): string | undefined {
+  const why: string[] = [];
+  if (end.authFailed || end.apiError === "authentication_failed") {
+    why.push("needs a login on this computer: run `claude` once and sign in");
+  } else if (end.apiError) {
+    why.push(API_ERROR_WORDS[end.apiError] ?? `the Claude API failed (${end.apiError})`);
+  }
+  if (end.mcpFailed?.length) {
+    why.push(`${end.mcpFailed.length === 1 ? "an MCP server" : "MCP servers"} failed to start: ${end.mcpFailed.join(", ")}`);
+  }
+  if (end.pluginFailed?.length) {
+    why.push(`${end.pluginFailed.length === 1 ? "a plugin" : "plugins"} failed to load: ${end.pluginFailed.join(", ")}`);
+  }
+  return why.length ? why.join("; ") : undefined;
+}
+
+/** `system/api_retry`'s error categories (Claude Code's headless docs), as the room reads them. */
+const API_ERROR_WORDS: Record<string, string> = {
+  oauth_org_not_allowed: "this computer's Claude login belongs to an organization that may not use it: sign in with another account",
+  account_on_hold: "the Claude account is on hold",
+  billing_error: "the Claude account has a billing problem (out of credits)",
+  rate_limit: "rate limited by the Claude API",
+  overloaded: "the Claude API was overloaded",
+  model_not_found: "the model was not found",
+  server_error: "the Claude API failed (server error)",
+  cloud_credential_error: "the cloud provider's credentials were refused",
+};
 
 function epochToMs(v: unknown): number | undefined {
   return typeof v === "number" && Number.isFinite(v) ? v * 1000 : undefined;
@@ -671,9 +769,25 @@ function epochToMs(v: unknown): number | undefined {
  */
 export function foldRunEvent(end: RunEnd, ev: Record<string, unknown>, rejectedResetsAt?: { at?: number }): RunEnd {
   const type = ev.type;
-  if (type === "system" && ev.subtype === "init" && typeof ev.session_id === "string" && !end.claudeSessionId) {
+  if (type === "system" && ev.subtype === "init") {
+    const mcpFailed = [
+      ...new Set([
+        ...initNames(ev.mcp_server_errors, "name"),
+        ...initNames(ev.mcp_servers, "name", (o) => o.status === "failed"),
+      ]),
+    ];
+    const pluginFailed = initNames(ev.plugin_errors, "plugin");
+    const next: RunEnd = {
+      ...end,
+      ...(mcpFailed.length ? { mcpFailed } : {}),
+      ...(pluginFailed.length ? { pluginFailed } : {}),
+    };
+    if (typeof ev.session_id !== "string" || end.claudeSessionId) return next;
     const model = typeof ev.model === "string" ? reportableModel(ev.model) : undefined;
-    return { ...end, claudeSessionId: ev.session_id, ...(model ? { model } : {}) };
+    return { ...next, claudeSessionId: ev.session_id, ...(model ? { model } : {}) };
+  }
+  if (type === "system" && ev.subtype === "api_retry") {
+    return typeof ev.error === "string" && ev.error ? { ...end, apiError: ev.error } : end;
   }
   if (type === "rate_limit_event") {
     const info = ev.rate_limit_info as { status?: string; resetsAt?: number } | undefined;
@@ -688,7 +802,7 @@ export function foldRunEvent(end: RunEnd, ev: Record<string, unknown>, rejectedR
       const params = (ev.api_error_params ?? ev.apiErrorParams) as { rate_limit_info?: { resetsAt?: number } } | undefined;
       return { ...end, limit: { error, resetsAt: epochToMs(params?.rate_limit_info?.resetsAt) ?? rejectedResetsAt?.at } };
     }
-    if (error || ev.isApiErrorMessage) return end;
+    if (error || ev.isApiErrorMessage) return error ? { ...end, apiError: error } : end;
     const content = (ev.message as { content?: unknown } | undefined)?.content;
     const text = Array.isArray(content)
       ? content
@@ -696,11 +810,12 @@ export function foldRunEvent(end: RunEnd, ev: Record<string, unknown>, rejectedR
           .map((b) => b.text)
           .join("\n")
       : undefined;
-    return { ...end, limit: undefined, ...(text ? { text } : {}) };
+    return { ...end, limit: undefined, apiError: undefined, ...(text ? { text } : {}) };
   }
   if (type === "result") {
     const next: RunEnd = { ...end, isError: ev.is_error === true };
     if (typeof ev.result === "string") next.text = ev.result;
+    if (next.isError && typeof ev.result === "string" && AUTH_FAILURE_TEXT.test(ev.result)) next.authFailed = true;
     if (ev.api_error_status === 429 && !next.limit) next.limit = { error: "rate_limit", resetsAt: rejectedResetsAt?.at };
     return next;
   }
@@ -971,8 +1086,13 @@ export function verdictRoomLine(v: { status: VerdictStatus; sentence: string }):
  * usage-limit resumes, or the worker restarted under it): how it ended and the
  * reason the record keeps, on one line.
  */
-export function deadRunSentence(rec: Pick<RunRecord, "result" | "exitCode">): string {
-  const how = typeof rec.exitCode === "number" ? `the run exited ${rec.exitCode} without a verdict` : "the run ended without a verdict";
+export function deadRunSentence(rec: Pick<RunRecord, "result" | "exitCode" | "exitSignal">): string {
+  const how =
+    typeof rec.exitCode === "number"
+      ? `the run exited ${rec.exitCode} without a verdict`
+      : rec.exitSignal
+        ? `the run was stopped by ${rec.exitSignal} without a verdict`
+        : "the run ended without a verdict";
   const why = (rec.result ?? "").replace(/\s+/g, " ").trim();
   const line = why ? `${how}: ${why}` : how;
   return line.length > 300 ? `${line.slice(0, 299)}…` : line;
@@ -983,9 +1103,9 @@ export function deadRunSentence(rec: Pick<RunRecord, "result" | "exitCode">): st
  * line (a Claude run or a program run): what it printed, as `blocked` for a
  * person to judge, never a `done` that would claim a deliverable on prose.
  */
-export function noVerdictLine(program: string, printed: string | undefined): string {
+export function noVerdictLine(program: string, printed: string | undefined, why?: string): string {
   const tail = (printed ?? "").replace(/\s+/g, " ").trim().slice(-200);
-  return `blocked — ${program} ended without a WORKER-RESULT line; ${tail ? `it printed: ${tail}` : "it printed nothing"}`;
+  return `blocked — ${program} ended without a WORKER-RESULT line${why ? ` (${why})` : ""}; ${tail ? `it printed: ${tail}` : "it printed nothing"}`;
 }
 
 /**
@@ -1009,10 +1129,12 @@ export function pendingSettle(rec: RunRecord, verdictLine: string | undefined, e
       ? { status: "failed" as const, sentence: deadRunSentence(rec) }
       : undefined;
   if (!verdict && !runEndHeaders(rec)) return undefined;
+  const exit = runExit(rec);
   return {
     process: rec.process,
     claudeSessionId: rec.claudeSessionId,
     ...(verdict ? { verdict } : {}),
+    ...(exit ? { exit } : {}),
     key: `result:${rec.sessionId}:${rec.process ?? rec.launchedAt ?? rec.startedAt}`,
     attempts: 0,
   };
@@ -1260,6 +1382,8 @@ export interface Worker {
   tick(): Promise<{ handed: number; launched: number }>;
   /** Re-read the background runs' state (design runs). */
   watch(): Promise<void>;
+  /** The poll that names the runs still alive (`X-Synap-Running`), its reply unread; nothing while none is. */
+  heartbeat(): Promise<void>;
   waitForChildren(): Promise<void>;
   backgroundRunning(): number;
   stop(): void;
@@ -1291,6 +1415,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   const runTimeoutLabel = opts.runTimeout ?? `${runTimeoutMs / 60_000}m`;
 
   const mcpServer = RUN_MCP_SERVER;
+  /** `once` for a `--once` worker: on its poll, its runs' config and their end report. */
+  const runnerMode = opts.once ? ("once" as const) : undefined;
 
   const allowed = (opts.allowedTools ? opts.allowedTools.split(",") : DEFAULT_ALLOWED_TOOLS)
     .map((t) => t.trim())
@@ -1428,7 +1554,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     const owed = rec.unsettled;
     if (!owed || settling.has(rec.sessionId)) return;
     settling.add(rec.sessionId);
-    const headers = runEndHeaders(owed);
+    const headers = runEndHeaders({ ...owed, sessionId: rec.sessionId }, runnerMode);
     const verdict = owed.verdict;
     try {
       const s = await deps.mcp.call("synap_get_session", { sessionId: rec.sessionId, detail: "lean" }, { headers });
@@ -1579,7 +1705,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       out.write(`synap-worker: could not start ${engine.programPath}: ${err.message}\n`);
     });
     const timed = timeRun(child, out, engine.program);
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
       timed.clear();
       out.end();
       const finish = async () => {
@@ -1591,6 +1717,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         }
         children.delete(item.id);
         record.exitCode = code;
+        record.exitSignal = signal ?? undefined;
         record.finishedAt = iso();
         const stopped = timed.stopped();
         // A verdict printed before the stop is kept: not a clean exit, so a `done` is heard as failed (verdictForExit).
@@ -1654,7 +1781,10 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     const mcpConfigPath = writeRunMcpConfig(
       stateDir(agent),
       // A resume runs the model its first launch said; a fresh run's is known once it starts.
-      runMcpConfig(deps.podUrl, deps.apiKey, runSessionId, processIdentity, resumeId ? prior?.model : undefined),
+      runMcpConfig(deps.podUrl, deps.apiKey, runSessionId, processIdentity, resumeId ? prior?.model : undefined, {
+        sessionId: item.id,
+        mode: runnerMode,
+      }),
       `mcp-${item.id}.json`
     );
     const prompt =
@@ -1669,6 +1799,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     const base = {
       status: "running" as const,
       exitCode: undefined,
+      exitSignal: undefined,
       accountId: account?.id,
       // A program engine has no background mode: every run of it is a print run.
       mode: design && engine.kind === "claude" ? ("bg" as const) : ("print" as const),
@@ -1810,7 +1941,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       out.write(`synap-worker: could not start ${claudeBin}: ${err.message}\n`);
     });
     const timed = timeRun(child, out, "claude");
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
       timed.clear();
       out.end();
       const finish = async () => {
@@ -1823,6 +1954,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         }
         children.delete(item.id);
         record.exitCode = code;
+        record.exitSignal = signal ?? undefined;
         record.finishedAt = iso();
         // A run stopped by the timeout failed, whatever its stream said last (a limit included); a verdict
         // it printed before the stop is kept, and a `done` is heard as failed (not a clean exit: verdictForExit).
@@ -1831,15 +1963,19 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         const hit = stopped ? undefined : endedOnLimit(end);
         const limited = !!hit && markLimited(record, hit);
         const verdict = workerVerdict(end.text);
+        // Why a run without a verdict could not do its work (a login, the API, an MCP server), said first.
+        // A usage limit keeps its own words (`endedOnLimit`), on one login as with accounts.
+        const why = hit || verdict ? undefined : failureReason(end);
         if (!limited) {
-          record.result = stopped ?? verdict ?? (end.text ? end.text.slice(-300) : undefined);
+          const printed = end.text ? end.text.slice(-300) : undefined;
+          record.result = stopped ?? verdict ?? (why ? (printed ? `${why} · it printed: ${printed}` : why) : printed);
           record.status = exitedOk ? "done" : "failed";
         }
         if (record.keptTrees) record.result = `${record.result ?? ""} · KEPT (unpushed work): ${record.keptTrees.join("; ")}`.trim();
         save();
-        log(`session ${item.id} finished — exit ${code}${record.result ? ` · ${record.result}` : ""}`);
+        log(`session ${item.id} finished — exit ${code ?? signal}${record.result ? ` · ${record.result}` : ""}`);
         // A run that ended cleanly without a verdict line still owes the room what it said.
-        await settle(record, limited ? undefined : (verdict ?? (exitedOk ? noVerdictLine("claude", end.text) : undefined)), exitedOk);
+        await settle(record, limited ? undefined : (verdict ?? (exitedOk ? noVerdictLine("claude", end.text, why) : undefined)), exitedOk);
       };
       const p = finish()
         .catch((err) => log(`session ${item.id}: finishing failed: ${(err as Error).message}`))
@@ -2013,17 +2149,46 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   /** A recorded run's protocol, for a resume: a design run is `code`, a run from before protocols too. */
   const takesRecorded = (rec: RunRecord) => takes.has(rec.mode === "bg" ? "code" : (rec.protocol ?? "code"));
 
+  /** The process identities of this worker's runs still alive: the poll names them (`X-Synap-Running`), their heartbeat. */
+  const liveProcesses = () =>
+    Object.values(state.runs).flatMap((r) => (r.status === "running" && r.process ? [r.process] : []));
+  const pollHeaders = () => ({ ...workerRunnerHeader(undefined, runnerMode), ...runningHeader(liveProcesses()) });
+  /**
+   * The poll alone, its reply unread: what keeps the runs still alive live on the pod
+   * while nothing else polls (`--once` waiting for its runs, `waitForRuns`). Nothing to
+   * say while no run is alive; never two at once; a failed one is said, the next one tries again.
+   */
+  let beating = false;
+  const heartbeat = async () => {
+    if (beating || !liveProcesses().length) return;
+    beating = true;
+    try {
+      const res = await deps.mcp.call("synap_orient", { only: "handedToYou" }, { headers: pollHeaders() });
+      if (res.isError) log(`heartbeat refused: ${res.text.slice(0, 160)}`);
+    } catch (err) {
+      // A reply too long for the cap still reached the pod, headers and all.
+      if (!(err instanceof McpReplyCappedError)) log(`heartbeat failed: ${(err as Error).message}`);
+    } finally {
+      beating = false;
+    }
+  };
   const readOrientRest =
     deps.readOrientRest ?? (async () => JSON.stringify(await hubGet("/orient", {}, { podUrl: deps.podUrl, apiKey: deps.apiKey })));
   /**
    * The orient text that carries `handedToYou`: the narrow read (`only`), and
    * only when the pod CUT it (a pod older than backend#932 answers the whole
    * briefing, over its reply cap) the uncapped Hub door. The MCP call is made
-   * either way: its runner stamp is what tells the pod a process serves this agent.
+   * either way: its runner stamp is what tells the pod a process serves this agent
+   * (`once` for a `--once` worker, which never reads as one that keeps serving), and
+   * it names the runs still alive.
    */
   const readHandedOrient = async (): Promise<string> => {
     try {
-      const res = await deps.mcp.call("synap_orient", { only: "handedToYou" }, { headers: workerRunnerHeader() });
+      const res = await deps.mcp.call(
+        "synap_orient",
+        { only: "handedToYou" },
+        { headers: pollHeaders() }
+      );
       if (res.isError) throw new Error(`orient refused: ${res.text.slice(0, 200)}`);
       return res.text;
     } catch (err) {
@@ -2150,6 +2315,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   return {
     tick,
     watch,
+    heartbeat,
     state,
     backgroundRunning: () => bgRunning().length,
     waitForChildren: async () => {
@@ -2167,6 +2333,33 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
 }
 
 // ─── the loop ─────────────────────────────────────────────────────────────────
+
+/**
+ * How often a worker waiting for its runs (`--once`) names them to the pod: well
+ * inside the pod's live window (150 s), so a run quiet that long is still live.
+ */
+export const RUN_HEARTBEAT_MS = 60_000;
+
+/**
+ * A `--once` worker after its one tick: wait for its runs to end (print runs, then
+ * background runs, re-read every `intervalMs`), beating every `heartbeatMs` meanwhile:
+ * it polls nothing else, and a run that calls nothing for 150 s would read as not running.
+ */
+export async function waitForRuns(
+  worker: Pick<Worker, "waitForChildren" | "backgroundRunning" | "watch" | "heartbeat">,
+  o: { intervalMs: number; stopped: () => boolean; heartbeatMs?: number }
+): Promise<void> {
+  const beat = setInterval(() => void worker.heartbeat(), o.heartbeatMs ?? RUN_HEARTBEAT_MS);
+  try {
+    await worker.waitForChildren();
+    while (!o.stopped() && worker.backgroundRunning()) {
+      await new Promise((r) => setTimeout(r, o.intervalMs));
+      await worker.watch();
+    }
+  } finally {
+    clearInterval(beat);
+  }
+}
 
 /**
  * No key is saved for `agent`. With `--runtime`, ask for the agent with that
@@ -2316,11 +2509,7 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   }
   if (opts.once) {
     say(`--once: waiting for the run(s) to finish`);
-    await worker.waitForChildren();
-    while (!stopping && worker.backgroundRunning()) {
-      await new Promise((r) => setTimeout(r, intervalMs));
-      await worker.watch();
-    }
+    await waitForRuns(worker, { intervalMs, stopped: () => stopping });
   }
   host?.stop.abort();
   stopReporting();

@@ -23,6 +23,8 @@ import {
   runProcessIdentity,
   runEndHeaders,
   foldRunEvent as foldOne,
+  failureReason,
+  runExit,
   RUN_ENV_BLOCKLIST,
 } from "./worker.js";
 import { createMcpClient, lastJsonPayload } from "../lib/mcp-call.js";
@@ -146,6 +148,7 @@ describe("the run's MCP server is pinned to the worker agent's own key", () => {
           headers: {
             Authorization: "Bearer synap_hub_k",
             "X-Synap-Client": expect.stringMatching(/^synap-worker\/\S+$/),
+            "X-Synap-Runner": expect.stringMatching(/^synap-worker\/\S+$/),
             "X-Synap-Model-Provider": "anthropic",
           },
         },
@@ -160,6 +163,7 @@ describe("the run's MCP server is pinned to the worker agent's own key", () => {
       Authorization: "Bearer k",
       "X-Synap-Client": expect.stringMatching(/^synap-worker\/\S+$/),
       "X-Synap-Conversation": `claude-code:${sid}`,
+      "X-Synap-Runner": expect.stringMatching(/^synap-worker\/\S+$/),
       "X-Synap-Model-Provider": "anthropic",
     });
   });
@@ -636,7 +640,7 @@ describe("a run's process and end, as the pod reads them", () => {
     expect(runProcessIdentity(1_792_000_000_123, "MacBook Pro de Antoine.local", 7)).toMatch(POD_PROCESS_RE);
     expect(runProcessIdentity(1_792_000_000_123, "", 7)).toBe("computer:7:1792000000123");
   });
-  it("the run's config says busy for that process; nothing is claimed without a conversation", () => {
+  it("the run's config says busy for that process; its end is reported on its process, its conversation when known", () => {
     const sid = "8c34a72b-b1c1-4c37-9c1f-02920b69ccb2";
     const cfg = runMcpConfig("https://pod.example", "k", sid, "devbox:1:1792000000000") as {
       mcpServers: Record<string, { headers: Record<string, string> }>;
@@ -649,10 +653,87 @@ describe("a run's process and end, as the pod reads them", () => {
       "X-Synap-Conversation": `claude-code:${sid}`,
       "X-Synap-Process": "devbox:1:1792000000000",
       "X-Synap-Runner-State": "ended",
+      "X-Synap-Runner": expect.stringMatching(/^synap-worker\/\S+$/),
       "X-Synap-Model-Provider": "anthropic",
     });
-    expect(runEndHeaders({ process: "devbox:1:1792000000000" })).toBeUndefined();
+    // A run that died before Claude Code named its conversation is still reported, on its process alone.
+    const early = runEndHeaders({ process: "devbox:1:1792000000000" });
+    expect(early).toMatchObject({ "X-Synap-Process": "devbox:1:1792000000000", "X-Synap-Runner-State": "ended" });
+    expect(early).not.toHaveProperty("X-Synap-Conversation");
     expect(runEndHeaders({ claudeSessionId: sid })).toBeUndefined();
+  });
+  it("the run's config names its focus session; its end says how it ended (exit, or the signal's name, and the verdict)", () => {
+    const sid = "8c34a72b-b1c1-4c37-9c1f-02920b69ccb2";
+    const focus = "aaaaaaaa-1111-4111-8111-111111111111";
+    const cfg = runMcpConfig("https://pod.example", "k", sid, "devbox:1:1792000000000", undefined, { sessionId: focus }) as {
+      mcpServers: Record<string, { headers: Record<string, string> }>;
+    };
+    expect(cfg.mcpServers[RUN_MCP_SERVER]!.headers["X-Synap-Session"]).toBe(focus);
+    const ended = { claudeSessionId: sid, process: "devbox:1:1792000000000" };
+    // The end report names the session and the program that launched the run (the pod's `launched_by`),
+    // and a --once worker's says `once`, as its run's own config does.
+    expect(runEndHeaders({ ...ended, sessionId: focus })).toMatchObject({
+      "X-Synap-Session": focus,
+      "X-Synap-Runner": expect.stringMatching(/^synap-worker\/\S+$/),
+    });
+    expect(runEndHeaders(ended)).not.toHaveProperty("X-Synap-Runner-Mode");
+    expect(runEndHeaders(ended, "once")).toMatchObject({ "X-Synap-Runner-Mode": "once" });
+    const onceCfg = runMcpConfig("https://pod.example", "k", sid, "devbox:1:1792000000000", undefined, { sessionId: focus, mode: "once" }) as {
+      mcpServers: Record<string, { headers: Record<string, string> }>;
+    };
+    expect(onceCfg.mcpServers[RUN_MCP_SERVER]!.headers).toMatchObject({
+      "X-Synap-Runner": expect.stringMatching(/^synap-worker\/\S+$/),
+      "X-Synap-Runner-Mode": "once",
+    });
+    expect(runEndHeaders({ ...ended, exit: "0", verdict: { status: "done" } })).toMatchObject({
+      "X-Synap-Runner-State": "ended",
+      "X-Synap-Run-Exit": "0",
+      "X-Synap-Run-Verdict": "done",
+    });
+    expect(runEndHeaders(ended)).not.toHaveProperty("X-Synap-Run-Exit");
+    expect(runEndHeaders(ended)).not.toHaveProperty("X-Synap-Run-Verdict");
+    expect(runExit({ exitCode: 0 })).toBe("0");
+    expect(runExit({ exitCode: 143 })).toBe("143");
+    expect(runExit({ exitCode: null, exitSignal: "SIGTERM" })).toBe("SIGTERM");
+    expect(runExit({})).toBeUndefined();
+  });
+});
+
+describe("why a run failed, from its stream (Claude Code headless docs: system/init, system/api_retry, the result)", () => {
+  const foldAll = (evs: Array<Record<string, unknown>>) => evs.reduce((end, ev) => foldOne(end, ev), {} as Parameters<typeof foldOne>[0]);
+  it("init's MCP and plugin errors name what did not start", () => {
+    const end = foldAll([
+      {
+        type: "system",
+        subtype: "init",
+        session_id: "s",
+        mcp_servers: [{ name: "synap-worker", status: "connected" }, { name: "github", status: "failed" }],
+        mcp_server_errors: [{ name: "broken", type: "url_missing_type", message: "x" }],
+        plugin_errors: [{ plugin: "hyperframes", type: "load", message: "y" }],
+      },
+    ]);
+    expect(end.claudeSessionId).toBe("s");
+    expect(failureReason(end)).toBe("MCP servers failed to start: broken, github; a plugin failed to load: hyperframes");
+  });
+  it("an API error a healthy turn got past is not why the run failed", () => {
+    const retry = { type: "system", subtype: "api_retry", error: "authentication_failed", attempt: 1 };
+    expect(failureReason(foldAll([retry]))).toBe("needs a login on this computer: run `claude` once and sign in");
+    const healthy = { type: "assistant", parent_tool_use_id: null, message: { content: [{ type: "text", text: "ok" }] } };
+    expect(failureReason(foldAll([retry, healthy]))).toBeUndefined();
+  });
+  it("an API-error assistant message counts; an unknown category is named as it is", () => {
+    const err = (error: string) => ({ type: "assistant", parent_tool_use_id: null, error, isApiErrorMessage: true, message: { content: [] } });
+    expect(failureReason(foldAll([err("account_on_hold")]))).toBe("the Claude account is on hold");
+    expect(failureReason(foldAll([err("something_new")]))).toBe("the Claude API failed (something_new)");
+  });
+  it("a login failure printed as the result is a login failure; a clean run says nothing", () => {
+    const result = (text: string, isError = true) => ({ type: "result", is_error: isError, result: text });
+    expect(failureReason(foldAll([result("Failed to authenticate: OAuth session expired")]))).toBe(
+      "needs a login on this computer: run `claude` once and sign in"
+    );
+    expect(failureReason(foldAll([result("Invalid API key · Please run /login")]))).toContain("needs a login");
+    expect(failureReason(foldAll([result("Not logged in is what the doc said", false)]))).toBeUndefined();
+    expect(failureReason(foldAll([{ type: "system", subtype: "init", session_id: "s" }, result("WORKER-RESULT: done — ok", false)]))).toBeUndefined();
   });
 });
 
