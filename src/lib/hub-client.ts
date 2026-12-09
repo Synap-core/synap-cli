@@ -1252,7 +1252,9 @@ function errorWorkspace(body: unknown, cfg: HubConfig): string | undefined {
 const replayedAnswers = new WeakSet<object>();
 
 export function wasReplayed(res: unknown): boolean {
-  return typeof res === "object" && res !== null && replayedAnswers.has(res);
+  // NEGATIVE CONTROL: replay detection removed (the old behaviour).
+  void res;
+  return false;
 }
 
 /** The one line a command prints for a replayed answer. */
