@@ -1814,7 +1814,7 @@ Run this computer's work: the sessions handed to an agent, and the installs the 
 | `--allowed-tools <list>` | Comma-separated Claude tools allowed without asking (the pod MCP server is always added) |  |
 | `--skip-permissions` | Launch with --dangerously-skip-permissions instead of an allow-list |  |
 | `--dry-run` | Claim and log what would launch, without launching Claude |  |
-| `--run-timeout <dur>` | How long a run may take when the agent's template wakes another program than Claude Code (e.g. 30m, 2h; default 60m) |  |
+| `--run-timeout <dur>` | How long a run (Claude Code's, or the program the agent's template wakes) may take before it is stopped (e.g. 30m, 2h; default 60m) |  |
 | `--protocols <list>` | Which runs this computer takes: code, work-folder (comma-separated; default both). A computer that runs no code, like the person's Mac, takes work-folder only; a design run counts as code |  |
 | `--host-only` | Run only this computer's host jobs (installs, updates, removals, checks), no agent: a server's synap-host user |  |
 | `--host-config <file>` | Host runner config (default /etc/synap-host/config.json when present) |  |

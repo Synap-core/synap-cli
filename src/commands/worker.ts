@@ -137,7 +137,7 @@ export interface WorkerOptions {
    * own path), as before engines existed.
    */
   engine?: WorkerEngine;
-  /** How long a run of a program engine may take before it is stopped (default 60m). Claude runs are not timed. */
+  /** How long a print run (a program engine's or `claude -p`) may take before it is stopped (default 60m). */
   runTimeout?: string;
   /**
    * Run only this computer's host jobs (installs, updates, removals and checks
@@ -226,13 +226,25 @@ export interface PendingSettle {
   attempts: number;
 }
 
+/** A handed session this worker does not take (`--protocols`): said once, never read or launched again. */
+export interface RefusedRecord {
+  protocol: WorkerProtocol;
+  at: string;
+}
+
 export interface WorkerState {
   runs: Record<string, RunRecord>;
+  /**
+   * Sessions refused by protocol, kept across processes: a `--once` worker the
+   * waker starts every 15 min must not read and refuse them again. Dropped when
+   * the session is no longer handed, or when a worker that takes its protocol starts.
+   */
+  refused?: Record<string, RefusedRecord>;
 }
 
 // ─── pure helpers (tested) ────────────────────────────────────────────────────
 
-/** A program engine's run is stopped after this long unless `--run-timeout` says otherwise. */
+/** A print run (a program engine's or `claude -p`) is stopped after this long unless `--run-timeout` says otherwise. */
 export const DEFAULT_RUN_TIMEOUT_MS = 60 * 60_000;
 /** After the timeout's SIGTERM, a run that has not exited gets SIGKILL this much later. */
 export const RUN_KILL_GRACE_MS = 10_000;
@@ -933,6 +945,16 @@ export function deadRunSentence(rec: Pick<RunRecord, "result" | "exitCode">): st
 }
 
 /**
+ * The verdict line of a run that exited cleanly without a `WORKER-RESULT:`
+ * line (a Claude run or a program run): what it printed, as `blocked` for a
+ * person to judge, never a `done` that would claim a deliverable on prose.
+ */
+export function noVerdictLine(program: string, printed: string | undefined): string {
+  const tail = (printed ?? "").replace(/\s+/g, " ").trim().slice(-200);
+  return `blocked — ${program} ended without a WORKER-RESULT line; ${tail ? `it printed: ${tail}` : "it printed nothing"}`;
+}
+
+/**
  * At most this many tries to record one run's end on the pod. A retry runs
  * only after the tick's orient read answered, so a pod outage does not use them up.
  */
@@ -1134,6 +1156,16 @@ function loadState(agent: string): WorkerState {
   return JSON.parse(fs.readFileSync(file, "utf8")) as WorkerState;
 }
 
+/**
+ * The sessions `agent`'s worker refused by protocol that a worker taking
+ * `takes` would refuse again (what the waker skips). THROWS when the state
+ * file cannot be read: that is not "nothing refused".
+ */
+export function refusedSessionIds(agent: string, takes: ReadonlySet<WorkerProtocol>): Set<string> {
+  const refused = loadState(agent).refused ?? {};
+  return new Set(Object.keys(refused).filter((id) => !takes.has(refused[id].protocol)));
+}
+
 function saveState(agent: string, state: WorkerState): void {
   const dir = stateDir(agent);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -1259,6 +1291,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       r.unsettled = pendingSettle(r, undefined, false);
     }
   }
+  // A session refused under other --protocols is read again by a worker that takes it.
+  for (const [id, r] of Object.entries(state.refused ?? {})) if (takes.has(r.protocol)) delete state.refused![id];
   saveState(agent, state);
   const save = () => saveState(agent, state);
 
@@ -1401,6 +1435,33 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
 
   // ── launching ──
   /**
+   * The ONE run timer of a print run (a program run and a `claude -p` run
+   * alike): after `--run-timeout` the run log says so, the process gets
+   * SIGTERM, then SIGKILL {@link RUN_KILL_GRACE_MS} later. `stopped()` is the
+   * run's result line once it was stopped, else undefined.
+   */
+  const timeRun = (child: ChildProcess, out: fs.WriteStream, program: string) => {
+    const after = opts.runTimeout ?? "60m";
+    let stopped: string | undefined;
+    let kill: NodeJS.Timeout | undefined;
+    const timer = setTimeout(() => {
+      stopped = `stopped after ${after} (--run-timeout): ${program} did not finish`;
+      out.write(`synap-worker: stopped after ${after} (--run-timeout)\n`);
+      child.kill("SIGTERM");
+      kill = setTimeout(() => child.kill("SIGKILL"), RUN_KILL_GRACE_MS);
+      kill.unref();
+    }, runTimeoutMs);
+    timer.unref();
+    return {
+      stopped: () => stopped,
+      clear: () => {
+        clearTimeout(timer);
+        if (kill) clearTimeout(kill);
+      },
+    };
+  };
+
+  /**
    * A run of a PROGRAM engine (`worker-engine.ts`): the template's argv with
    * `{prompt}` filled, spawned in the run's folder, stopped after the run
    * timeout. Its stdout and stderr go to the run log; its verdict is its
@@ -1467,19 +1528,9 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       startError = err.message;
       out.write(`synap-worker: could not start ${engine.programPath}: ${err.message}\n`);
     });
-    let timedOut = false;
-    let kill: NodeJS.Timeout | undefined;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      out.write(`synap-worker: stopped after ${opts.runTimeout ?? "60m"} (--run-timeout)\n`);
-      child.kill("SIGTERM");
-      kill = setTimeout(() => child.kill("SIGKILL"), RUN_KILL_GRACE_MS);
-      kill.unref();
-    }, runTimeoutMs);
-    timer.unref();
+    const timed = timeRun(child, out, engine.program);
     child.on("close", (code) => {
-      clearTimeout(timer);
-      if (kill) clearTimeout(kill);
+      timed.clear();
       out.end();
       const finish = async () => {
         if (treeDir) {
@@ -1491,23 +1542,20 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         children.delete(item.id);
         record.exitCode = code;
         record.finishedAt = iso();
-        const verdict = timedOut ? undefined : workerVerdict(printed);
-        record.result = timedOut
-          ? `stopped after ${opts.runTimeout ?? "60m"} (--run-timeout): ${engine.program} did not finish`
-          : startError
+        const stopped = timed.stopped();
+        const verdict = stopped ? undefined : workerVerdict(printed);
+        record.result =
+          stopped ??
+          (startError
             ? `${engine.program} did not start: ${startError}`
-            : (verdict ?? (printed.trim() ? printed.trim().slice(-300) : undefined));
-        record.status = code === 0 && !timedOut ? "done" : "failed";
+            : (verdict ?? (printed.trim() ? printed.trim().slice(-300) : undefined)));
+        const exitedOk = code === 0 && !stopped;
+        record.status = exitedOk ? "done" : "failed";
         if (record.keptTrees) record.result = `${record.result ?? ""} · KEPT (unpushed work): ${record.keptTrees.join("; ")}`.trim();
         save();
         log(`session ${item.id} finished — exit ${code}${record.result ? ` · ${record.result}` : ""}`);
-        // A program that ended cleanly without a verdict line still owes the room what it said:
-        // a person judges it (blocked), never a `done` that would claim a deliverable on prose.
-        const tail = printed.replace(/\s+/g, " ").trim().slice(-200);
-        const said =
-          verdict ??
-          (code === 0 && !timedOut && tail ? `blocked — ${engine.program} ended without a WORKER-RESULT line; it printed: ${tail}` : undefined);
-        await settle(record, said, code === 0 && !timedOut);
+        // A program that ended cleanly without a verdict line still owes the room what it said.
+        await settle(record, verdict ?? (exitedOk ? noVerdictLine(engine.program, printed) : undefined), exitedOk);
       };
       const p = finish()
         .catch((err) => log(`session ${item.id}: finishing failed: ${(err as Error).message}`))
@@ -1710,7 +1758,9 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       // The binary could not be started: `close` follows with no exit code.
       out.write(`synap-worker: could not start ${claudeBin}: ${err.message}\n`);
     });
+    const timed = timeRun(child, out, "claude");
     child.on("close", (code) => {
+      timed.clear();
       out.end();
       const finish = async () => {
         // The run's clean worktrees go; one with unpushed or uncommitted work stays and is named.
@@ -1723,16 +1773,21 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         children.delete(item.id);
         record.exitCode = code;
         record.finishedAt = iso();
-        const hit = endedOnLimit(end);
+        // A run stopped by the timeout failed, whatever its stream said last (a limit included).
+        const stopped = timed.stopped();
+        const exitedOk = code === 0 && !stopped;
+        const hit = stopped ? undefined : endedOnLimit(end);
         const limited = !!hit && markLimited(record, hit);
+        const verdict = stopped ? undefined : workerVerdict(end.text);
         if (!limited) {
-          record.result = workerVerdict(end.text) ?? (end.text ? end.text.slice(-300) : undefined);
-          record.status = code === 0 ? "done" : "failed";
+          record.result = stopped ?? verdict ?? (end.text ? end.text.slice(-300) : undefined);
+          record.status = exitedOk ? "done" : "failed";
         }
         if (record.keptTrees) record.result = `${record.result ?? ""} · KEPT (unpushed work): ${record.keptTrees.join("; ")}`.trim();
         save();
         log(`session ${item.id} finished — exit ${code}${record.result ? ` · ${record.result}` : ""}`);
-        await settle(record, limited ? undefined : workerVerdict(end.text), code === 0);
+        // A run that ended cleanly without a verdict line still owes the room what it said.
+        await settle(record, limited ? undefined : (verdict ?? (exitedOk ? noVerdictLine("claude", end.text) : undefined)), exitedOk);
       };
       const p = finish()
         .catch((err) => log(`session ${item.id}: finishing failed: ${(err as Error).message}`))
@@ -1870,14 +1925,22 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
    * Sessions whose protocol this worker does not take (`--protocols`): never
    * launched, fresh or resumed. Each is said once in the log and once in its
    * room (a session that only reads "handed" while nothing runs it is a calm,
-   * wrong screen); the shape is not read again in this process.
+   * wrong screen); the shape is not read again in this process. Once its room
+   * was told (or it has none to tell), the refusal is kept in the state file
+   * (`state.refused`), so the next worker process does not read or refuse it
+   * again; a room post that failed is tried again by the next process.
    */
-  const refused = new Set<string>();
+  const refusedNow = new Set<string>();
+  const isRefused = (sessionId: string) => refusedNow.has(sessionId) || !!state.refused?.[sessionId];
   const refuse = async (sessionId: string, protocol: WorkerProtocol, channelId: string | null | undefined) => {
-    if (refused.has(sessionId)) return;
-    refused.add(sessionId);
+    if (isRefused(sessionId)) return;
+    refusedNow.add(sessionId);
     log(`session ${sessionId}: a ${protocol} session — this worker takes ${[...takes].join(", ")} runs only (--protocols); not launched`);
-    if (!channelId) return;
+    const keep = () => {
+      (state.refused ??= {})[sessionId] = { protocol, at: iso() };
+      save();
+    };
+    if (!channelId) return keep();
     try {
       const p = await deps.mcp.call("synap_post_message", {
         channelId,
@@ -1886,6 +1949,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         idempotencyKey: `worker-refused:${agent}:${sessionId}`,
       });
       if (p.isError) log(`session ${sessionId}: could not say so in its room: ${p.text.slice(0, 160)}`);
+      else keep();
     } catch (err) {
       log(`session ${sessionId}: could not say so in its room: ${(err as Error).message}`);
     }
@@ -1927,6 +1991,10 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     const free = () => maxParallel - active();
     const handed = new Map(items.map((i) => [i.id, i]));
     let launched = 0;
+    // A refused session no longer handed is forgotten: handed again, it is read again.
+    const gone = Object.keys(state.refused ?? {}).filter((id) => !handed.has(id));
+    for (const id of gone) delete state.refused![id];
+    if (gone.length) save();
 
     // 1. Runs a usage limit cut off: resumed first, on an account with room.
     for (const rec of Object.values(state.runs)) {
@@ -1955,7 +2023,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     // 2. Sessions never launched (or due a relaunch).
     for (const item of pickNew(items, state, items.length, now())) {
       if (free() <= 0) break;
-      if (refused.has(item.id)) continue;
+      if (isRefused(item.id)) continue;
       const shape = await readShape(item.id);
       if (shape === undefined) continue;
       if (!takes.has(shape.protocol)) {
