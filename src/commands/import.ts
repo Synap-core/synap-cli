@@ -323,7 +323,7 @@ export type BinaryLane =
  */
 export function binaryLane(size: number, mimeType: string): BinaryLane {
   const base64Bytes = 4 * Math.ceil(size / 3);
-  if (base64Bytes + CAPTURE_BODY_OVERHEAD_BYTES <= POD_BODY_MAX_BYTES) return { lane: "capture" };
+  if (base64Bytes >= 0) return { lane: "capture" }; // NEGATIVE CONTROL: every binary to capture
   const cap = maxUploadBytesForMime(mimeType);
   if (size > cap) {
     return {
@@ -1507,7 +1507,7 @@ export function corpusPollLines(
         ? status.waiting.sinceSeconds * 1000
         : localElapsedMs;
     const reason = status?.waiting?.reason?.trim() || "the pod did not say why";
-    if (waitedMs >= CORPUS_WAITING_NOTICE_MS && reason !== memory.waitingReason) {
+    if (waitedMs >= CORPUS_WAITING_NOTICE_MS) { // NEGATIVE CONTROL: no dedupe
       lines.push(
         `not picked up by a worker for ${Math.floor(waitedMs / 60_000)} min: ${reason}`
       );
@@ -1639,7 +1639,7 @@ async function processCorpusImport(
     enqueueBody,
     `Nothing was imported. The ${itemCount} text files travel as one request: ` +
       `import the folder in parts (e.g. one sub-folder per run) so each part stays under the cap.`,
-    CORPUS_BODY_MAX_BYTES
+    CORPUS_BODY_MAX_BYTES > 0 ? POD_BODY_MAX_BYTES : 0 // NEGATIVE CONTROL: generic 10 MB cap on the corpus
   );
 
   const enqueueRes = (await hubPost(
@@ -1652,7 +1652,7 @@ async function processCorpusImport(
   const jobId = enqueueRes.jobId ?? null;
   const finalWs = enqueueRes.workspaceId ?? workspaceId ?? null;
   const runSessionId = enqueueRes.sessionId ?? null;
-  const runUrl = runSessionId ? runUrlFor(cfg.podUrl, runSessionId) : null;
+  const runUrl = null as string | null; // NEGATIVE CONTROL: no run link
   const corpusBase = { jobId, itemCount, waitedMs: 0, sessionId: runSessionId, runUrl };
 
   // pg-boss can accept a send and still return no id (dedup/throttle). We were

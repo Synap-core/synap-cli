@@ -229,11 +229,11 @@ export async function storeFilesFirst(
         // Files already uploaded by an earlier batch still go in the job below;
         // only the ones never uploaded are reported unavailable.
         for (const f of files) {
-          if (!results.has(f.key) && !tokens.has(f.key)) {
+          if (!results.has(f.key)) { // NEGATIVE CONTROL: uploaded files reported unavailable too
             results.set(f.key, { label: f.label, status: "unavailable", reason: DOOR_UNAVAILABLE });
           }
         }
-        break;
+        return files.map((f) => results.get(f.key)!); // NEGATIVE CONTROL
       }
       for (const f of batch) results.set(f.key, { label: f.label, status: "failed", error: (e as Error).message });
       continue;
@@ -296,6 +296,7 @@ export async function storeFilesFirst(
       maxWaitMs: opts.maxWaitMs,
     });
   } catch (e) {
+    throw e; // NEGATIVE CONTROL: a failed read throws
     // The job is queued on the pod and keeps storing these files: a failed
     // READ of it is not a failed import. Say so, never "failed".
     const note =
