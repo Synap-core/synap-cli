@@ -265,6 +265,10 @@ extension RecorderSettings {
     /// keepFreeGB (GB up to 10,000; above, a size in bytes: a newer manifest
     /// declares it a `size`), fps, maxHeight.
     ///
+    /// From settings version 3 (`appsListFromVersion`), `apps` is ONE list of
+    /// {app, titleEndsWith?} (a bare string is {app}) and `windowTitles` is gone
+    /// (`rulesFromAppList`); up to version 2 it reads as above.
+    ///
     /// `locations`: the runner's `locations.json` beside it, when there is one
     /// (`{"storeOn": {computerId, path, libraryId, ...}}`): its `storeOn`
     /// library wins over `library`. One that cannot be read is a FAILURE.
@@ -330,30 +334,34 @@ extension RecorderSettings {
             }
             if let x = try number(values["fps"], "fps", 1...60) { s.fps = Int(x) }
             if let x = try number(values["maxHeight"], "maxHeight", 240...4320) { s.maxHeight = Int(x) }
-            var titles: [(app: String, title: String)] = []
-            if let w = values["windowTitles"], !(w is NSNull) {
-                guard let list = w as? [[String: Any]] else { throw SettingsError("windowTitles must be a list of {app, title}") }
-                for item in list {
-                    guard let app = item["app"] as? String, !app.isEmpty,
-                          let title = item["title"] as? String, !title.isEmpty else {
-                        throw SettingsError("each windowTitles item needs an app and a title")
-                    }
-                    titles.append((app, title))
-                }
-            }
-            if let a = values["apps"], !(a is NSNull) {
-                guard let ids = a as? [String] else { throw SettingsError("apps must be a list of app ids") }
-                var rules: [AppRule] = []
-                for id in ids where !id.isEmpty {
-                    let narrowed = titles.filter { $0.app == id }
-                    if narrowed.isEmpty {
-                        rules.append(AppRule(bundleId: id))
-                    } else {
-                        // An app with window titles records ONLY its windows so titled.
-                        rules += narrowed.map { AppRule(bundleId: id, windowTitle: $0.title) }
+            if v.intValue >= appsListFromVersion {
+                if let a = values["apps"], !(a is NSNull) { s.apps = try rulesFromAppList(a) }
+            } else {
+                var titles: [(app: String, title: String)] = []
+                if let w = values["windowTitles"], !(w is NSNull) {
+                    guard let list = w as? [[String: Any]] else { throw SettingsError("windowTitles must be a list of {app, title}") }
+                    for item in list {
+                        guard let app = item["app"] as? String, !app.isEmpty,
+                              let title = item["title"] as? String, !title.isEmpty else {
+                            throw SettingsError("each windowTitles item needs an app and a title")
+                        }
+                        titles.append((app, title))
                     }
                 }
-                s.apps = rules
+                if let a = values["apps"], !(a is NSNull) {
+                    guard let ids = a as? [String] else { throw SettingsError("apps must be a list of app ids") }
+                    var rules: [AppRule] = []
+                    for id in ids where !id.isEmpty {
+                        let narrowed = titles.filter { $0.app == id }
+                        if narrowed.isEmpty {
+                            rules.append(AppRule(bundleId: id))
+                        } else {
+                            // An app with window titles records ONLY its windows so titled.
+                            rules += narrowed.map { AppRule(bundleId: id, windowTitle: $0.title) }
+                        }
+                    }
+                    s.apps = rules
+                }
             }
             var config = ToolConfig(settings: s, storage: storage, library: library, version: v.intValue)
             config.libraryNote = libraryNote
@@ -364,6 +372,51 @@ extension RecorderSettings {
             return .failure(SettingsError("\(error)"))
         }
     }
+}
+
+/// The settings version from which `apps` is ONE list of {app, titleEndsWith?} and `windowTitles` is gone.
+/// The CLI's `APPS_LIST_FROM_VERSION`; both suites read Tests/RecorderCoreTests/app-rules.cases.json.
+public let appsListFromVersion = 3
+
+/// Version 3's `apps` as rules. An app with an entry without `titleEndsWith` records every window, whatever else is
+/// listed for it; an app whose entries all carry one records only its windows whose title ends with one of them.
+/// The rules come in the order each app first appears. An item that is neither an app id nor {app} is a FAILURE.
+func rulesFromAppList(_ raw: Any) throws -> [AppRule] {
+    guard let list = raw as? [Any] else { throw SettingsError("apps must be a list of {app, titleEndsWith}") }
+    var order: [String] = []
+    var whole = Set<String>()
+    var titled: [String: [String]] = [:]
+    for item in list {
+        let app: String
+        var title = ""
+        if let id = item as? String {
+            app = id
+        } else if let entry = item as? [String: Any], let id = entry["app"] as? String {
+            app = id
+            if let t = entry["titleEndsWith"], !(t is NSNull) {
+                guard let text = t as? String else { throw SettingsError("titleEndsWith must be text") }
+                title = text
+            }
+        } else {
+            throw SettingsError("each apps item needs an app")
+        }
+        if app.isEmpty { continue }
+        if !order.contains(app) { order.append(app) }
+        if title.isEmpty {
+            whole.insert(app)
+        } else if !(titled[app] ?? []).contains(title) {
+            titled[app, default: []].append(title)
+        }
+    }
+    var rules: [AppRule] = []
+    for app in order {
+        if whole.contains(app) {
+            rules.append(AppRule(bundleId: app))
+        } else {
+            rules += (titled[app] ?? []).map { AppRule(bundleId: app, windowTitle: $0) }
+        }
+    }
+    return rules
 }
 
 /// The three states the runner reads (`TOOL_STATES`).
@@ -506,18 +559,25 @@ public func toolStateJSON(state: ToolState, reason: String?, since: Date) -> Dat
     return (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])) ?? Data("{\"state\":\"\(state.rawValue)\"}".utf8)
 }
 
-/// One app a person can choose (the `list-apps` recipe): `{value, label}`.
+/// One app a person can choose (the `list-apps` recipe): `{value, label, icon?, tags?}`.
 public struct AppChoice: Equatable {
     public var value: String
     public var label: String
     /// A small picture of the app, `data:image/png;base64,…` (the contract's app icon), or nil.
     public var icon: String?
-    public init(value: String, label: String, icon: String? = nil) {
+    /// What the settings form may key on (`showWhen: {field, tag}`): `browser` on each browser and on the default
+    /// browser, so the form offers "titleEndsWith" for those only.
+    public var tags: [String]
+    public init(value: String, label: String, icon: String? = nil, tags: [String] = []) {
         self.value = value
         self.label = label
         self.icon = icon
+        self.tags = tags
     }
 }
+
+/// The tag `list-apps` puts on a browser (and on `default-browser`).
+public let browserTag = "browser"
 
 /// The runner sends at most 64 KB of a recipe's answer (`HOST_VERB_STDOUT_CAP`):
 /// a cut answer is no answer. The list stays under this, icons included.
@@ -528,7 +588,10 @@ public let appIconMax = 16_384
 /// The `list-apps` answer: the default browser first, then each installed
 /// app once (by bundle id), by name. A value the settings would refuse
 /// (empty, over 200 characters, a control character) is left out.
-public func appChoices(_ found: [(bundleId: String, name: String)]) -> [AppChoice] {
+/// `browsers`: the bundle ids macOS can open an https link with (the app's
+/// `browserBundleIds`, LaunchServices); each is tagged `browser`, and so is
+/// `default-browser`.
+public func appChoices(_ found: [(bundleId: String, name: String)], browsers: Set<String> = []) -> [AppChoice] {
     let ok: (String) -> Bool = { s in
         !s.isEmpty && s.utf16.count <= 200 && !s.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7f }
     }
@@ -536,10 +599,10 @@ public func appChoices(_ found: [(bundleId: String, name: String)]) -> [AppChoic
     var apps: [AppChoice] = []
     for (id, name) in found where ok(id) && !seen.contains(id) {
         seen.insert(id)
-        apps.append(AppChoice(value: id, label: ok(name) ? name : id))
+        apps.append(AppChoice(value: id, label: ok(name) ? name : id, tags: browsers.contains(id) ? [browserTag] : []))
     }
     apps.sort { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
-    return [AppChoice(value: "default-browser", label: "Your default browser")] + apps.filter { $0.value != "default-browser" }
+    return [AppChoice(value: "default-browser", label: "Your default browser", tags: [browserTag])] + apps.filter { $0.value != "default-browser" }
 }
 
 /// The list as the `list-apps` recipe prints it. Every app is listed; icons are
@@ -547,10 +610,14 @@ public func appChoices(_ found: [(bundleId: String, name: String)]) -> [AppChoic
 /// app past it is listed without one), and only a valid small picture is sent.
 public func appChoicesJSON(_ choices: [AppChoice], budget: Int = appChoicesBudget) -> Data {
     // Slashes unescaped: base64 is full of "/", and an escaped one would cost two bytes the estimate does not see.
-    let encode: ([[String: String]]) -> Data = { list in
+    let encode: ([[String: Any]]) -> Data = { list in
         (try? JSONSerialization.data(withJSONObject: list, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("[]".utf8)
     }
-    var list = choices.map { ["value": $0.value, "label": $0.label] }
+    var list: [[String: Any]] = choices.map { c in
+        var item: [String: Any] = ["value": c.value, "label": c.label]
+        if !c.tags.isEmpty { item["tags"] = c.tags }
+        return item
+    }
     var size = encode(list).count
     var withIcon: [Int] = []
     for (i, c) in choices.enumerated() {

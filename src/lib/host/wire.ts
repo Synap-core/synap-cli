@@ -396,19 +396,52 @@ export class HostLeaseLostError extends Error {
 }
 
 /**
- * The pod will not lease to this computer: 401/403 (its key lacks `host.runner`:
- * the person has not turned on "Installs from the pod" for it) or 404 (a pod
- * without the host-job doors). Not a failed read: retrying soon changes nothing.
+ * The pod will not lease to this computer: 401/403 (the pod's refusal says
+ * why: `SCOPE_REQUIRED` when its key lacks `host.runner`, i.e. the person has
+ * not turned on "Installs from the pod" for it; `NOT_A_COMPUTER` when the key
+ * is not the computer's own) or 404 (a pod without the host-job doors).
+ * Not a failed read: the person changes it on the pod, so the runner asks
+ * again on a slow clock (`serveHost`'s `closedWaitMs`).
  */
 export class HostDoorClosedError extends Error {
-  constructor(readonly status: number) {
+  /** The pod's own refusal code (`SCOPE_REQUIRED`, `NOT_A_COMPUTER`, ...), when its answer carried one. */
+  readonly code?: string;
+  /** The pod's own words for the refusal, when its answer carried them. */
+  readonly podError?: string;
+  constructor(
+    readonly status: number,
+    refusal: { code?: string; error?: string } = {}
+  ) {
+    const code = refusal.code?.trim() || undefined;
+    const podError = refusal.error?.trim() || undefined;
+    const said = `HTTP ${status}${code ? ` ${code}` : ""}`;
     super(
       status === 404
         ? "this pod has no host-job doors yet (update the pod)"
-        : `this computer does not install from the pod: turn on "Installs from the pod" for it in pod admin › Computers (HTTP ${status})`
+        : podError
+          ? `this computer does not install from the pod: ${podError} (${said})`
+          : `this computer does not install from the pod: turn on "Installs from the pod" for it in pod admin › Computers (${said})`
     );
     this.name = "HostDoorClosedError";
+    this.code = code;
+    this.podError = podError;
   }
+}
+
+/** The pod's `{code, error}` refusal body, cut to a line each; `{}` when the body is not one. */
+export function refusalOf(text: string): { code?: string; error?: string } {
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return {};
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return {};
+  const b = body as Record<string, unknown>;
+  const line = (v: unknown, max: number) => (typeof v === "string" && v.trim() ? clip(v.replace(/\s+/g, " ").trim(), max) : undefined);
+  const code = line(b.code, 60);
+  const error = line(b.error, 300);
+  return { ...(code ? { code } : {}), ...(error ? { error } : {}) };
 }
 
 /** service when the manifest declares `services`, tool when it declares `install` steps; both or neither: null. */
@@ -521,7 +554,11 @@ export function createHostHub(
       signal: AbortSignal.timeout(30_000),
     });
     if (jobId && (res.status === 404 || res.status === 409)) throw new HostLeaseLostError(jobId, res.status);
-    if (!jobId && [401, 403, 404].includes(res.status)) throw new HostDoorClosedError(res.status);
+    if (!jobId && [401, 403, 404].includes(res.status)) {
+      // The pod's own refusal ({code, error}) is what the person needs to read, not a guess.
+      // empty-ok: a refusal with no readable body is still a closed door, said by its status.
+      throw new HostDoorClosedError(res.status, refusalOf(await res.text().catch(() => "")));
+    }
     if (!res.ok) {
       // empty-ok: only the error's detail; the HTTP status is thrown either way.
       const text = await res.text().catch(() => "");

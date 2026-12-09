@@ -980,8 +980,45 @@ describe("serveHost: one runner per computer, and a closed door said once", () =
       sleep: async (ms) => void waits.push(ms),
     });
     expect(leases).toBe(3);
-    expect(said).toEqual(['this computer does not install from the pod: turn on "Installs from the pod" for it in pod admin › Computers (HTTP 403)']);
+    expect(said).toEqual(['this computer does not install from the pod: turn on "Installs from the pod" for it in pod admin › Computers (HTTP 403); asking again every 1 s']);
     expect(waits).toEqual([777, 777, 777]);
+  });
+
+  it("a closed door is asked again every 5 min with the pod's own refusal, said once per change, and its opening is said", async () => {
+    // The wire as the pod answers (backend host-jobs.ts resolveHostRunner): {code, error}.
+    const scope = { code: "SCOPE_REQUIRED", error: 'Insufficient scope: host.runner required. Turn on "Installs from the pod" for this computer.' };
+    const notComputer = { code: "NOT_A_COMPUTER", error: "Only a connected computer's own key can run host jobs." };
+    const answers: Array<[number, unknown]> = [
+      [403, scope],
+      [403, scope],
+      [403, notComputer],
+      [200, { job: null }],
+      [200, { job: null }],
+    ];
+    const stop = new AbortController();
+    let asked = 0;
+    const hub = createHostHub({ podUrl: "https://pod.example", apiKey: "k" }, async () => {
+      const [status, body] = answers[asked++]!;
+      if (asked >= answers.length) stop.abort();
+      return new Response(JSON.stringify(body), { status });
+    });
+    const said: string[] = [];
+    const waits: number[] = [];
+    const calls = newCalls();
+    await serveHost(deps(calls, fakeRuntime(calls), hub, { log: (l) => said.push(l) }), {
+      idleMs: 1,
+      errorWaitMs: 1,
+      signal: stop.signal,
+      sleep: async (ms) => void waits.push(ms),
+    });
+    expect(asked).toBe(5);
+    // Three closed answers: each re-asked after exactly the default closed wait (5 min); then the idle passes.
+    expect(waits).toEqual([300_000, 300_000, 300_000, 1, 1]);
+    expect(said).toEqual([
+      `this computer does not install from the pod: ${scope.error} (HTTP 403 SCOPE_REQUIRED); asking again every 5 min`,
+      `this computer does not install from the pod: ${notComputer.error} (HTTP 403 NOT_A_COMPUTER); asking again every 5 min`,
+      "this computer installs from the pod again: leasing its jobs",
+    ]);
   });
 
   it("a long poll: the lease asks the pod to wait; held open, it asks again at once; answered at once, it waits idleMs", async () => {
@@ -1063,6 +1100,24 @@ describe("serveHost: one runner per computer, and a closed door said once", () =
       const hub = createHostHub({ podUrl: "https://pod.example", apiKey: "k" }, async () => new Response("{}", { status }));
       await expect(hub.lease()).rejects.toBeInstanceOf(HostDoorClosedError);
     }
+  });
+
+  it("the wire: a closed door carries the pod's code and words; a body that is not a refusal keeps the plain sentence", async () => {
+    const closed = async (status: number, body: string) => {
+      const hub = createHostHub({ podUrl: "https://pod.example", apiKey: "k" }, async () => new Response(body, { status }));
+      return (await hub.lease().then(
+        () => undefined,
+        (e: unknown) => e
+      )) as HostDoorClosedError;
+    };
+    const e = await closed(403, JSON.stringify({ code: "NOT_A_COMPUTER", error: "Only a connected computer's own key can run host jobs." }));
+    expect(e).toBeInstanceOf(HostDoorClosedError);
+    expect(e.code).toBe("NOT_A_COMPUTER");
+    expect(e.message).toBe("this computer does not install from the pod: Only a connected computer's own key can run host jobs. (HTTP 403 NOT_A_COMPUTER)");
+    const plain = await closed(401, "not json");
+    expect(plain.code).toBeUndefined();
+    expect(plain.message).toMatch(/turn on "Installs from the pod" .* \(HTTP 401\)$/);
+    expect((await closed(404, JSON.stringify({ code: "NOT_FOUND", error: "x" }))).message).toBe("this pod has no host-job doors yet (update the pod)");
   });
 });
 

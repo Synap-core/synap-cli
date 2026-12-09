@@ -98,6 +98,19 @@ func defaultBrowserBundleId() -> String? {
     return Bundle(url: appURL)?.bundleIdentifier
 }
 
+/// The apps macOS can open an https link with (LaunchServices: each app that declares the https scheme), the
+/// default browser among them: what `list-apps` tags `browser`, so the settings form offers a window title only there.
+func browserBundleIds() -> Set<String> {
+    var ids = Set<String>()
+    if let probe = URL(string: "https://example.com") {
+        for url in NSWorkspace.shared.urlsForApplications(toOpen: probe) {
+            if let id = Bundle(url: url)?.bundleIdentifier { ids.insert(id) }
+        }
+    }
+    if let id = defaultBrowserBundleId() { ids.insert(id) }
+    return ids
+}
+
 /// The on-screen windows, front to back (titles need the Screen Recording permission).
 func currentWindows() -> [WindowInfo] {
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)

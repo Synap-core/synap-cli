@@ -774,7 +774,11 @@ export async function runJob(leased: LeasedJob, deps: RunnerDeps): Promise<Finis
 export interface ServeOptions {
   idleMs: number;
   errorWaitMs: number;
-  /** How long to wait after the pod said this computer may not lease (default 10 min). */
+  /**
+   * How long to wait after the pod said this computer may not lease before
+   * asking again (default {@link HOST_CLOSED_WAIT_MS}, 5 min): the person
+   * opens the door on the pod, and the runner finds it open at its next ask.
+   */
   closedWaitMs?: number;
   /**
    * How long the pod may hold an empty lease open for a job to arrive
@@ -908,6 +912,17 @@ export function redactJsonAnswer(value: unknown, key = ""): unknown {
 /** The pause between two long polls the pod held open (never a spin). */
 const LONG_POLL_PAUSE_MS = 250;
 
+/** How long a closed host door waits before the runner asks the pod again (`ServeOptions.closedWaitMs`). */
+export const HOST_CLOSED_WAIT_MS = 5 * 60_000;
+
+/** The line the runner logs when a door it found closed is open again. */
+export const HOST_DOOR_OPEN_AGAIN = "this computer installs from the pod again: leasing its jobs";
+
+/** `300000` → `5 min`, `90000` → `90 s`: the closed wait as the log says it. */
+function waitWords(ms: number): string {
+  return ms >= 60_000 && ms % 60_000 === 0 ? `${ms / 60_000} min` : `${Math.round(ms / 1000)} s`;
+}
+
 export async function serveHost(deps: RunnerDeps, opts: ServeOptions): Promise<void> {
   const sleep = opts.sleep ?? realSleep;
   const waitSeconds = Math.max(0, Math.floor(opts.leaseWaitSeconds ?? HOST_LEASE_WAIT_SECONDS));
@@ -928,6 +943,7 @@ export async function serveHost(deps: RunnerDeps, opts: ServeOptions): Promise<v
       job = Object.keys(leaseOpts).length ? await deps.hub.lease(undefined, leaseOpts) : await deps.hub.lease();
       // Held open for a good part of the wait: the pod long-polls, so ask again now.
       heldOpen = waitSeconds > 0 && Date.now() - askedAt >= Math.min(5_000, (waitSeconds * 1000) / 2);
+      if (closedSaid !== undefined) deps.log(HOST_DOOR_OPEN_AGAIN);
       closedSaid = undefined;
       if (job) {
         deps.log(`leased job ${job.id} (${job.kind}, ${job.kind === AGENT_ADD_JOB_KIND ? job.spec.templateSlug : job.installation.capabilityKey})`);
@@ -935,12 +951,14 @@ export async function serveHost(deps: RunnerDeps, opts: ServeOptions): Promise<v
       }
     } catch (err) {
       if (err instanceof HostDoorClosedError) {
-        // Said once, not every pass: the person changes this on the pod, not a retry.
-        if (closedSaid !== err.message) deps.log(err.message);
+        // The pod's own refusal, said the first time and whenever it changes, never every pass:
+        // the person changes this on the pod. The runner keeps asking on a slow clock, and says so.
+        const closedWait = opts.closedWaitMs ?? HOST_CLOSED_WAIT_MS;
+        if (closedSaid !== err.message) deps.log(opts.once ? err.message : `${err.message}; asking again every ${waitWords(closedWait)}`);
         closedSaid = err.message;
         if (opts.once) throw err;
         release();
-        await sleep(opts.closedWaitMs ?? 10 * 60_000);
+        await sleep(closedWait);
         continue;
       }
       deps.log(`error: ${(err as Error).message}`);

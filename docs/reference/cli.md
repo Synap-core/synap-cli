@@ -1125,7 +1125,7 @@ Ask the pod to install Synap Recorder on this Mac (capability screen-recorder) w
 | `--storage <folder>` | Where clips wait on this Mac (an external disk works; default ~/Synap/Recordings) |  |
 | `--library <id>` | The library the clips are sent to (e.g. your Screen library's id) |  |
 | `--mode <all\|buffer>` | all: send every clip; buffer: keep the last minutes, send what `keep` saves |  |
-| `--default-apps` | Record the suggested apps: Claude, the Synap browser, Mail, and Gmail windows of the default browser |  |
+| `--default-apps` | Kept for scripts: the suggested apps (Claude, the Synap browser, Mail, Gmail windows of the default browser) are already the recorder's default |  |
 
 ## `synap record start`
 

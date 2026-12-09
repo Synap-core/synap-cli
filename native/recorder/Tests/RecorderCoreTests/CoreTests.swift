@@ -297,8 +297,21 @@ final class AppChoiceTests: XCTestCase {
                      ("", "Nameless"), ("com.bad\nid", "Bad"), ("com.anthropic.claudefordesktop", "Claude")]
         let choices = appChoices(found.map { (bundleId: $0.0, name: $0.1) })
         XCTAssertEqual(choices.map(\.value), ["default-browser", "com.anthropic.claudefordesktop", "com.apple.mail", "live.synap.browser"])
-        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: appChoicesJSON(choices)) as? [[String: String]])
-        XCTAssertEqual(json.first, ["value": "default-browser", "label": "Your default browser"])
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: appChoicesJSON(choices)) as? [[String: Any]])
+        XCTAssertEqual(json.first?["value"] as? String, "default-browser")
+        XCTAssertEqual(json.first?["label"] as? String, "Your default browser")
+        XCTAssertEqual(json.first?["tags"] as? [String], ["browser"])
+    }
+
+    func testEachBrowserAndTheDefaultBrowserAreTaggedBrowserNothingElse() throws {
+        let found = [("com.apple.mail", "Mail"), ("com.google.Chrome", "Google Chrome"), ("com.apple.Safari", "Safari")]
+        let choices = appChoices(found.map { (bundleId: $0.0, name: $0.1) }, browsers: ["com.google.Chrome", "com.apple.Safari", "not.installed"])
+        XCTAssertEqual(choices.map(\.value), ["default-browser", "com.google.Chrome", "com.apple.mail", "com.apple.Safari"])
+        XCTAssertEqual(choices.map(\.tags), [["browser"], ["browser"], [], ["browser"]])
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: appChoicesJSON(choices)) as? [[String: Any]])
+        XCTAssertEqual(json.map { $0["tags"] as? [String] }, [["browser"], ["browser"], nil, ["browser"]])
+        // Without the list of browsers, only the default browser is tagged.
+        XCTAssertEqual(appChoices(found.map { (bundleId: $0.0, name: $0.1) }).map(\.tags), [["browser"], [], [], []])
     }
 
     /// A 32 px PNG of an app icon is 1 to 3 KB as a data URI; a Mac holds 50 to 150 apps.
@@ -348,11 +361,8 @@ final class AppChoiceTests: XCTestCase {
 // app-rules.cases.json. Each case: the runner's values → the rules (both suites), then which rule records the front
 // window (here).
 final class SharedAppRuleCases: XCTestCase {
+    // `values` is read raw (JSONSerialization): from settings version 3 `apps` mixes ids and {app, titleEndsWith}.
     struct Case: Decodable {
-        struct Values: Decodable {
-            var apps: [String]?
-            var windowTitles: [[String: String]]?
-        }
         struct Rule: Decodable, Equatable {
             var bundleId: String
             var windowTitle: String?
@@ -363,30 +373,40 @@ final class SharedAppRuleCases: XCTestCase {
             var conflict: Bool?
         }
         var name: String
-        var values: Values
-        var rules: [Rule]
+        var version: Int
+        var rules: [Rule]?
+        var refused: Bool?
         var defaultBrowser: String?
-        var front: String
-        var title: String
-        var expect: Expect
+        var front: String?
+        var title: String?
+        var expect: Expect?
     }
 
     func testEveryCase() throws {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("app-rules.cases.json")
-        let cases = try JSONDecoder().decode([String: [Case]].self, from: Data(contentsOf: file))["cases"] ?? []
+        let data = try Data(contentsOf: file)
+        let cases = try JSONDecoder().decode([String: [Case]].self, from: data)["cases"] ?? []
+        let raw = try XCTUnwrap((JSONSerialization.jsonObject(with: data) as? [String: Any])?["cases"] as? [[String: Any]])
         XCTAssertGreaterThanOrEqual(cases.count, 6, "the shared cases were read")
-        for c in cases {
-            var values: [String: Any] = ["storage": "/x/rec"]
-            if let apps = c.values.apps { values["apps"] = apps }
-            if let titles = c.values.windowTitles { values["windowTitles"] = titles }
-            let data = try JSONSerialization.data(withJSONObject: ["version": 1, "values": values])
-            let config = try RecorderSettings.parseTool(data, home: "/Users/someone").get()
-            XCTAssertEqual(config.settings.apps.map { Case.Rule(bundleId: $0.bundleId, windowTitle: $0.windowTitle) }, c.rules, c.name)
+        XCTAssertTrue(cases.contains { $0.version >= appsListFromVersion }, "version 3 cases")
+        XCTAssertTrue(cases.contains { $0.version < appsListFromVersion }, "version 2 cases")
+        for (i, c) in cases.enumerated() {
+            var values = try XCTUnwrap(raw[i]["values"] as? [String: Any], c.name)
+            values["storage"] = "/x/rec"
+            let file = try JSONSerialization.data(withJSONObject: ["version": c.version, "values": values])
+            let parsed = RecorderSettings.parseTool(file, home: "/Users/someone")
+            if c.refused == true {
+                if case .success = parsed { XCTFail("\(c.name): read, should be refused") }
+                continue
+            }
+            let config = try parsed.get()
+            XCTAssertEqual(config.settings.apps.map { Case.Rule(bundleId: $0.bundleId, windowTitle: $0.windowTitle) }, c.rules ?? [], c.name)
+            let expect = try XCTUnwrap(c.expect, c.name)
             let choice = resolveRule(bundleId: c.front, rules: config.settings.apps, defaultBrowser: c.defaultBrowser, title: c.title, appName: "Browser")
             let records = choice.rule.map { titleMatches($0, title: c.title, appName: "Browser") } ?? false
-            XCTAssertEqual(records, c.expect.record, c.name)
-            if c.expect.record { XCTAssertEqual(choice.rule?.windowTitle, c.expect.windowTitle, c.name) }
-            XCTAssertEqual(choice.conflict != nil, c.expect.conflict ?? false, c.name)
+            XCTAssertEqual(records, expect.record, c.name)
+            if expect.record { XCTAssertEqual(choice.rule?.windowTitle, expect.windowTitle, c.name) }
+            XCTAssertEqual(choice.conflict != nil, expect.conflict ?? false, c.name)
         }
     }
 }
