@@ -94,6 +94,18 @@ interface Pod {
   runs: string[][];
 }
 
+/**
+ * A READ recipe runs only inside a sandbox (confine.ts; the real one is tested
+ * in host-confine-read.test.ts). Here the sandbox is simulated, so these tests
+ * answer the same on every computer: its start check passes, and a wrapped
+ * step runs, and is recorded, as the recipe's own argv.
+ */
+function ownArgv(argv: string[]): string[] | "start check" {
+  if (argv[0] !== "bwrap") return argv;
+  const own = argv.slice(argv.indexOf("--") + 1);
+  return own.join(" ") === "/bin/sh -c exit 0" ? "start check" : own;
+}
+
 function pod(opts: { stopOnceRunning?: boolean } = {}): { pod: Pod; deps: RunnerDeps } {
   const p: Pod = { order: [], finishes: [], uploads: [], puts: [], runs: [] };
   const hub: HostHub = {
@@ -136,13 +148,16 @@ function pod(opts: { stopOnceRunning?: boolean } = {}): { pod: Pod; deps: Runner
     fetchImpl: fetchImpl as RunnerDeps["fetchImpl"],
     workRoot: path.join(root, "work"),
     heartbeatMs: 20,
+    readConfinement: async () => ({ kind: "bwrap" }),
     toolContext: () =>
       defaultContext({
         interactive: false,
         run: async (argv, o) => {
-          p.order.push(`run:${path.basename(argv[0]!)}`);
-          p.runs.push(argv);
-          return runProcess(argv, o);
+          const own = ownArgv(argv);
+          if (own === "start check") return { exitCode: 0, stdout: "", stderr: "" };
+          p.order.push(`run:${path.basename(own[0]!)}`);
+          p.runs.push(own);
+          return runProcess(own, o);
         },
       }),
   };
