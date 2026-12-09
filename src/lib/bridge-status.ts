@@ -104,6 +104,32 @@ const isTime = (v: unknown): v is string => typeof v === "string" && Number.isFi
 const isStrOrNull = (v: unknown) => v === null || typeof v === "string";
 
 /**
+ * Is the synap-bridge plugin installed for Claude Code on this computer, and
+ * not turned off? Claude Code records an install in
+ * `~/.claude/plugins/installed_plugins.json` (`plugins["synap-bridge@<marketplace>"]`)
+ * and its switch in `~/.claude/settings.json` (`enabledPlugins`). A file that
+ * cannot be read answers no: the nudge hook is then installed, as before.
+ */
+export function bridgePluginInstalled(home = os.homedir()): boolean {
+  const read = (file: string): Record<string, unknown> | null => {
+    try {
+      const v = JSON.parse(fs.readFileSync(path.join(home, ".claude", ...file.split("/")), "utf-8")) as unknown;
+      return isObj(v) ? v : null;
+      // empty-ok: an unreadable record answers "not installed", which installs the nudge hook as before (the safe side)
+    } catch {
+      return null;
+    }
+  };
+  const plugins = read("plugins/installed_plugins.json")?.plugins;
+  if (!isObj(plugins)) return false;
+  const enabled = read("settings.json")?.enabledPlugins;
+  return Object.entries(plugins).some(
+    ([id, installs]) =>
+      /^synap-bridge@/.test(id) && Array.isArray(installs) && installs.length > 0 && !(isObj(enabled) && enabled[id] === false)
+  );
+}
+
+/**
  * The file's `live`, normalised. One malformed field costs that field (null),
  * and a `live` that is no object at all reads as "not measured" (null): the
  * rest of the file is still true, so it is never a failed read.

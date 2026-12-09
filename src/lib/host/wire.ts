@@ -25,6 +25,74 @@ import type { HubConfig } from "../hub-client.js";
 export const HOST_JOB_KINDS = ["install", "remove", "update", "verify", "provider_op", "verb"] as const;
 export type HostJobKind = (typeof HOST_JOB_KINDS)[number];
 
+/**
+ * `agent_add` (backend#1764, migration 0498; founder decision 6d3306dd): add an
+ * agent from a template to this computer, clicked in pod admin. It has no
+ * installation, so it is not one of {@link HOST_JOB_KINDS}: the pod hands one
+ * only to a runner whose lease names it in `jobKinds` (`agent-add.ts` runs it).
+ *
+ * TODO(@synap-core/types/host-jobs): read `HOST_JOB_WIRE_KINDS`,
+ * `AgentAddJobSpec`, `LeasedAgentAddJob`, `HostJobAgentKeyAnswer` and
+ * `AgentAddJobOutput` from the published subpath once a types release carries
+ * backend#1764; until then these mirror its source (host-wire parity test).
+ */
+export const AGENT_ADD_JOB_KIND = "agent_add";
+
+/** An `agent_add` job's spec, as the click queued it. It carries no secret. Mirrors `AgentAddJobSpec`. */
+export interface AgentAddJobSpec {
+  op: "agent_add";
+  /** The agent template (`GET /api/hub/agent-templates/:slug` reads it). */
+  templateSlug: string;
+  /** Its program (the template's harness), e.g. `claude-code`. */
+  agentType: string;
+  /** The agent the click made, on this computer. */
+  agentUserId: string;
+  /** Its duty's slug, null for the program's plain agent. */
+  role: string | null;
+  /** The OS user it runs as (the computer key's seat), null when none. */
+  seat: string | null;
+}
+
+/** A leased `agent_add`: no installation, its spec says what to add. Mirrors `LeasedAgentAddJob`. */
+export interface LeasedAgentAddJob {
+  id: string;
+  kind: typeof AGENT_ADD_JOB_KIND;
+  leaseId: string;
+  leaseExpiresAt: string;
+  heartbeatIntervalSeconds: number;
+  attempt: number;
+  queuedAt: string;
+  installation: null;
+  spec: AgentAddJobSpec;
+  parameters: Record<string, unknown>;
+}
+
+/**
+ * `POST /host-jobs/:id/agent-key`: the agent's key, answered ONCE per job and
+ * only after the job's `running` heartbeat. Written into the program's MCP
+ * config, never logged. Mirrors `HostJobAgentKeyAnswer`.
+ */
+export interface HostJobAgentKeyAnswer {
+  agentUserId: string;
+  agentType: string;
+  templateSlug: string;
+  role: string | null;
+  seat: string | null;
+  /** "Claude Code on devbox". */
+  displayName: string;
+  apiKey: string;
+  keyId: string;
+  expiresAt: string | null;
+}
+
+/** What an `agent_add` finish sends in `output`. Mirrors `AgentAddJobOutput`. */
+export interface AgentAddJobOutput {
+  detect: { found: boolean; version?: string | null; path?: string | null };
+  login?: { ok: boolean; exitCode?: number | null; excerpt?: string };
+  /** Where the MCP config was written: a path, never its content. */
+  mcpConfigPath?: string;
+}
+
 /** Each log end, in UTF-8 bytes. Mirrors `HOST_LOG_CAP`. */
 export const HOST_LOG_CAP = 64 * 1024;
 /** The pod refuses a body past this size (413). Mirrors `HOST_BODY_MAX_BYTES`. */
@@ -136,6 +204,12 @@ export interface LeasedHostJob {
    */
   inputs?: Record<string, HostJobInputFile[]>;
 }
+
+/** What a lease answers in `job`: an installation's job, or an `agent_add` (told apart by `kind`). */
+export type LeasedJob = LeasedHostJob | LeasedAgentAddJob;
+
+/** What a heartbeat and a finish name: the job and the lease held on it. */
+export type HeldJob = Pick<LeasedHostJob, "id" | "leaseId">;
 
 /** A location setting as a lease hands it to the runner. Mirrors `LeasedLocation`. */
 export interface LeasedLocation {
@@ -347,10 +421,18 @@ export interface HostHub {
    * long for a job to arrive (a long poll), so a job queued meanwhile starts at
    * once instead of at the next pass.
    */
-  lease(capacity?: { cpus?: number; memoryMb?: number; diskGb?: number }, opts?: { waitSeconds?: number }): Promise<LeasedHostJob | null>;
-  heartbeat(job: LeasedHostJob, phase: "setup" | "running"): Promise<HeartbeatAnswer>;
+  lease(
+    capacity?: { cpus?: number; memoryMb?: number; diskGb?: number },
+    /**
+     * `jobKinds`: the kinds this runner runs beyond the installation kinds
+     * (`["agent_add"]`). Absent: the pod hands it installation jobs only, and a
+     * pod that does not know the field ignores it.
+     */
+    opts?: { waitSeconds?: number; jobKinds?: readonly string[] }
+  ): Promise<LeasedJob | null>;
+  heartbeat(job: HeldJob, phase: "setup" | "running"): Promise<HeartbeatAnswer>;
   report(job: LeasedHostJob, body: Omit<ReportBody, "leaseId">): Promise<unknown>;
-  finish(job: LeasedHostJob, body: Omit<FinishBody, "leaseId">): Promise<unknown>;
+  finish(job: HeldJob, body: Omit<FinishBody, "leaseId">): Promise<unknown>;
   /** A hosted verb's output: a presigned PUT minted for the run's requester. */
   upload(job: LeasedHostJob, file: { filename: string; mimeType: string; size: number }): Promise<HostUploadTicket>;
 }
@@ -443,7 +525,7 @@ export function createHostHub(
     return res.json();
   }
 
-  const jobPath = (job: LeasedHostJob, verb: string) => `/${encodeURIComponent(job.id)}/${verb}`;
+  const jobPath = (job: HeldJob, verb: string) => `/${encodeURIComponent(job.id)}/${verb}`;
 
   return {
     async lease(capacity, opts) {
@@ -459,8 +541,9 @@ export function createHostHub(
         runner: RUNNER_ID,
         ...(m ? { manifest: m } : {}),
         ...(opts?.waitSeconds ? { waitSeconds: opts.waitSeconds } : {}),
+        ...(opts?.jobKinds?.length ? { jobKinds: [...opts.jobKinds] } : {}),
       };
-      const body = (await post("/lease", capacity ? { ...seen, capacity } : seen)) as { job?: LeasedHostJob | null };
+      const body = (await post("/lease", capacity ? { ...seen, capacity } : seen)) as { job?: LeasedJob | null };
       return body.job ?? null;
     },
     async heartbeat(job, phase) {

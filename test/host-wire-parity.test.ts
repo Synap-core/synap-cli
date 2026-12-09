@@ -22,6 +22,10 @@ import {
   HOST_FINISH_STATUSES,
   HOST_INFRA_REASON_MAX,
   HOST_JOB_KINDS,
+  AGENT_ADD_JOB_KIND,
+  type AgentAddJobOutput,
+  type AgentAddJobSpec,
+  type HostJobAgentKeyAnswer,
   HOST_LOG_CAP,
   HOST_STEP_DETAIL_MAX,
   HOST_STEP_NAME_MAX,
@@ -51,10 +55,29 @@ const list = (text: string, re: RegExp) => [...(re.exec(text)?.[1] ?? "").matchA
 
 describe.skipIf(!present)("host-job wire mirror = @synap-core/types/host-jobs", () => {
   const text = present ? fs.readFileSync(source, "utf8") : "";
-  it("job kinds (as a set: the order is the backend's)", () => {
+  it("job kinds (as a set: the order is the backend's); agent_add once the backend has it (backend#1764)", () => {
     const kinds = list(text, /HOST_JOB_WIRE_KINDS = \[([^\]]+)\]/);
     expect(kinds.length).toBeGreaterThan(0);
-    expect([...kinds].sort()).toEqual([...HOST_JOB_KINDS].sort());
+    const ours = [...HOST_JOB_KINDS, ...(kinds.includes(AGENT_ADD_JOB_KIND) ? [AGENT_ADD_JOB_KIND] : [])];
+    expect([...kinds].sort()).toEqual(ours.sort());
+  });
+
+  // backend#1764: agent_add's spec, its key answer and its finish output.
+  const agentAdd = /interface AgentAddJobSpec/.test(text);
+  if (present && !agentAdd) console.warn("host-wire parity: the backend's host-jobs has no agent_add yet (backend#1764): those cases skipped");
+  it.skipIf(!agentAdd)("agent_add: every field the runner reads or sends is one the pod's types declare", () => {
+    const block = (name: string) => new RegExp(`interface ${name} \\{([\\s\\S]*?)\\n\\}`).exec(text)?.[1] ?? "";
+    const fields = (body: string) => [...body.matchAll(/^ {2}(\w+)\??:/gm)].map((m) => m[1]).sort();
+    const spec: Required<AgentAddJobSpec> = { op: "agent_add", templateSlug: "", agentType: "", agentUserId: "", role: null, seat: null };
+    const answer: Required<HostJobAgentKeyAnswer> = {
+      agentUserId: "", agentType: "", templateSlug: "", role: null, seat: null, displayName: "", apiKey: "", keyId: "", expiresAt: null,
+    };
+    const output: Required<AgentAddJobOutput> = { detect: { found: true }, login: { ok: true }, mcpConfigPath: "" };
+    expect(fields(block("AgentAddJobSpec"))).toEqual(Object.keys(spec).sort());
+    expect(fields(block("HostJobAgentKeyAnswer"))).toEqual(Object.keys(answer).sort());
+    expect(fields(block("AgentAddJobOutput"))).toEqual(Object.keys(output).sort());
+    expect(text).toMatch(/jobKinds: z\.array\(/);
+    expect(text).toMatch(/HostJobAgentKeyBodySchema = z\.object\(\{ leaseId: LeaseId \}\)/);
   });
   it("finish verdicts", () => {
     expect(list(text, /status: z\.enum\(\[([^\]]+)\]\)/)).toEqual([...HOST_FINISH_STATUSES]);

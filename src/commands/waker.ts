@@ -16,6 +16,12 @@
  * while work stays handed, again after {@link REWAKE_MS} (follow-ups in the
  * room). Never two workers for one agent at a time.
  *
+ * Beside the poll it runs this computer's HOST RUNNER on the same key
+ * (`lib/host/runner.ts`): installs from the pod, and `agent_add`, an agent a
+ * person adds to this computer from pod admin (`lib/host/agent-add.ts`;
+ * founder decision 6d3306dd: one install command, then everything from pod
+ * admin). `synap init` installs the waker's service by default.
+ *
  * The pod's "Wakes agents" switch is the person's: off, the list is empty and
  * says so. `synap waker install` runs the waker as a service: a launchd login
  * service on a Mac (the same machinery as `synap worker install`), a systemd
@@ -531,44 +537,168 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
   console.log(`[synap-waker] waking this computer's agents for ${podUrl}, every ${intervalMs / 1000}s`);
   const stop = new AbortController();
   for (const sig of ["SIGTERM", "SIGINT"] as const) process.once(sig, () => stop.abort());
+  const host = await startWakerHostRunner(podUrl, computerKey, device);
+  const hostLoop = host ? host(opts.once === true, stop.signal) : Promise.resolve();
   await runWakerLoop({ waker, intervalMs, once: opts.once, signal: stop.signal });
+  await hostLoop;
+}
+
+/**
+ * The host runner beside the waker's poll, on the computer's key, the one
+ * that adds agents (`addsAgents`). Its failures are said, never the poll's:
+ * a computer that does not install from the pod still wakes its agents.
+ * Undefined when it cannot start (a broken host config).
+ */
+export async function startWakerHostRunner(
+  podUrl: string,
+  computerKey: string,
+  device: Pick<import("../lib/device-manifest.js").DeviceReporter, "manifest">,
+  say: (line: string) => void = (l) => console.log(`[synap-waker] ${new Date().toISOString()} host: ${l}`)
+): Promise<((once: boolean, signal: AbortSignal) => Promise<void>) | undefined> {
+  const { createHostRunner, runHostLoop } = await import("../lib/host/runner.js");
+  let deps: import("../lib/host/lease.js").RunnerDeps;
+  try {
+    deps = createHostRunner({ podUrl, computerKey, log: say, device, addsAgents: true });
+  } catch (err) {
+    say(`this computer's host jobs do not run: ${(err as Error).message}`);
+    return undefined;
+  }
+  return (once, signal) =>
+    runHostLoop(deps, { idleMs: 30_000, errorWaitMs: 60_000, once, signal }).catch((err: Error) => say(err.message));
+}
+
+/** What installing the waker's service needs (`liveWakerInstallDeps`; fakes in tests). */
+export interface WakerInstallDeps {
+  service: import("./worker-service.js").ServiceDeps;
+  /** The synap the service runs (`process.argv[1]`). */
+  synapPath: string;
+  nodePath: string;
+  searchPath?: string;
+  /** This computer on its pod: THROWS when it is not enrolled. */
+  computer: () => Promise<{ podUrl: string; computerKey: string }>;
+  fetchImpl?: typeof fetch;
+  /** systemd's runner on Linux (default the real `systemctl` / `loginctl`). */
+  run?: RunCommand;
+  user?: string;
+  /** Opens pod admin when "Wakes agents" is off (default the browser). */
+  open?: (url: string) => void;
+  say?: (line: string) => void;
+}
+
+export function liveWakerInstallDeps(ws: typeof import("./worker-service.js")): WakerInstallDeps {
+  return {
+    service: ws.liveDeps(),
+    synapPath: path.resolve(process.argv[1] ?? ""),
+    nodePath: process.execPath,
+    searchPath: process.env.PATH,
+    computer: computerOfThisPod,
+  };
+}
+
+/**
+ * Install (or refresh) the waker's service and say what the pod's "Wakes
+ * agents" switch is. THROWS on what stops it (not enrolled, the pod refuses,
+ * a platform with no service manager it knows). The caller checks the synap
+ * entry first (`checkSynapEntry`).
+ */
+export async function installWaker(opts: { protocols?: string }, d: WakerInstallDeps): Promise<void> {
+  const ws = await import("./worker-service.js");
+  const say = d.say ?? ((l: string) => console.log(l));
+  const home = d.service.home;
+  const spec = buildWakerServiceSpec(opts, { home, nodePath: d.nodePath, synapPath: d.synapPath, searchPath: d.searchPath });
+  // The pod must know this computer before anything is installed: a waker that cannot poll would restart every 30 s.
+  const { podUrl, computerKey } = await d.computer();
+  const list = await fetchWakeList(podUrl, computerKey, d.fetchImpl);
+  if (d.service.platform === "darwin") {
+    const r = await ws.installService(spec, d.service);
+    const verb = r.action === "unchanged" ? "already runs" : "now runs";
+    say(`The waker ${verb} as a login service on this Mac (${r.label}). Log: ${ws.tildify(r.logPath, home)}`);
+  } else if (d.service.platform === "linux") {
+    const user = d.user ?? os.userInfo().username;
+    const r = await installLinuxWaker(spec, { home, user, run: d.run ?? defaultRunCommand });
+    const verb = r.action === "unchanged" ? "already runs" : "now runs";
+    say(`The waker ${verb} as a systemd user service on this computer (${WAKER_UNIT}). Log: ${ws.tildify(spec.logPath, home)}`);
+    if (r.lingers === false) {
+      say(`It stops when you log out of this computer. To keep it running on a server, run once:\n  sudo loginctl enable-linger ${user}`);
+    }
+  } else {
+    throw new Error(wakerNotSupportedMessage(d.service.platform, spec));
+  }
+  if (list.wakesAgents) {
+    say(`"Wakes agents" is on for ${list.computer.name ?? "this computer"}: its agents start when work is handed to them.`);
+    return;
+  }
+  // The switch is the person's, signed in with a proof of presence: never a key's.
+  const { needsYouInPodAdmin } = await import("../lib/presence-refusal.js");
+  needsYouInPodAdmin({
+    podUrl,
+    page: `/computers/${list.computer.id}`,
+    what: `turn on "Wakes agents" for ${list.computer.name ?? "this computer"}`,
+    ...(d.open ? { open: d.open } : {}),
+  });
 }
 
 export async function wakerInstallCommand(opts: { protocols?: string }): Promise<void> {
   const ws = await import("./worker-service.js");
   const { parseProtocols } = await import("./worker.js");
   if (opts.protocols !== undefined) parseProtocols(opts.protocols);
-  const deps = ws.liveDeps();
-  const synapPath = path.resolve(process.argv[1] ?? "");
-  const entryProblem = ws.checkSynapEntry(synapPath);
-  if (entryProblem) throw new Error(entryProblem.replace(/synap worker install/g, "synap waker install"));
-  const spec = buildWakerServiceSpec(opts, { home: deps.home, nodePath: process.execPath, synapPath, searchPath: process.env.PATH });
-  // The pod must know this computer before anything is installed: a waker that cannot poll would restart every 30 s.
-  const { podUrl, computerKey } = await computerOfThisPod();
-  const list = await fetchWakeList(podUrl, computerKey);
-  if (deps.platform === "darwin") {
-    const r = await ws.installService(spec, deps);
-    const verb = r.action === "unchanged" ? "already runs" : "now runs";
-    console.log(`The waker ${verb} as a login service on this Mac (${r.label}). Log: ${ws.tildify(r.logPath, deps.home)}`);
-  } else if (deps.platform === "linux") {
-    const r = await installLinuxWaker(spec, linuxDeps(deps.home));
-    const verb = r.action === "unchanged" ? "already runs" : "now runs";
-    console.log(`The waker ${verb} as a systemd user service on this computer (${WAKER_UNIT}). Log: ${ws.tildify(spec.logPath, deps.home)}`);
-    if (r.lingers === false) {
-      console.log(
-        `It stops when you log out of this computer. To keep it running on a server, run once:\n  sudo loginctl enable-linger ${os.userInfo().username}`
-      );
-    }
-  } else {
-    throw new Error(wakerNotSupportedMessage(deps.platform, spec));
+  const d = liveWakerInstallDeps(ws);
+  const entryProblem = ws.checkSynapEntry(d.synapPath, "synap waker install");
+  if (entryProblem) throw new Error(entryProblem);
+  await installWaker(opts, d);
+}
+
+/**
+ * `synap init`'s last step (founder decision 6d3306dd: one install command,
+ * then everything from pod admin): the waker's service, so this computer
+ * wakes its agents and takes the agents a person adds in pod admin. From
+ * npx's cache or from source it says the one global install instead (the
+ * words `synap waker install` says); a failure is said, never init's.
+ */
+export async function installWakerAfterInit(d: WakerInstallDeps): Promise<"installed" | "not-installed" | "failed"> {
+  const ws = await import("./worker-service.js");
+  const say = d.say ?? ((l: string) => console.log(l));
+  const entryProblem = ws.checkSynapEntry(d.synapPath, "synap waker install");
+  if (entryProblem) {
+    say(`The waker was not installed. ${entryProblem}`);
+    return "not-installed";
   }
-  if (list.wakesAgents) {
-    console.log(`"Wakes agents" is on for ${list.computer.name ?? "this computer"}: its agents start when work is handed to them.`);
-    return;
+  try {
+    await installWaker({}, d);
+    return "installed";
+  } catch (err) {
+    say(`The waker was not installed: ${(err as Error).message}. Try again with \`synap waker install\`.`);
+    return "failed";
   }
-  // The switch is the person's, signed in with a proof of presence: never a key's.
-  const { needsYouInPodAdmin } = await import("../lib/presence-refusal.js");
-  needsYouInPodAdmin({ podUrl, page: `/computers/${list.computer.id}`, what: `turn on "Wakes agents" for ${list.computer.name ?? "this computer"}` });
+}
+
+/**
+ * `synap update`'s last step: the waker's service restarts on the new version.
+ * `none`: no waker service is installed here; `stopped`: installed on a Mac
+ * but not loaded (a `synap waker install` starts it); `unsupported`: a
+ * platform the waker installs no service on. THROWS when the restart fails.
+ */
+export async function restartWakerService(d: {
+  service: import("./worker-service.js").ServiceDeps;
+  run?: RunCommand;
+}): Promise<"restarted" | "none" | "stopped" | "unsupported"> {
+  const ws = await import("./worker-service.js");
+  const home = d.service.home;
+  if (d.service.platform === "darwin") {
+    if (!fs.existsSync(ws.plistPathFor(home, WAKER_LABEL))) return "none";
+    if (!(await ws.printService(d.service, WAKER_LABEL))) return "stopped";
+    // -k: kill the running one first, so the new version starts now.
+    const target = `gui/${d.service.uid}/${WAKER_LABEL}`;
+    const r = await d.service.launchctl(["kickstart", "-k", target]);
+    if (r.code !== 0) throw new Error(`launchctl kickstart -k ${target}: ${(r.stderr || r.stdout).trim() || `exit ${r.code}`}`);
+    return "restarted";
+  }
+  if (d.service.platform === "linux") {
+    if (!fs.existsSync(wakerUnitPath(home))) return "none";
+    await systemctlUser({ home, user: "", run: d.run ?? defaultRunCommand }, ["restart", WAKER_UNIT], "Restarting the waker");
+    return "restarted";
+  }
+  return "unsupported";
 }
 
 export async function wakerStatusCommand(opts: { json?: boolean }): Promise<void> {

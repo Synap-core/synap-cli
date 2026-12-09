@@ -84,6 +84,13 @@
             "long": "--json",
             "description": "Print a JSON summary on stdout: {podUrl, connected, notApproved, failed, pairLink, exitCode}",
             "takesValue": "none"
+          },
+          {
+            "flags": "--no-waker",
+            "long": "--no-waker",
+            "description": "Do not install the waker service (it wakes this computer's agents and adds the agents you add in pod admin)",
+            "takesValue": "none",
+            "negate": true
           }
         ],
         "helpAfter": "Exit codes:\n  0  at least one agent connected\n  2  not a terminal, or a bad flag (pass --pod-url and --agents)\n  3  no pod found, created or reachable\n  4  cancelled\n  5  could not get your key for the pod (pass --api-key)\n  6  the pod is ready but no agent was connected",
@@ -857,7 +864,7 @@
         "path": "synap update",
         "name": "update",
         "usage": "[options]",
-        "description": "Show how to update the CLI",
+        "description": "Install the newest synap (npm install -g) and restart this computer's waker on it",
         "hidden": false,
         "arguments": [],
         "options": [],
@@ -4225,7 +4232,7 @@
             "path": "synap session wait",
             "name": "wait",
             "usage": "[options] [sessionId]",
-            "description": "Block until the human replies in the session room (or, with --events, until the session changes), then print it. Session: the argument, else the one attached to this terminal. Exit 0 replied · 1 timeout · 2 failure (auth/network/broken read); with --hook: 2 wake · 0 anything else",
+            "description": "Block until the human replies in the session room (or, with --events, until the session changes), then print it. Session: the argument, else the one attached to this terminal. Exit 0 replied · 1 timeout · 2 failure (auth/network/broken read); with --hook: 2 nudge · 0 anything else",
             "hidden": false,
             "arguments": [
               {
@@ -4268,7 +4275,7 @@
               {
                 "flags": "--hook",
                 "long": "--hook",
-                "description": "Run as a Claude Code asyncRewake Stop hook: wait for a wake-worthy event, print it on stderr, exit 2 (see: synap hooks install-wake)",
+                "description": "Run as the nudge, a Claude Code asyncRewake Stop hook: wait for an event worth a nudge, print it on stderr, exit 2 (see: synap hooks install-wake)",
                 "takesValue": "none"
               },
               {
@@ -4394,14 +4401,14 @@
             "path": "synap hooks install-wake",
             "name": "install-wake",
             "usage": "[options]",
-            "description": "Add the wake hook (a Stop hook running `synap session wait --hook`) to this project's .claude/settings.json — idempotent, other hooks kept",
+            "description": "Add the nudge hook (a Stop hook running `synap session wait --hook`) to this project's .claude/settings.json — idempotent, other hooks kept",
             "hidden": false,
             "arguments": [],
             "options": [
               {
                 "flags": "--uninstall",
                 "long": "--uninstall",
-                "description": "Remove the wake hook instead",
+                "description": "Remove the nudge hook instead",
                 "takesValue": "none"
               },
               {

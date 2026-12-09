@@ -138,3 +138,39 @@ describe("installWakeHookForProject (synap init)", () => {
     expect(fs.existsSync(path.join(os.homedir(), ".claude", "settings.json"))).toBe(false);
   });
 });
+
+describe("nudgeStepForInit (synap init, W5.7): no nudge hook where synap-bridge nudges", () => {
+  /** A home where Claude Code lists synap-bridge as installed; `enabled` is its switch in settings (absent: not set). */
+  function homeWithBridge(enabled?: boolean): string {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "nudge-home-"));
+    fs.mkdirSync(path.join(home, ".claude", "plugins"), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, ".claude", "plugins", "installed_plugins.json"),
+      JSON.stringify({ version: 2, plugins: { "synap-bridge@synap-bridge": [{ scope: "user", version: "0.23.0" }] } })
+    );
+    if (enabled !== undefined) {
+      fs.writeFileSync(path.join(home, ".claude", "settings.json"), JSON.stringify({ enabledPlugins: { "synap-bridge@synap-bridge": enabled } }));
+    }
+    return home;
+  }
+
+  it("synap-bridge installed (and not turned off): the hook is not added", async () => {
+    const { nudgeStepForInit } = await import("../src/commands/hooks.js");
+    for (const home of [homeWithBridge(), homeWithBridge(true)]) {
+      const repo = project();
+      fs.mkdirSync(path.join(repo.dir, ".git"));
+      expect(nudgeStepForInit(repo.dir, home)).toBe("bridge");
+      expect(fs.existsSync(repo.file)).toBe(false);
+    }
+  });
+
+  it("no synap-bridge, or turned off: the hook is added as before", async () => {
+    const { nudgeStepForInit } = await import("../src/commands/hooks.js");
+    for (const home of [fs.mkdtempSync(path.join(os.tmpdir(), "nudge-none-")), homeWithBridge(false)]) {
+      const repo = project();
+      fs.mkdirSync(path.join(repo.dir, ".git"));
+      expect(nudgeStepForInit(repo.dir, home)).toBe("hook");
+      expect(read(repo.file).hooks.Stop).toEqual([{ hooks: [WAKE_HOOK_ENTRY] }]);
+    }
+  });
+});

@@ -6,7 +6,7 @@
  *   npx @synap-core/cli init              Full setup: detect, harden, connect, install
  *   npx @synap-core/cli connect           Connect an AI surface to a Synap pod
  *   npx @synap-core/cli status            Show pod health and API status
- *   npx @synap-core/cli update            Show how to update the CLI
+ *   synap update                          Install the newest synap, restart the waker
  *
  * Or install globally:
  *   npm i -g @synap-core/cli
@@ -52,6 +52,7 @@ program
   .option("--as <duty>", "Give the agent this computer adds a duty of the pod's catalog, by slug or name (e.g. --as reviewer); one engine. List them: synap agents duties")
   .option("--duty <duty>", "The same as --as")
   .option("--json", "Print a JSON summary on stdout: {podUrl, connected, notApproved, failed, pairLink, exitCode}")
+  .option("--no-waker", "Do not install the waker service (it wakes this computer's agents and adds the agents you add in pod admin)")
   .addHelpText("after", INIT_EXIT_HELP)
   .action(async (opts) => {
     const { init } = await import("./commands/init.js");
@@ -311,7 +312,7 @@ Never: a merge, an enqueue, --force, a push to main, HUSKY=0. A private repo (no
 
 program
   .command("update")
-  .description("Show how to update the CLI")
+  .description("Install the newest synap (npm install -g) and restart this computer's waker on it")
   .action(async () => {
     const { update } = await import("./commands/update.js");
     await update();
@@ -1728,7 +1729,7 @@ session
 session
   .command("wait [sessionId]")
   .description(
-    "Block until the human replies in the session room (or, with --events, until the session changes), then print it. Session: the argument, else the one attached to this terminal. Exit 0 replied · 1 timeout · 2 failure (auth/network/broken read); with --hook: 2 wake · 0 anything else"
+    "Block until the human replies in the session room (or, with --events, until the session changes), then print it. Session: the argument, else the one attached to this terminal. Exit 0 replied · 1 timeout · 2 failure (auth/network/broken read); with --hook: 2 nudge · 0 anything else"
   )
   .option(
     "--since <iso>",
@@ -1741,7 +1742,7 @@ session
   .option("--wake-only", "Stop only on what the pod marks `wake` (answers, owner messages, agent messages sent to wake you, decided proposals, merged or closed PRs, finished checks, ended blockers, signals, a pause it resumed); the rest is read and skipped. The default when --events is not given")
   .option("--once", "One read, no waiting loop")
   .option("--peek", "Mark nothing picked up or read (a watcher that is not the agent doing the work)")
-  .option("--hook", "Run as a Claude Code asyncRewake Stop hook: wait for a wake-worthy event, print it on stderr, exit 2 (see: synap hooks install-wake)")
+  .option("--hook", "Run as the nudge, a Claude Code asyncRewake Stop hook: wait for an event worth a nudge, print it on stderr, exit 2 (see: synap hooks install-wake)")
   .option("--timeout <duration>", "Give up after this long (e.g. 30m, 2h)", "30m")
   .option("--interval <duration>", "Delay between checks of the answer-only wait (e.g. 10s)", "10s")
   .option("--limit <n>", "Max answers / events per page, 1-100", "20")
@@ -1780,8 +1781,8 @@ const hooksCmd = program
 
 hooksCmd
   .command("install-wake")
-  .description("Add the wake hook (a Stop hook running `synap session wait --hook`) to this project's .claude/settings.json — idempotent, other hooks kept")
-  .option("--uninstall", "Remove the wake hook instead")
+  .description("Add the nudge hook (a Stop hook running `synap session wait --hook`) to this project's .claude/settings.json — idempotent, other hooks kept")
+  .option("--uninstall", "Remove the nudge hook instead")
   .option("--user", "Use ~/.claude/settings.json (every project) instead of the project's")
   .option("--dir <path>", "The project directory (default: the current one)")
   .option("--json", "Output the result as JSON")

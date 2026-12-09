@@ -72,7 +72,9 @@ import {
 import { capabilityKeyOk } from "./tool-settings.js";
 import { runRecipe, type RecipeRunDeps } from "./recipe-run.js";
 import { checkComputerFilesJob, runComputerFiles } from "./computer-files.js";
+import { runAgentAddJob, type AgentAddContext } from "./agent-add.js";
 import {
+  AGENT_ADD_JOB_KIND,
   COMPUTER_FILES_CAPABILITY,
   fitFinishBody,
   HOST_LEASE_WAIT_SECONDS,
@@ -89,7 +91,7 @@ import {
   type HostJobFile,
   type HostLog,
   type HostToolState,
-  type LeasedHostJob,
+  type LeasedJob,
   type ToolCheck,
 } from "./wire.js";
 
@@ -109,6 +111,11 @@ export const DEFAULT_CLOCKS: Clocks = { pullMs: PULL_SECONDS * 1000, startMs: ST
 
 export interface RunnerDeps {
   hub: HostHub;
+  /**
+   * How an `agent_add` runs here (`agent-add.ts`): set only on the waker's
+   * runner. With it, each lease names `agent_add` in `jobKinds` (`serveHost`).
+   */
+  agentAdd?: AgentAddContext;
   runtime: ContainerRuntime;
   config: RunnerConfig;
   log: (line: string) => void;
@@ -170,7 +177,10 @@ function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
  * Work one leased job to its end. Returns the finish body sent, or null when
  * the lease was lost (nothing more was said to the pod).
  */
-export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<FinishBody | null> {
+export async function runJob(leased: LeasedJob, deps: RunnerDeps): Promise<FinishBody | null> {
+  // An `agent_add` has no installation: its own short protocol (agent-add.ts).
+  if (leased.kind === AGENT_ADD_JOB_KIND) return runAgentAddJob(leased, deps);
+  const job = leased;
   const now = deps.now ?? Date.now;
   const clocks = { ...DEFAULT_CLOCKS, ...deps.clocks };
   const startedAt = now();
@@ -894,16 +904,18 @@ export async function serveHost(deps: RunnerDeps, opts: ServeOptions): Promise<v
       await sleep(opts.idleMs);
       continue;
     }
-    let job: LeasedHostJob | null = null;
+    let job: LeasedJob | null = null;
     let heldOpen = false;
     try {
       const askedAt = Date.now();
-      job = waitSeconds > 0 ? await deps.hub.lease(undefined, { waitSeconds }) : await deps.hub.lease();
+      // A runner that adds agents says so: the pod hands an `agent_add` only to a lease that names it.
+      const leaseOpts = { ...(waitSeconds > 0 ? { waitSeconds } : {}), ...(deps.agentAdd ? { jobKinds: [AGENT_ADD_JOB_KIND] } : {}) };
+      job = Object.keys(leaseOpts).length ? await deps.hub.lease(undefined, leaseOpts) : await deps.hub.lease();
       // Held open for a good part of the wait: the pod long-polls, so ask again now.
       heldOpen = waitSeconds > 0 && Date.now() - askedAt >= Math.min(5_000, (waitSeconds * 1000) / 2);
       closedSaid = undefined;
       if (job) {
-        deps.log(`leased job ${job.id} (${job.kind}, ${job.installation.capabilityKey})`);
+        deps.log(`leased job ${job.id} (${job.kind}, ${job.kind === AGENT_ADD_JOB_KIND ? job.spec.templateSlug : job.installation.capabilityKey})`);
         await runJob(job, { ...deps, signal: opts.signal });
       }
     } catch (err) {

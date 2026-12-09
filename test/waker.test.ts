@@ -4,7 +4,7 @@
  * is asserted is what the waker DID with each answer of the pod.
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -26,8 +26,13 @@ import {
   wakerNotSupportedMessage,
   wakerUnitPath,
   workerLogName,
+  installWakerAfterInit,
+  restartWakerService,
+  startWakerHostRunner,
   type WakeList,
+  type WakerInstallDeps,
 } from "../src/commands/waker.js";
+import { plistPathFor, type ServiceDeps } from "../src/commands/worker-service.js";
 
 const COMPUTER = { id: "m-1", name: "CT112" };
 const list = (over: Partial<WakeList> = {}): WakeList => ({
@@ -417,5 +422,145 @@ describe("the waker's service on Linux: a systemd user unit (CT112)", () => {
   it("any other platform is told the command to keep running, in the waker's own words", () => {
     expect(wakerNotSupportedMessage("win32", spec())).toMatch(/^`synap waker install` sets up a service on macOS \(launchd\) and Linux/);
     expect(wakerNotSupportedMessage("win32", spec())).toContain("/usr/bin/node /opt/synap/index.js waker");
+  });
+});
+
+// ─── one install command, then everything from pod admin (decision 6d3306dd) ──
+
+/** A Mac whose launchctl records every call; `loaded` labels answer `print`. */
+function fakeMac(loaded: string[] = []) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "waker-mac-"));
+  const calls: string[] = [];
+  const service: ServiceDeps = {
+    home,
+    uid: 501,
+    platform: "darwin",
+    sleep: async () => {},
+    launchctl: async (args) => {
+      calls.push(args.join(" "));
+      if (args[0] === "print") return loaded.some((l) => args[1]?.endsWith(`/${l}`)) ? { code: 0, stdout: "state = running\n\tpid = 7\n", stderr: "" } : { code: 113, stdout: "", stderr: "not found" };
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  };
+  return { home, calls, service };
+}
+
+const GLOBAL_SYNAP = "/usr/local/lib/node_modules/@synap-core/cli/dist/index.js";
+const NPX_SYNAP = "/Users/a/.npm/_npx/0123abcd/node_modules/@synap-core/cli/dist/index.js";
+
+function installDeps(service: ServiceDeps, over: Partial<WakerInstallDeps> = {}) {
+  const lines: string[] = [];
+  const asked: string[] = [];
+  const d: WakerInstallDeps = {
+    service,
+    synapPath: GLOBAL_SYNAP,
+    nodePath: "/usr/local/bin/node",
+    searchPath: "/usr/bin",
+    computer: async () => ({ podUrl: "https://pod.example.test", computerKey: "computer-key" }),
+    fetchImpl: (async (url: string) => {
+      asked.push(String(url));
+      return new Response(JSON.stringify(list()), { status: 200 });
+    }) as unknown as typeof fetch,
+    say: (l) => lines.push(l),
+    open: () => {},
+    ...over,
+  };
+  return { d, lines, asked };
+}
+
+describe("synap init installs the waker by default (installWakerAfterInit)", () => {
+  it("a globally installed synap: the waker's login service is installed and started, after the pod knows this computer", async () => {
+    const mac = fakeMac();
+    const { d, lines, asked } = installDeps(mac.service);
+    expect(await installWakerAfterInit(d)).toBe("installed");
+    expect(asked).toEqual(["https://pod.example.test/api/hub/computers/me/wakes"]);
+    expect(fs.existsSync(plistPathFor(mac.home, WAKER_LABEL))).toBe(true);
+    expect(mac.calls).toContain(`bootstrap gui/501 ${plistPathFor(mac.home, WAKER_LABEL)}`);
+    expect(lines.join("\n")).toContain("The waker now runs as a login service on this Mac");
+  });
+
+  it("from npx's cache: installs nothing and says the one global install, in checkSynapEntry's words", async () => {
+    const mac = fakeMac();
+    const { d, lines, asked } = installDeps(mac.service, { synapPath: NPX_SYNAP });
+    expect(await installWakerAfterInit(d)).toBe("not-installed");
+    expect(mac.calls).toEqual([]);
+    expect(asked).toEqual([]);
+    expect(lines.join("\n")).toContain("Install it first (npm install -g @synap-core/cli), then run `synap waker install` again.");
+  });
+
+  it("a pod that refuses: said, never init's failure, nothing installed", async () => {
+    const mac = fakeMac();
+    const { d, lines } = installDeps(mac.service, {
+      fetchImpl: (async () => new Response(JSON.stringify({ code: "NOT_A_COMPUTER", error: "not a computer key" }), { status: 403 })) as unknown as typeof fetch,
+    });
+    expect(await installWakerAfterInit(d)).toBe("failed");
+    expect(mac.calls).toEqual([]);
+    expect(lines.join("\n")).toMatch(/The waker was not installed: .*not a computer key.*synap waker install/);
+  });
+
+  it("on Linux: the systemd user unit", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "waker-linux-"));
+    const calls: string[] = [];
+    const run = async (cmd: string, args: string[]) => (calls.push(`${cmd} ${args.join(" ")}`), { code: 0, stdout: "yes\n", stderr: "" });
+    const { d } = installDeps({ home, uid: 1000, platform: "linux", launchctl: async () => ({ code: 1, stdout: "", stderr: "" }) }, { run, user: "a" });
+    expect(await installWakerAfterInit(d)).toBe("installed");
+    expect(fs.existsSync(wakerUnitPath(home))).toBe(true);
+    expect(calls).toContain(`systemctl --user enable --now ${WAKER_UNIT}`);
+  });
+});
+
+describe("synap update restarts the waker service (restartWakerService)", () => {
+  it("a Mac whose waker runs: launchctl kickstart -k, so the new version starts now", async () => {
+    const mac = fakeMac([WAKER_LABEL]);
+    fs.mkdirSync(path.dirname(plistPathFor(mac.home, WAKER_LABEL)), { recursive: true });
+    fs.writeFileSync(plistPathFor(mac.home, WAKER_LABEL), "<plist/>");
+    expect(await restartWakerService({ service: mac.service })).toBe("restarted");
+    expect(mac.calls).toContain(`kickstart -k gui/501/${WAKER_LABEL}`);
+  });
+
+  it("no waker service installed: none, and nothing is kickstarted; installed but stopped: stopped", async () => {
+    const mac = fakeMac();
+    expect(await restartWakerService({ service: mac.service })).toBe("none");
+    expect(mac.calls).toEqual([]);
+    fs.mkdirSync(path.dirname(plistPathFor(mac.home, WAKER_LABEL)), { recursive: true });
+    fs.writeFileSync(plistPathFor(mac.home, WAKER_LABEL), "<plist/>");
+    expect(await restartWakerService({ service: mac.service })).toBe("stopped");
+    expect(mac.calls.some((c) => c.startsWith("kickstart"))).toBe(false);
+  });
+
+  it("Linux: systemctl --user restart when the unit is there, none when it is not", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "waker-linux-"));
+    const calls: string[] = [];
+    const run = async (cmd: string, args: string[]) => (calls.push(`${cmd} ${args.join(" ")}`), { code: 0, stdout: "", stderr: "" });
+    const service: ServiceDeps = { home, uid: 1000, platform: "linux", launchctl: async () => ({ code: 1, stdout: "", stderr: "" }) };
+    expect(await restartWakerService({ service, run })).toBe("none");
+    fs.mkdirSync(path.dirname(wakerUnitPath(home)), { recursive: true });
+    fs.writeFileSync(wakerUnitPath(home), "[Unit]\n");
+    expect(await restartWakerService({ service, run })).toBe("restarted");
+    expect(calls).toEqual([`systemctl --user restart ${WAKER_UNIT}`]);
+  });
+});
+
+describe("the waker runs the host runner beside its poll, the one that adds agents", () => {
+  it.skipIf(process.getuid?.() === 0)("its lease is on the computer's key and names agent_add", async () => {
+    const leases: Array<{ auth: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        if (String(url).endsWith("/api/hub/host-jobs/lease")) {
+          leases.push({ auth: (init.headers as Record<string, string>).Authorization!, body: JSON.parse(String(init.body)) });
+        }
+        return new Response(JSON.stringify({ job: null }), { status: 200 });
+      })
+    );
+    try {
+      const run = await startWakerHostRunner("https://pod.example.test", "computer-key", { manifest: async () => undefined }, () => {});
+      expect(run).toBeTypeOf("function");
+      await run!(true, new AbortController().signal);
+      expect(leases).toHaveLength(1);
+      expect(leases[0]).toMatchObject({ auth: "Bearer computer-key", body: { jobKinds: ["agent_add"] } });
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

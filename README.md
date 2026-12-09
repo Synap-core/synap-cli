@@ -30,7 +30,11 @@ synap init
 
 ## `synap init`
 
-One flow for every machine: find or create a pod, connect this computer (the pod's device flow: a code you approve on any device), connect the agents found here, pair the phone.
+One flow for every machine: find or create a pod, connect this computer (the pod's device flow: a code you approve on any device), connect the agents found here, install the waker service, pair the phone.
+
+The waker (`synap waker`, a launchd login service on a Mac, a systemd user unit on Linux) starts this computer's agents when work is handed to them, and adds the agents you add to this computer in pod admin: after `npm install -g @synap-core/cli && synap init`, nothing else needs a terminal. `--no-waker` skips it. From `npx`, init says the one global install instead (a service cannot run from npx's cache).
+
+`synap update` installs the newest synap globally and restarts the waker service on it.
 
 For the first key, "Connect this computer" is the recommended option; "Advanced: paste an API key" comes last.
 
@@ -62,12 +66,12 @@ Re-connect an agent to an existing pod without running the full init wizard (`sy
 Start a governed process in one step: `synap playbook run "Design to implementation" --subject <entityId> --param goal="..." [--json]`.
 A name resolves through the pod's playbook list (ambiguous or unknown names are refused, candidates listed); `--param` is typed by the playbook's declared params; a required param left out is asked of you by the run, not refused. An agent's run usually comes back as a proposal: that is success, printed with its review link (`synap open proposal <id>`). Same door as MCP `synap_run_playbook`.
 
-### Wake: sessions that message each other
+### Nudge: sessions that message each other
 
-An agent working one of your sessions can message the agent of another (`blocked_on_you`, `handoff`, `done`, `fyi`). A Claude Code terminal is idle between turns, so the CLI wakes it with a Claude Code `asyncRewake` Stop hook:
+An agent working one of your sessions can message the agent of another (`blocked_on_you`, `handoff`, `done`, `fyi`). A Claude Code terminal is idle between turns, so the CLI nudges it with a Claude Code `asyncRewake` Stop hook. With the synap-bridge plugin installed, the bridge nudges a session it is bound to itself: `synap init` adds no hook then, and a hook already in place exits 0 for a session the bridge is bound to.
 
 ```bash
-synap hooks install-wake            # this project's .claude/settings.json (synap init does it when it connects Claude Code)
+synap hooks install-wake            # this project's .claude/settings.json (synap init does it when it connects Claude Code, unless synap-bridge is installed)
 synap hooks install-wake --user     # every project (~/.claude/settings.json)
 synap hooks install-wake --uninstall
 synap session attach <sessionId>    # the session this terminal wakes for

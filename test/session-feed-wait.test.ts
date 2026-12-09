@@ -14,6 +14,9 @@
  *     to the other kinds and says so.
  */
 
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it, expect, vi, afterEach } from "vitest";
 import {
   SessionFeedReadFailure,
@@ -313,6 +316,39 @@ describe("runWakeHook", () => {
     const res = await runWakeHook(SESSION, CFG, { ...opts(freshConversation()), kinds: ["session_message"] });
     expect(res.code).toBe(0);
     expect(res.message).toContain("does not deliver agent messages yet");
+  });
+
+  /** A home whose synap-bridge status file binds conversation `conv` to `bound` (`hooks/lib.ts statusFile`). */
+  function bridgeHome(conv: string, bound: string | null, writtenAt = new Date().toISOString()): string {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "nudge-bridge-"));
+    const dir = path.join(home, ".synap", "bridge", "status");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, `${conv}.json`),
+      JSON.stringify({ v: 1, writtenAt, sessionId: bound, title: bound ? "T" : null, live: null, nextMove: null, waitingOn: null, workUnits: null })
+    );
+    return home;
+  }
+
+  it("synap-bridge bound to this same session: exits 0 at once, no nudge, never reads the pod (W5.7)", async () => {
+    const conv = freshConversation();
+    const fetchMock = sequence([() => json(changed([mail("b-1", "2026-10-23T17:00:00.000Z", "handoff", true)], "2026-10-23T17:00:00.000Z"))]);
+    const res = await runWakeHook(SESSION, CFG, { ...opts(conv), home: bridgeHome(conv, SESSION) });
+    expect(res.code).toBe(0);
+    expect(res.message).toContain("[synap nudge] synap-bridge is bound to this session");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("synap-bridge bound to another session, unbound, or stale: the nudge waits as before", async () => {
+    for (const home of [
+      (c: string) => bridgeHome(c, SENDER),
+      (c: string) => bridgeHome(c, null),
+      (c: string) => bridgeHome(c, SESSION, new Date(Date.now() - 13 * 60 * 60_000).toISOString()),
+    ]) {
+      const conv = freshConversation();
+      sequence([() => json(changed([mail(`n-${conv}`, "2026-10-23T18:00:00.000Z", "handoff", true)], "2026-10-23T18:00:00.000Z"))]);
+      expect((await runWakeHook(SESSION, CFG, { ...opts(conv), home: home(conv) })).code).toBe(2);
+    }
   });
 });
 

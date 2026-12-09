@@ -1,14 +1,16 @@
 /**
  * The host runner, wired for this computer: the pod's host-job doors with the
  * COMPUTER's own key, Docker for services, the per-OS steps for tools. One
- * runner per computer (reconciliation f75fbb48 §3.3): `synap worker` runs it
- * beside the agent's own work, `synap worker --host-only` runs it alone (a
+ * runner per computer (reconciliation f75fbb48 §3.3): `synap waker` runs it
+ * beside its poll (and only its runner adds agents: `agent_add`), `synap
+ * worker` beside the agent's own work, `synap worker --host-only` alone (a
  * server's `synap-host` user), and `synap tools` runs a pass of it at the
- * keyboard. Several workers on one computer share it through a lock file.
+ * keyboard. Several of them on one computer share it through a lock file.
  */
 
 import os from "node:os";
 import path from "node:path";
+import { liveAgentAddContext } from "./agent-add.js";
 import { createDockerRuntime } from "./compose.js";
 import { readHostConfig } from "./config.js";
 import { serveHost, statfsFreeMb, takeHostLock, type RunnerDeps, type ServeOptions } from "./lease.js";
@@ -24,6 +26,12 @@ export interface HostRunnerOptions {
   computerKey: string;
   /** The host config file (`--host-config`); default /etc/synap-host/config.json when present. */
   hostConfig?: string;
+  /**
+   * This runner adds agents from pod admin (`agent_add`): its lease names the
+   * kind, and the job runs here (`agent-add.ts`). The waker's runner only: an
+   * agent is added once per computer, by the process that also wakes it.
+   */
+  addsAgents?: boolean;
   log: (line: string) => void;
   toolContext?: () => RunContext;
   /** The process's device reporter, whose manifest rides each lease (its probe cache is shared with the process's own reports). */
@@ -40,6 +48,7 @@ export function createHostRunner(o: HostRunnerOptions): RunnerDeps {
     log: o.log,
     secrets: [o.computerKey],
     ...(o.toolContext ? { toolContext: o.toolContext } : {}),
+    ...(o.addsAgents ? { agentAdd: liveAgentAddContext(o.podUrl, o.computerKey) } : {}),
   };
 }
 

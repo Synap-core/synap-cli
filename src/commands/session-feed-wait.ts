@@ -25,6 +25,7 @@ import {
   type HubConfig,
 } from "../lib/hub-client.js";
 import { getClaudeSessionId } from "../lib/session-lens.js";
+import { readBridgeStatus } from "../lib/bridge-status.js";
 import { isUuid, requireFullId } from "../lib/id.js";
 import { parseDuration } from "./proposals-await.js";
 import {
@@ -215,8 +216,18 @@ export async function runWakeHook(
     limit?: number;
     pollSeconds?: number;
     retryDelayMs?: number;
+    /** Where the synap-bridge plugin's status files are (`~`, the default). */
+    home?: string;
   }
 ): Promise<{ code: number; message: string }> {
+  // The synap-bridge plugin bound to this same session already re-prompts it on
+  // the same events: a second nudge would prompt the conversation twice (W5.7).
+  if (p.conversationId) {
+    const bridge = readBridgeStatus(p.conversationId, { now: Date.now(), ...(p.home ? { home: p.home } : {}) });
+    if (bridge.status === "fresh" && bridge.file.sessionId === sessionId) {
+      return { code: WAKE_HOOK_EXIT.IDLE, message: "[synap nudge] synap-bridge is bound to this session and prompts it itself: no nudge.\n" };
+    }
+  }
   const file = wakeStatePath(p.conversationId, sessionId);
   const owner = claimWake(file);
   let kinds = p.kinds;
@@ -241,7 +252,7 @@ export async function runWakeHook(
     } catch (e) {
       if (e instanceof SessionMessagesUnsupportedError && kinds.includes(SESSION_MESSAGE_KIND)) {
         kinds = kinds.filter((k) => k !== SESSION_MESSAGE_KIND);
-        note = `[synap wake] ${e.message} Waiting on ${kinds.join(", ") || "nothing"} only.\n`;
+        note = `[synap nudge] ${e.message} Waiting on ${kinds.join(", ") || "nothing"} only.\n`;
         if (kinds.length === 0) return { code: WAKE_HOOK_EXIT.IDLE, message: note };
         continue;
       }
@@ -249,15 +260,15 @@ export async function runWakeHook(
       // would wake it, stop, re-arm and fail again, forever.
       return {
         code: WAKE_HOOK_EXIT.IDLE,
-        message: `${note}[synap wake] not waiting: ${(e as Error).message}\n`,
+        message: `${note}[synap nudge] not waiting: ${(e as Error).message}\n`,
       };
     }
-    if (result.stopped) return { code: WAKE_HOOK_EXIT.IDLE, message: `${note}[synap wake] a newer wait took over.\n` };
-    if (result.events.length === 0) return { code: WAKE_HOOK_EXIT.IDLE, message: `${note}[synap wake] timed out, nothing new.\n` };
+    if (result.stopped) return { code: WAKE_HOOK_EXIT.IDLE, message: `${note}[synap nudge] a newer wait took over.\n` };
+    if (result.events.length === 0) return { code: WAKE_HOOK_EXIT.IDLE, message: `${note}[synap nudge] timed out, nothing new.\n` };
 
     const delivery = takeDelivery(file, { events: result.events, since: result.nextSince });
     if (delivery.events.length === 0) {
-      return { code: WAKE_HOOK_EXIT.IDLE, message: `${note}[synap wake] already delivered by another wait.\n` };
+      return { code: WAKE_HOOK_EXIT.IDLE, message: `${note}[synap nudge] already delivered by another wait.\n` };
     }
     return {
       code: WAKE_HOOK_EXIT.WAKE,
@@ -277,7 +288,7 @@ export async function waitSessionHookCommand(
   if (entrypoint?.startsWith("sdk-")) {
     return finishHook(
       WAKE_HOOK_EXIT.IDLE,
-      `[synap wake] not waiting: a non-interactive run (${entrypoint}) would block on this hook.\n`
+      `[synap nudge] not waiting: a non-interactive run (${entrypoint}) would block on this hook.\n`
     );
   }
   const input = await readHookInput();
@@ -289,25 +300,25 @@ export async function waitSessionHookCommand(
   try {
     kinds = opts.events ? parseEventKinds(opts.events) : [...WAKE_HOOK_DEFAULT_KINDS];
   } catch (e) {
-    return finishHook(WAKE_HOOK_EXIT.IDLE, `[synap wake] ${(e as Error).message}\n`);
+    return finishHook(WAKE_HOOK_EXIT.IDLE, `[synap nudge] ${(e as Error).message}\n`);
   }
   const timeoutMs = parseDuration(opts.timeout, DEFAULT_TIMEOUT_MS);
   const limit = parseLimit(opts.limit);
   if (timeoutMs === null || limit === null) {
-    return finishHook(WAKE_HOOK_EXIT.IDLE, "[synap wake] bad --timeout or --limit.\n");
+    return finishHook(WAKE_HOOK_EXIT.IDLE, "[synap nudge] bad --timeout or --limit.\n");
   }
 
   let cfg: HubConfig;
   try {
     cfg = await resolveHubConfig(opts);
   } catch (e) {
-    return finishHook(WAKE_HOOK_EXIT.IDLE, `[synap wake] no pod: ${(e as Error).message}\n`);
+    return finishHook(WAKE_HOOK_EXIT.IDLE, `[synap nudge] no pod: ${(e as Error).message}\n`);
   }
   const sessionId = sessionIdArg ?? resolveActiveSessionId(cfg.podUrl);
   if (!sessionId || !isUuid(sessionId)) {
     return finishHook(
       WAKE_HOOK_EXIT.IDLE,
-      "[synap wake] no session attached to this terminal (synap session attach <id>), nothing to wait on.\n"
+      "[synap nudge] no session attached to this terminal (synap session attach <id>), nothing to wait on.\n"
     );
   }
   const { code, message } = await runWakeHook(sessionId, cfg, {

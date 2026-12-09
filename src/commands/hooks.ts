@@ -1,7 +1,7 @@
 /**
  * `synap hooks install-wake` — put the wake hook in a Claude Code settings
  * file (or take it out with `--uninstall`). The merge and the contract live in
- * `lib/wake-hook-settings.ts`; `synap init` calls {@link installWakeHookForProject}.
+ * `lib/wake-hook-settings.ts`; `synap init` calls {@link nudgeStepForInit}.
  */
 
 import fs from "node:fs";
@@ -15,6 +15,7 @@ import {
   wakeHookSettingsPath,
   type WakeHookChange,
 } from "../lib/wake-hook-settings.js";
+import { bridgePluginInstalled } from "../lib/bridge-status.js";
 
 export interface InstallWakeOpts {
   uninstall?: boolean;
@@ -23,12 +24,13 @@ export interface InstallWakeOpts {
   json?: boolean;
 }
 
+/** The hook's name for a person is "nudge" (W5.7): "wake" is the waker's (it starts agents). */
 const SAID: Record<WakeHookChange, string> = {
-  added: "Wake hook added",
-  updated: "Wake hook updated",
-  unchanged: "Wake hook already in place",
-  removed: "Wake hook removed",
-  absent: "No wake hook to remove",
+  added: "Nudge hook added",
+  updated: "Nudge hook updated",
+  unchanged: "Nudge hook already in place",
+  removed: "Nudge hook removed",
+  absent: "No nudge hook to remove",
 };
 
 export function installWakeCommand(opts: InstallWakeOpts): void {
@@ -49,7 +51,7 @@ export function installWakeCommand(opts: InstallWakeOpts): void {
   log.success(`${SAID[change]}: ${file}`);
   if (!opts.uninstall) {
     log.dim(`Stop → ${WAKE_HOOK_COMMAND} (asyncRewake)`);
-    log.dim("A Claude Code terminal attached to a session (synap session attach <id>) now wakes when another");
+    log.dim("A Claude Code terminal attached to a session (synap session attach <id>) now gets a nudge when another");
     log.dim("session's agent hands it work or is blocked on it, or when you answer in the session's room.");
     log.dim(`Undo: ${chalk.cyan("synap hooks install-wake --uninstall" + (opts.user ? " --user" : ""))}`);
   }
@@ -65,17 +67,32 @@ export function installWakeHookForProject(dir = process.cwd()): void {
   const here = path.resolve(dir);
   const isProject = fs.existsSync(path.join(here, ".git")) || fs.existsSync(path.join(here, ".claude"));
   if (here === path.resolve(os.homedir()) || !isProject) {
-    log.dim(`To let another session wake Claude Code here, run in your project: ${chalk.cyan("synap hooks install-wake")}`);
+    log.dim(`To let another session nudge Claude Code here, run in your project: ${chalk.cyan("synap hooks install-wake")}`);
     return;
   }
   try {
     const file = wakeHookSettingsPath({ dir: here });
     const change = applyWakeHook(file);
     if (change === "added" || change === "updated") {
-      log.success(`Claude Code wake hook ${change}: ${file}`);
+      log.success(`Claude Code nudge hook ${change}: ${file}`);
       log.dim(`Undo: ${chalk.cyan("synap hooks install-wake --uninstall")}`);
     }
   } catch (e) {
-    log.warn(`Wake hook not installed: ${(e as Error).message}`);
+    log.warn(`Nudge hook not installed: ${(e as Error).message}`);
   }
+}
+
+/**
+ * `synap init`'s nudge step for Claude Code: the hook above, unless the
+ * synap-bridge plugin is installed. The bridge re-prompts a bound session on
+ * the same events, so both would nudge the conversation twice (W5.7); with
+ * the bridge, the hook is not added. Answers which way it went.
+ */
+export function nudgeStepForInit(dir = process.cwd(), home = os.homedir()): "bridge" | "hook" {
+  if (bridgePluginInstalled(home)) {
+    log.dim("synap-bridge is installed for Claude Code: it nudges your sessions itself, so no nudge hook is added.");
+    return "bridge";
+  }
+  installWakeHookForProject(dir);
+  return "hook";
 }
