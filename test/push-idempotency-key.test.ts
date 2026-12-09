@@ -35,7 +35,16 @@ beforeEach(() => {
   vi.stubGlobal("fetch", async (input: string | URL, init: RequestInit = {}) => {
     const headers = new Headers(init.headers);
     sent.push({ url: String(input), key: headers.get("Idempotency-Key") });
-    return new Response(JSON.stringify({ id: "e1", status: "created" }), {
+    // The smart-capture structurer proposes one entity per text it is given.
+    const body = String(input).endsWith("/capture/structure")
+      ? {
+          proposals: [
+            { profileSlug: "note", title: JSON.parse(String(init.body)).text },
+          ],
+          relations: [],
+        }
+      : { id: "e1", status: "created" };
+    return new Response(JSON.stringify(body), {
       status: 200,
       headers: { "content-type": "application/json" },
     });
@@ -85,5 +94,20 @@ describe("synap capture (typed)", () => {
     await captureKnowledge({ ...opts, workspace: undefined, podWide: true } as never);
     const post = writes().find((s) => s.url === `${POD}/api/hub/knowledge`);
     expect(post?.key).toMatch(/^synap-cli:capture-global:[0-9a-f]{40}$/);
+  });
+});
+
+describe("synap capture (smart)", () => {
+  const opts = { workspace: "ws-1", json: true, yes: true };
+
+  it("executes the accepted capture with an Idempotency-Key, the same for the same capture", async () => {
+    await captureKnowledge({ ...opts, text: "Call Alice about the lease" } as never);
+    await captureKnowledge({ ...opts, text: "Call Alice about the lease" } as never);
+    await captureKnowledge({ ...opts, text: "Renew the domain" } as never);
+    const executes = writes().filter((s) => s.url === `${POD}/api/hub/capture/execute`);
+    expect(executes).toHaveLength(3);
+    expect(executes[0]!.key).toMatch(/^synap-cli:capture-execute:[0-9a-f]{40}$/);
+    expect(executes[1]!.key).toBe(executes[0]!.key);
+    expect(executes[2]!.key).not.toBe(executes[0]!.key);
   });
 });
