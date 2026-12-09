@@ -645,7 +645,6 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
           const env = "error" in approved ? tctx.env : await envWithPrerequisites(approved, tctx);
           // A read runs confined or is refused (recipe-run.ts); a write runs as it always did.
           const confinement = isReadJob(job) ? await (deps.readConfinement ?? thisComputerReadConfinement)() : undefined;
-          readConfinement = confinement?.kind;
           try {
             const r = await runRecipe(job, {
               hub: deps.hub,
@@ -664,6 +663,7 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
             });
             steps.push(...r.steps);
             verbFiles = r.files;
+            readConfinement = r.readConfinement;
             // A READ recipe's answer is what it printed (Libraries P3: the pod
             // waits up to 10 s for it and hands it to the agent that asked).
             // A WRITE recipe that prints a JSON answer sends it too (a library's
@@ -674,10 +674,10 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
             if (answer) contractOutput = answer;
             deps.log(`job ${job.id}: ${r.message}`);
           } catch (err) {
-            const partial = err as Error & { steps?: FinishStep[]; files?: HostJobFile[] };
+            const partial = err as Error & { steps?: FinishStep[]; files?: HostJobFile[]; readConfinement?: ReadConfinement };
             if (partial.steps) steps.push(...partial.steps);
-            // Refused for want of a sandbox that starts: nothing confined it.
-            if (partial.steps?.some((s) => s.name === "confine" && !s.ok)) readConfinement = "none";
+            // What confined it, or `none` when it was refused for want of a sandbox that holds.
+            readConfinement = partial.readConfinement;
             if (partial.files) verbFiles = partial.files;
             if (err instanceof LeaseGone || err instanceof StepFailure) throw err;
             if (err instanceof HostLeaseLostError) {

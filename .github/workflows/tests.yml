@@ -18,6 +18,30 @@ permissions:
   contents: read
 
 jobs:
+  # The read-only recipe sandbox on macOS (sandbox-exec, src/lib/host/confine.ts):
+  # its real-sandbox tests run here for real; SYNAP_REQUIRE_SANDBOX=1 makes them
+  # FAIL, not skip, when the sandbox does not hold. The Linux half runs in `test`.
+  confine-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: synap-cli
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22.18.0"
+
+      - name: Install dependencies
+        working-directory: synap-cli
+        run: npm install --no-audit --no-fund
+
+      - name: Test the read-only recipe sandbox (sandbox-exec)
+        working-directory: synap-cli
+        env:
+          SYNAP_REQUIRE_SANDBOX: "1"
+        run: npx vitest run test/host-confine-read.test.ts test/host-recipe-run.test.ts
+
   test:
     runs-on: ubuntu-latest
     steps:

@@ -25,7 +25,7 @@ import path from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { writeSecretFileNoFollow } from "../atomic-file.js";
-import { confineArgv, confinedEnv, trySandbox, type ConfinementProbe, type ConfineSpec } from "./confine.js";
+import { confineArgv, confinedEnv, confineSpecFor, trySandbox, type ConfinementProbe, type ConfineSpec, type ReadConfinement, type Sandbox } from "./confine.js";
 import { renderRecipe, findRecipe, type Recipe } from "./recipe.js";
 import { fillPlaceholders, redactSecrets, type PlaceholderValues } from "./tool.js";
 import { onPath, runProcess, toolsHome } from "./tool-run.js";
@@ -131,6 +131,8 @@ export interface RecipeRunResult {
    * is what it prints (a `library-search` recipe prints its rows).
    */
   stdout: string;
+  /** A READ job only: the sandbox each of its steps ran in. */
+  readConfinement?: ReadConfinement;
 }
 
 const sha256 = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
@@ -157,12 +159,15 @@ export async function runRecipe(job: LeasedHostJob, deps: RecipeRunDeps): Promis
   const run = deps.run ?? runProcess;
   const fetchImpl = deps.fetchImpl ?? fetch;
   const say = deps.log ?? (() => {});
+  /** A READ job's confinement, said in its finish whatever happens: `none` once it is refused for want of one. */
+  let readConfinement: ReadConfinement | undefined;
   const fail = (name: string, detail: string): never => {
     let masked = redactSecrets(detail);
     for (const secret of deps.secrets ?? []) if (secret) masked = masked.split(secret).join("[redacted]");
     steps.push({ name, ok: false, detail: masked.slice(0, 1000) });
     const e = new RecipeFailure(detail);
     (e as RecipeFailure & { steps: FinishStep[] }).steps = steps;
+    if (readConfinement) (e as RecipeFailure & { readConfinement: ReadConfinement }).readConfinement = readConfinement;
     throw e;
   };
 
@@ -174,6 +179,7 @@ export async function runRecipe(job: LeasedHostJob, deps: RecipeRunDeps): Promis
   const read = isReadJob(job);
   const sandbox = read ? deps.confinement : undefined;
   if (read && (!sandbox || sandbox.kind === "none")) {
+    readConfinement = "none";
     return fail(
       "confine",
       `refused: ${recipe.name} is a read-only recipe, which runs only inside a sandbox, and this computer has none` +
@@ -188,13 +194,17 @@ export async function runRecipe(job: LeasedHostJob, deps: RecipeRunDeps): Promis
     const values: Record<string, unknown> = { ...job.parameters };
 
     // The sandbox must START for this very folder, or the job is refused (never run unconfined).
-    let confined: { kind: "sandbox-exec" | "bwrap"; spec: ConfineSpec } | undefined;
+    let confined: { sandbox: Sandbox; spec: ConfineSpec } | undefined;
     if (read && sandbox && sandbox.kind !== "none") {
-      const spec: ConfineSpec = { jobDir: fs.realpathSync(dir) };
-      const t = await trySandbox(sandbox.kind, spec, run, deps.env);
-      if (!t.ok) fail("confine", `refused: the ${sandbox.kind} sandbox did not start for this job, so ${recipe.name} was not run: ${t.detail}`);
-      confined = { kind: sandbox.kind, spec };
-      say(`read-only: each step runs under ${sandbox.kind} (no network, writes only in ${spec.jobDir})`);
+      const spec = confineSpecFor(fs.realpathSync(dir));
+      const t = await trySandbox(sandbox, spec, run, deps.env);
+      if (!t.ok) {
+        readConfinement = "none";
+        fail("confine", `refused: the ${sandbox.kind} sandbox did not hold for this job, so ${recipe.name} was not run: ${t.detail}`);
+      }
+      confined = { sandbox, spec };
+      readConfinement = sandbox.kind;
+      say(`read-only: each step runs under ${sandbox.program} (no network, writes only in ${spec.jobDir})`);
     }
 
     // Inputs: each file param becomes the local copy of the file the lease signed.
@@ -278,10 +288,12 @@ export async function runRecipe(job: LeasedHostJob, deps: RecipeRunDeps): Promis
       const name = `${i + 1}. ${path.basename(program)}`;
       say(`${name} ${st.args.length} argument(s)`);
       const s0 = Date.now();
-      const argv = confined ? confineArgv(confined.kind, [program, ...st.args], confined.spec) : [program, ...st.args];
+      const argv = confined ? confineArgv(confined.sandbox, [program, ...st.args], confined.spec) : [program, ...st.args];
       const stepEnv = { ...deps.env, [JOB_DIR_ENV]: dir };
       const r = await run(argv, {
         env: confined ? confinedEnv(stepEnv, confined.spec) : stepEnv,
+        // A confined step and everything it started end together (a timeout, a stop, its own end).
+        ...(confined ? { ownGroup: true } : {}),
         cwd: dir,
         timeoutMs: deps.stepTimeoutMs ?? RECIPE_STEP_TIMEOUT_MS,
         signal: deps.signal,
@@ -299,21 +311,40 @@ export async function runRecipe(job: LeasedHostJob, deps: RecipeRunDeps): Promis
     const files: HostJobFile[] = [];
     for (const o of outputs) {
       deps.assertGoing?.();
-      if (!fs.existsSync(o.at)) {
-        files.push({ param: o.param, name: o.name, error: "the recipe did not write this file" });
+      // Opened never through a link, and checked on what was opened: only a file the recipe
+      // wrote itself goes out, never a link to (or a second name of) a file elsewhere on this computer.
+      let fd: number;
+      try {
+        fd = fs.openSync(o.at, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        files.push({
+          param: o.param,
+          name: o.name,
+          error: code === "ENOENT" ? "the recipe did not write this file" : "not sent: the recipe's output is not a plain file of its own (a link or a second name of another file)",
+        });
         continue;
       }
-      const size = fs.statSync(o.at).size;
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || st.nlink !== 1) {
+        fs.closeSync(fd);
+        files.push({ param: o.param, name: o.name, error: "not sent: the recipe's output is not a plain file of its own (a link or a second name of another file)" });
+        continue;
+      }
+      const size = st.size;
       if (size === 0) {
+        fs.closeSync(fd);
         files.push({ param: o.param, name: o.name, error: "the recipe wrote an empty file" });
         continue;
       }
+      let stream: fs.ReadStream | undefined;
       try {
         const ticket = await deps.hub.upload(job, { filename: o.name, mimeType: mimeOf(o.name), size });
+        stream = fs.createReadStream("", { fd });
         const put = await fetchImpl(ticket.uploadUrl, {
           method: "PUT",
           headers: { ...ticket.headers, "Content-Length": String(size) },
-          body: Readable.toWeb(fs.createReadStream(o.at)) as unknown as BodyInit,
+          body: Readable.toWeb(stream) as unknown as BodyInit,
           // Node's fetch streams a body only half-duplex.
           ...({ duplex: "half" } as Record<string, unknown>),
           signal: deps.signal,
@@ -324,6 +355,10 @@ export async function runRecipe(job: LeasedHostJob, deps: RecipeRunDeps): Promis
         // A lost lease stops everything; any other upload failure is said on the file.
         if ((err as Error).name === "HostLeaseLostError") throw err;
         files.push({ param: o.param, name: o.name, error: `not uploaded: ${(err as Error).message}`.slice(0, 500) });
+      } finally {
+        // The descriptor is closed whatever happened (a stream closes its own; destroying an ended one is a no-op).
+        if (stream) stream.destroy();
+        else fs.closeSync(fd);
       }
     }
     const sent = files.filter((f) => f.uploadToken).length;
@@ -332,6 +367,7 @@ export async function runRecipe(job: LeasedHostJob, deps: RecipeRunDeps): Promis
       const e = new RecipeFailure("no output reached the pod");
       (e as RecipeFailure & { steps: FinishStep[]; files: HostJobFile[] }).steps = steps;
       (e as RecipeFailure & { files: HostJobFile[] }).files = files;
+      if (readConfinement) (e as RecipeFailure & { readConfinement: ReadConfinement }).readConfinement = readConfinement;
       throw e;
     }
     // The computer's own secrets are masked by value. Not the credential-shape
@@ -340,7 +376,7 @@ export async function runRecipe(job: LeasedHostJob, deps: RecipeRunDeps): Promis
     // "Secret: …"), and a read recipe prints data, not its environment.
     let stdout = lastStdout;
     for (const secret of deps.secrets ?? []) if (secret) stdout = stdout.split(secret).join("[redacted]");
-    return { steps, files, message: `${recipe.name}: ${rendered.length} step(s), ${sent} file(s) returned`, stdout };
+    return { steps, files, message: `${recipe.name}: ${rendered.length} step(s), ${sent} file(s) returned`, stdout, ...(readConfinement ? { readConfinement } : {}) };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
