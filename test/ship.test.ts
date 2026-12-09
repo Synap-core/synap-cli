@@ -73,6 +73,10 @@ interface World {
   sessionUnreadable?: boolean;
   /** The url `gh pr create` prints (default: backend#1700). */
   prUrl?: string;
+  /** package.json at HEAD (null: none); default: one with a preflight script. */
+  pkg?: string | null;
+  /** What `pnpm preflight` answers (default: green). */
+  preflight?: RunResult;
 }
 
 function makeWorld(over: Partial<World> = {}): World {
@@ -137,6 +141,10 @@ function harness(w: World) {
     if (s === "remote get-url origin") return ok("git@github.com:Synap-core/backend.git");
     if (s === "remote get-url --push origin") return ok(w.pushUrl ?? "git@github.com:Synap-core/backend.git");
     if (a[0] === "cat-file") return ok();
+    if (s === "show HEAD:package.json") {
+      if (w.pkg === null) return { code: 128, stdout: "", stderr: "fatal: path 'package.json' does not exist in 'HEAD'" };
+      return ok(w.pkg ?? JSON.stringify({ scripts: { preflight: "node scripts/preflight.mjs" } }));
+    }
     if (a[0] === "rebase") {
       sha = SHA2;
       return ok();
@@ -175,6 +183,7 @@ function harness(w: World) {
   const deps: ShipDeps = {
     run: async (cmd, args) => {
       calls.push(`${cmd} ${args.join(" ")}`);
+      if (cmd === "pnpm") return w.preflight ?? ok("preflight: tier 0 ok, tier 1 ok");
       return cmd === "git" ? git(args) : cmd === "gh" ? gh(args) : ssh(args);
     },
     pod: {
@@ -304,6 +313,7 @@ describe("synap ship runs its steps in order", () => {
     const c = r.calls;
     const order = [
       idx(c, /^git fetch -q origin main$/),
+      idx(c, /^pnpm --dir \/x preflight$/),
       idx(c, /^git push -q origin refs\/heads\/feat\/ship-it:refs\/heads\/feat\/ship-it$/),
       idx(c, /^ssh .*gate\.sh/),
       idx(c, /^gh pr create/),
@@ -728,5 +738,40 @@ describe("synap ship: the second review round (#139 review)", () => {
     expect(second.code).toBe(SHIP_EXIT.REFUSED);
     expect(second.out).toMatch(/#1700 \(recorded on the session\)/);
     expect(second.writes).toEqual([]);
+  });
+});
+
+describe("synap ship runs pnpm preflight before it pushes (rule github-ci, Do 6)", () => {
+  it("a red preflight refuses the push with the end of its output: no push, no gate, no PR", async () => {
+    const r = await ship(makeWorld({ preflight: { code: 1, stdout: "tier 0: ok\ntier 1: prettier: 2 files differ\n  packages/api/src/x.ts", stderr: "" } }));
+    expect(r.code).toBe(SHIP_EXIT.REFUSED);
+    expect(r.out).toMatch(/refused: pnpm preflight is red \(exit 1\)/);
+    expect(r.out).toMatch(/\| tier 1: prettier: 2 files differ/);
+    expect(r.writes).toEqual([]);
+  });
+
+  it("a repo with no preflight script runs none, and says so", async () => {
+    const r = await ship(makeWorld({ pkg: JSON.stringify({ scripts: { test: "vitest run" } }) }));
+    expect(r.code).toBe(SHIP_EXIT.OK);
+    expect(r.calls.some((c) => c.startsWith("pnpm"))).toBe(false);
+    expect(r.out).toMatch(/no preflight script in backend: none to run/);
+    const none = await ship(makeWorld({ pkg: null }));
+    expect(none.code).toBe(SHIP_EXIT.OK);
+    expect(none.calls.some((c) => c.startsWith("pnpm"))).toBe(false);
+  });
+
+  it("a package.json that is not JSON stops: it cannot tell, so it does not push", async () => {
+    const r = await ship(makeWorld({ pkg: "{ nope" }));
+    expect(r.code).toBe(SHIP_EXIT.PROBLEM);
+    expect(r.out).toMatch(/package\.json at HEAD is not JSON/);
+    expect(r.writes).toEqual([]);
+  });
+
+  it("no push, no preflight; --dry-run prints it and runs nothing", async () => {
+    const r = await ship(makeWorld({ remoteSha: SHA }));
+    expect(r.calls.some((c) => c.startsWith("pnpm"))).toBe(false);
+    const dry = await ship(makeWorld(), { dryRun: true });
+    expect(dry.calls.some((c) => c.startsWith("pnpm"))).toBe(false);
+    expect(dry.out).toMatch(/ship push: would run pnpm --dir \/x preflight before the push/);
   });
 });

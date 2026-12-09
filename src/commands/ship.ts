@@ -8,7 +8,9 @@
  *               <old base tip>` and retarget the PR to main
  *   3. push     the branch, once, never to main (the devbox fetches the sha
  *               it gates from GitHub, so the branch goes up before the gate;
- *               a branch with no PR starts no CI)
+ *               a branch with no PR starts no CI), after `pnpm preflight`
+ *               when the repo has that script (rule github-ci, Do 6: the
+ *               pre-push hook runs it only for a PR already open and ready)
  *   4. gate     the exact sha on the devbox, the smallest standard gate for
  *               what the diff touches, NEG_REF when given; joins a job already
  *               there for that sha; waits for its verdict; INFRA is not red
@@ -78,7 +80,7 @@ export interface RunResult {
 }
 
 export interface ShipDeps {
-  run(cmd: "git" | "gh" | "ssh", args: string[], timeoutMs?: number): Promise<RunResult>;
+  run(cmd: "git" | "gh" | "ssh" | "pnpm", args: string[], timeoutMs?: number): Promise<RunResult>;
   pod: {
     getSession(id: string): Promise<Record<string, unknown>>;
     patchSession(id: string, body: Record<string, unknown>): Promise<Record<string, unknown>>;
@@ -178,6 +180,8 @@ interface State {
   trailered: boolean;
   /** The sha shipped: HEAD, then HEAD after a base follow. */
   sha: string;
+  /** The repo's top-level folder (where `pnpm preflight` runs). */
+  top: string;
   /** The branch's open PR when ship started. */
   pr: OpenPr | null;
   /** origin's branch tip ("" when origin has no such branch). */
@@ -288,9 +292,11 @@ async function refuse(c: Ctx): Promise<State | number> {
   const { o, d, say, git, ghJson } = c;
   const forbidden = forbiddenAsk(o, d.env);
   if (forbidden) throw new Stop(SHIP_EXIT.REFUSED, `refused: ${forbidden}`);
-  if ((await d.run("git", ["rev-parse", "--show-toplevel"])).code !== 0) {
+  const topR = await d.run("git", ["rev-parse", "--show-toplevel"]);
+  if (topR.code !== 0) {
     throw new Stop(SHIP_EXIT.REFUSED, "refused: not inside a git repository");
   }
+  const top = topR.stdout.trim();
   const remote = (await d.run("git", ["config", "--get", "remote.origin.url"])).stdout.trim();
   const repo = repoFromRemote(remote);
   if (!repo) throw new Stop(SHIP_EXIT.REFUSED, `refused: origin ${redactUrl(remote) || "(none)"} is not a Synap-core repo ship knows`);
@@ -379,6 +385,7 @@ async function refuse(c: Ctx): Promise<State | number> {
     repo,
     slug,
     branch,
+    top,
     session,
     trailered,
     sha,
@@ -510,6 +517,7 @@ async function push(c: Ctx, s: State): Promise<void> {
     if (s.followed && s.remoteInPre) lease = remoteSha;
     else throw new Stop(SHIP_EXIT.REFUSED, `refused: origin/${branch} (${remoteSha.slice(0, 8)}) is not in HEAD's history: never --force; merge it in, or use a new branch`);
   }
+  await preflight(c, s);
   if (pr && !pr.isDraft) say("push", `PR #${pr.number} is ready: this push starts its CI (push a finished slice once)`);
   const args = ["push", "-q", ...(lease ? [`--force-with-lease=refs/heads/${branch}:${lease}`] : []), "origin", `refs/heads/${branch}:refs/heads/${branch}`];
   if (dry) would("push", `run git ${args.join(" ")}`);
@@ -519,6 +527,42 @@ async function push(c: Ctx, s: State): Promise<void> {
     s.pushedNow = true;
     say("push", `pushed ${branch}@${sha.slice(0, 8)}${lease ? ` (the base follow rewrote it; lease on ${lease.slice(0, 8)})` : ""}`);
   }
+}
+
+/**
+ * Rule github-ci (Do 6): `pnpm preflight` before every push, in a repo whose
+ * package.json at HEAD has that script (backend, relay-app). Tiers 0 and 1,
+ * under a minute, on the Mac. The tree is clean (refuse), so it checks HEAD.
+ * A red refuses the push with the end of its output.
+ */
+async function preflight(c: Ctx, s: State): Promise<void> {
+  const { d, dry, say, would } = c;
+  const pkg = await d.run("git", ["show", "HEAD:package.json"]);
+  let scripts: Record<string, unknown> | undefined;
+  if (pkg.code === 0) {
+    try {
+      scripts = (JSON.parse(pkg.stdout) as { scripts?: Record<string, unknown> } | null)?.scripts;
+    } catch {
+      throw new Stop(SHIP_EXIT.PROBLEM, "package.json at HEAD is not JSON: cannot tell whether this repo has a preflight (fix it, commit, ship again)");
+    }
+  }
+  if (typeof scripts?.preflight !== "string") {
+    say("push", `no preflight script in ${s.repo.name}: none to run`);
+    return;
+  }
+  const args = ["--dir", s.top, "preflight"];
+  if (dry) {
+    would("push", `run pnpm ${args.join(" ")} before the push`);
+    return;
+  }
+  const r = await d.run("pnpm", args, 300_000);
+  if (r.code !== 0) {
+    if (/ENOENT/.test(r.stderr) && !r.stdout) throw new Stop(SHIP_EXIT.PROBLEM, `could not run pnpm preflight: ${firstLine(r.stderr)}`);
+    const tail = redactUrl(`${r.stdout}\n${r.stderr}`).split("\n").map((l) => l.trimEnd()).filter(Boolean).slice(-20);
+    for (const l of tail) d.out(`    | ${l}`);
+    throw new Stop(SHIP_EXIT.REFUSED, `refused: pnpm preflight is red (exit ${r.code}): fix it, commit, ship again (nothing was pushed)`);
+  }
+  say("push", "pnpm preflight green");
 }
 
 // ── 4. gate ──────────────────────────────────────────────────────────────

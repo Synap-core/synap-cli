@@ -275,7 +275,7 @@ program
 
 program
   .command("ship")
-  .description("Ship this branch: refuse a wrong tree, follow a merged base, push once, gate the sha on the devbox, open the PR, mark it ready on green, record it and hold the session")
+  .description("Ship this branch: refuse a wrong tree, follow a merged base, run pnpm preflight, push once, gate the sha on the devbox, open the PR, mark it ready on green, record it and hold the session")
   .option("--session <id>", "The pod session (default: HEAD's Pod-Session trailer, else the bound session)")
   .option("--dry-run", "Read everything, write nothing: print each step it would take")
   .option("--base <branch>", "The branch this one is stacked on (default: the open PR's base)")
