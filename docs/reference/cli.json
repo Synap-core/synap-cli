@@ -2033,7 +2033,7 @@
               {
                 "flags": "--default-apps",
                 "long": "--default-apps",
-                "description": "Record the suggested apps: Claude, the Synap browser, Mail, and Gmail windows of the default browser",
+                "description": "Kept for scripts: the suggested apps (Claude, the Synap browser, Mail, Gmail windows of the default browser) are already the recorder's default",
                 "takesValue": "none"
               }
             ],
