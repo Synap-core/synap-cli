@@ -90,6 +90,7 @@ import { openUrl as podOpenUrl } from "@synap-core/hub-rest-client";
 import { podAdminOrigin } from "../lib/safe-open.js";
 import {
   BodyTooLargeError,
+  CORPUS_BODY_MAX_BYTES,
   POD_BODY_MAX_BYTES,
   assertBodyFits,
   formatBytes,
@@ -1243,7 +1244,10 @@ async function processStoreFirstFiles(
         return { ...base, status: "proposed", entities: 0, ...(reviewUrl ? { reviewUrl } : {}) };
       }
       case "running":
-        if (!opts.json) log.info(`  ${r.label}: still being stored by job ${r.jobId} on the pod — nothing is lost`);
+        if (!opts.json) {
+          log.info(`  ${r.label}: still being stored by job ${r.jobId} on the pod — nothing is lost`);
+          if (r.note) log.dim(`    ${r.note}`);
+        }
         return { ...base, status: "queued", jobId: r.jobId };
       case "unavailable":
         if (!opts.json) log.warn(`  ${r.label}: skipped — ${r.reason}`);
@@ -1628,13 +1632,14 @@ async function processCorpusImport(
     items: mappedItems.map((i) => ({ path: i.path, content: i.content })),
     ...(workspaceId ? { workspaceId } : {}),
   };
-  // The whole corpus is ONE request: over the pod's cap it is a 413 after the
+  // The whole corpus is ONE request: over the door's cap it is a 413 after the
   // upload. Refuse it here, before any byte is sent (the caller reports it).
   assertBodyFits(
     "/import/enqueue-corpus",
     enqueueBody,
     `Nothing was imported. The ${itemCount} text files travel as one request: ` +
-      `import the folder in parts (e.g. one sub-folder per run) so each part stays under the cap.`
+      `import the folder in parts (e.g. one sub-folder per run) so each part stays under the cap.`,
+    CORPUS_BODY_MAX_BYTES
   );
 
   const enqueueRes = (await hubPost(

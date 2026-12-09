@@ -163,6 +163,9 @@ export async function pollUnitsJob(
 
 // ─── whole files as entities (`synap import`) ────────────────────────────────
 
+const DOOR_UNAVAILABLE =
+  "this pod has no store-first upload door (POST /import/unit-uploads), needed for files over the 10 MB request cap: update the pod, then import this file again";
+
 /** A file on disk to store as ONE entity holding it. */
 export interface StoreFirstFile {
   /** Shown to the person and used as the result key. */
@@ -182,8 +185,12 @@ export type StoreFirstFileResult =
   | { label: string; status: "failed"; error: string }
   /** Not sent: the pod has no store-first door. */
   | { label: string; status: "unavailable"; reason: string }
-  /** Sent; the job was still running when this command stopped waiting. */
-  | { label: string; status: "running"; jobId: string };
+  /**
+   * Sent; the job was still running when this command stopped waiting, or
+   * this command could no longer read it (`note` says which). Either way the
+   * pod keeps storing the file.
+   */
+  | { label: string; status: "running"; jobId: string; note?: string };
 
 /**
  * The unit key of a file: stable for the same path, size and modification time,
@@ -219,12 +226,14 @@ export async function storeFilesFirst(
       );
     } catch (e) {
       if (e instanceof BulkDoorUnavailable) {
-        const reason =
-          "this pod has no store-first upload door (POST /import/unit-uploads), needed for files over the 10 MB request cap: update the pod, then import this file again";
+        // Files already uploaded by an earlier batch still go in the job below;
+        // only the ones never uploaded are reported unavailable.
         for (const f of files) {
-          if (!results.has(f.key)) results.set(f.key, { label: f.label, status: "unavailable", reason });
+          if (!results.has(f.key) && !tokens.has(f.key)) {
+            results.set(f.key, { label: f.label, status: "unavailable", reason: DOOR_UNAVAILABLE });
+          }
         }
-        return files.map((f) => results.get(f.key)!);
+        break;
       }
       for (const f of batch) results.set(f.key, { label: f.label, status: "failed", error: (e as Error).message });
       continue;
@@ -266,17 +275,36 @@ export async function storeFilesFirst(
     ).jobId;
     if (!jobId) throw new Error("enqueue-units returned no job id");
   } catch (e) {
-    for (const f of sent) results.set(f.key, { label: f.label, status: "failed", error: (e as Error).message });
+    for (const f of sent) {
+      results.set(
+        f.key,
+        e instanceof BulkDoorUnavailable
+          ? { label: f.label, status: "unavailable", reason: DOOR_UNAVAILABLE }
+          : { label: f.label, status: "failed", error: (e as Error).message }
+      );
+    }
     return files.map((f) => results.get(f.key)!);
   }
 
   if (!opts.json) {
     log.dim(`  queued ${sent.length} file(s) as store-first job ${jobId} (it runs on the pod)`);
   }
-  const { status, timedOut } = await pollUnitsJob(jobId, cfg, {
-    intervalMs: opts.pollIntervalMs,
-    maxWaitMs: opts.maxWaitMs,
-  });
+  let polled: { status: UnitsJobStatus; timedOut: boolean };
+  try {
+    polled = await pollUnitsJob(jobId, cfg, {
+      intervalMs: opts.pollIntervalMs,
+      maxWaitMs: opts.maxWaitMs,
+    });
+  } catch (e) {
+    // The job is queued on the pod and keeps storing these files: a failed
+    // READ of it is not a failed import. Say so, never "failed".
+    const note =
+      `could not read job ${jobId} (${(e as Error).message}); the pod keeps storing the file. ` +
+      `It appears as a file entity when the job ends; re-running the same import lands on the same entity.`;
+    for (const f of sent) results.set(f.key, { label: f.label, status: "running", jobId, note });
+    return files.map((f) => results.get(f.key)!);
+  }
+  const { status, timedOut } = polled;
   for (const f of sent) {
     if (timedOut) {
       results.set(f.key, { label: f.label, status: "running", jobId });

@@ -37,6 +37,11 @@ const h = vi.hoisted(() => {
     enqueued: [] as Array<Record<string, unknown>>,
     corpusResponse: {} as Record<string, unknown>,
     analyze413: false,
+    /** Mint calls answered before the door answers 404 (Infinity = never). */
+    mintOkCalls: Infinity,
+    mintCalls: 0,
+    /** The units-job read throws (a network blip). */
+    unitsPollThrows: false,
   };
   return {
     HubError,
@@ -50,6 +55,9 @@ const h = vi.hoisted(() => {
         return { operations: [], summary: "nothing" };
       }
       if (path === "/import/unit-uploads") {
+        if (state.mintCalls++ >= state.mintOkCalls) {
+          throw new HubError("Hub POST /import/unit-uploads failed (404)", 404);
+        }
         return {
           uploads: body.files.map((_: unknown, i: number) => ({
             uploadUrl: `https://storage.test/put/${i}`,
@@ -68,6 +76,7 @@ const h = vi.hoisted(() => {
     }),
     hubGet: vi.fn(async (path: string) => {
       if (path.startsWith("/import/units-job/")) {
+        if (state.unitsPollThrows) throw new Error("fetch failed");
         const results: Record<string, unknown> = {};
         state.enqueued.forEach((u, i) => {
           results[u.key as string] = { status: "stored", entityId: `ent-${i}`, audio: true, audioSkippedReason: null };
@@ -105,6 +114,7 @@ vi.mock("../src/lib/approval-poll.js", () => ({
   }),
 }));
 
+import { storeFilesFirst } from "../src/lib/store-first-units.js";
 import {
   binaryLane,
   corpusPollLines,
@@ -129,6 +139,9 @@ beforeEach(() => {
   h.hubGet.mockClear();
   h.state.enqueued = [];
   h.state.analyze413 = false;
+  h.state.mintOkCalls = Infinity;
+  h.state.mintCalls = 0;
+  h.state.unitsPollThrows = false;
   h.state.corpusResponse = {
     queued: true,
     jobId: "3f2504e0-4f89-11d3-9a0c-0305e82c3301",
@@ -270,17 +283,60 @@ describe("a file that cannot be sent is skipped with its reason; the rest goes o
   });
 });
 
+describe("the store-first job keeps running on the pod", () => {
+  it("a failed READ of the job is not a failed import: queued with its job id, exit 0", async () => {
+    h.state.unitsPollThrows = true;
+    const pdf = file("scan.pdf", 8 * MB);
+    const out = await run([pdf]);
+    expect(posted()).toContain("/import/enqueue-units");
+    expect(out.imported[0]).toMatchObject({
+      label: pdf,
+      status: "queued",
+      jobId: "44444444-4444-4444-8444-444444444444",
+    });
+    expect(exitCode).toBeUndefined();
+  });
+
+  it("the human line says the pod keeps storing it, never failed", async () => {
+    h.state.unitsPollThrows = true;
+    await run([file("scan.pdf", 8 * MB)], { yes: true });
+    const all = stdout.join("\n");
+    expect(all).toContain("still being stored by job 44444444-4444-4444-8444-444444444444");
+    expect(all).toContain("the pod keeps storing the file");
+    expect(stderr.join("\n")).not.toMatch(/scan\.pdf: .*fetch failed/);
+  });
+
+  it("the door turning unavailable at a later batch: earlier uploads still go in the job", async () => {
+    h.state.mintOkCalls = 1; // batch 1 (100 files) minted; batch 2 answers 404
+    const files = Array.from({ length: 101 }, (_, i) => {
+      const p = file(`f${i}.pdf`, "tiny");
+      return { key: `k${i}`, label: `f${i}.pdf`, absPath: p, filename: `f${i}.pdf`, mimeType: "application/pdf", size: 8 * MB };
+    });
+    const res = await storeFilesFirst(files, { podUrl: "https://x", apiKey: "k" } as any, { json: true });
+    expect(h.state.enqueued).toHaveLength(100);
+    expect(res.filter((r) => r.status === "stored")).toHaveLength(100);
+    expect(res[100]).toMatchObject({ label: "f100.pdf", status: "unavailable" });
+  });
+});
+
 // ─── task 2: the corpus body ──────────────────────────────────────────────────
 
-describe("the corpus request is refused before sending when it would pass the cap", () => {
-  it("3 × 4 MB markdown: no enqueue-corpus POST, failed with size, cap and what to do", async () => {
-    const paths = ["a", "b", "c"].map((n) => file(`${n}.md`, `# ${n}\n` + "y".repeat(4 * MB)));
+describe("the corpus request is refused before sending when it would pass ITS cap (48 MB)", () => {
+  it("4 × 5 MB markdown (20 MB, over the generic 10 MB, under the corpus door's 48 MB) is sent", async () => {
+    const paths = ["a", "b", "c", "d"].map((n) => file(`${n}.md`, `# ${n}\n` + "y".repeat(5 * MB)));
+    const out = await run(paths);
+    expect(posted()).toContain("/import/enqueue-corpus");
+    expect(out.imported[0].status).toBe("proposed");
+  });
+
+  it("5 × 10 MB markdown (50 MB): no enqueue-corpus POST, failed with size, cap and what to do", async () => {
+    const paths = ["a", "b", "c", "d", "e"].map((n) => file(`${n}.md`, `# ${n}\n` + "y".repeat(10 * MB)));
     const out = await run(paths);
     expect(posted()).not.toContain("/import/enqueue-corpus");
     const err = out.imported[0].error as string;
     expect(out.imported[0].status).toBe("failed");
-    expect(err).toContain("not sent: the /import/enqueue-corpus request would be 12.0 MB");
-    expect(err).toContain("10.0 MB request cap");
+    expect(err).toContain("not sent: the /import/enqueue-corpus request would be 50.0 MB");
+    expect(err).toContain("48.0 MB request cap");
     expect(err).toContain("import the folder in parts");
     expect(exitCode).toBe(1);
   });

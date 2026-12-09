@@ -17,8 +17,17 @@ const MB = 1024 * 1024;
  */
 export const POD_BODY_MAX_BYTES = 10 * MB;
 
+/**
+ * `POST /import/enqueue-corpus` has its own, larger cap: the backend's
+ * `MAX_LARGE_CONTENT_BYTES` (48 MB, `packages/api/src/routers/import.ts`,
+ * the AnalyzeLargeImportSchema budget), exempted from the 10 MB default. An
+ * older pod still holding that door at 10 MB answers 413, which
+ * `payloadTooLargeMessage` explains.
+ */
+export const CORPUS_BODY_MAX_BYTES = 48 * MB;
+
 /** The buffered multipart door's ceiling (the pod holds that body in memory). */
-const MAX_BUFFERED_BYTES = 10 * MB;
+export const MAX_BUFFERED_BYTES = 10 * MB;
 
 /**
  * Mirror of the pod's per-mime file caps (C4, `maxUploadBytesForMimeType` in
@@ -85,10 +94,15 @@ export function jsonBodyBytes(body: unknown): number {
 }
 
 /** Throw `BodyTooLargeError` when `body` would be refused for its size. */
-export function assertBodyFits(door: string, body: unknown, hint: string): void {
+export function assertBodyFits(
+  door: string,
+  body: unknown,
+  hint: string,
+  capBytes: number = POD_BODY_MAX_BYTES
+): void {
   const bytes = jsonBodyBytes(body);
-  if (bytes > POD_BODY_MAX_BYTES) {
-    throw new BodyTooLargeError(door, bytes, POD_BODY_MAX_BYTES, hint);
+  if (bytes > capBytes) {
+    throw new BodyTooLargeError(door, bytes, capBytes, hint);
   }
 }
 

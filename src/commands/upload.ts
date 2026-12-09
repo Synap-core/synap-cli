@@ -46,14 +46,12 @@ import { writeGovernance } from "../lib/capture-lane.js";
 import { createRelation } from "./data.js";
 import { openInBrowser } from "./open.js";
 
-import { maxUploadBytesForMime } from "../lib/pod-file-limits.js";
+import { MAX_BUFFERED_BYTES, maxUploadBytesForMime } from "../lib/pod-file-limits.js";
 
 /** The per-mime caps (C4) live in ONE mirror, shared with `synap import`. */
 export { maxUploadBytesForMime };
 
 const MB = 1024 * 1024;
-/** The buffered multipart door's ceiling (the pod holds that body in memory). */
-const MAX_BUFFERED_BYTES = 10 * MB;
 
 /** Best-effort extension → mime. Backend accepts arbitrary mime; octet-stream is the safe default. */
 const MIME: Record<string, string> = {
