@@ -4,7 +4,6 @@ import { log } from "../utils/logger.js";
 import { resolveHubConfig, hubGet, hubPost, renderHubError } from "../lib/hub-client.js";
 import { unwrapList } from "../lib/unwrapList.js";
 import { reportWrite } from "../lib/capture-lane.js";
-import { itemIdempotencyKey } from "../lib/idempotency-key.js";
 import { type BaseOpts, parseLimit } from "./data.js";
 
 // Mirrors the pod's `uo_category` enum (synap-backend
@@ -52,20 +51,20 @@ export async function observeWrite(
       process.exit(1);
     }
 
-    const body = {
-      profileSlug: "user_observation",
-      title: shortenTitle(text),
-      properties: {
-        uo_observation: text,
-        uo_category: category,
-        uo_confidence: confidence,
-        uo_validated: false,
+    const res = await hubPost(
+      "/entities",
+      {
+        profileSlug: "user_observation",
+        title: shortenTitle(text),
+        properties: {
+          uo_observation: text,
+          uo_category: category,
+          uo_confidence: confidence,
+          uo_validated: false,
+        },
       },
-    };
-    // A stable key per observation: the same one sent again is one row.
-    const res = await hubPost("/entities", body, cfg, undefined, {
-      idempotencyKey: itemIdempotencyKey("observe", body),
-    }) as Record<string, unknown>;
+      cfg
+    ) as Record<string, unknown>;
 
     // Honest outcome: an inference (uo_validated:false) is gated → proposed, not
     // silently "recorded". reportWrite reads the response and says which it was.

@@ -1251,10 +1251,7 @@ export async function hubPost(
   // Default 15s suits CRUD doors. Capability runs invoke external provider APIs
   // (often several sequential calls) and legitimately take longer — callers
   // override (e.g. `cap run` passes 90s).
-  timeoutMs = 15_000,
-  // `Idempotency-Key` for the write (the pod replays its first 2xx for the
-  // same key and body): `itemIdempotencyKey` (lib/idempotency-key.ts).
-  opts: { idempotencyKey?: string } = {}
+  timeoutMs = 15_000
 ): Promise<unknown> {
   const res = await hubFetchWithRetry(
     `${cfg.podUrl}/api/hub${path}`,
@@ -1264,7 +1261,6 @@ export async function hubPost(
         Authorization: `Bearer ${cfg.apiKey}`,
         "Content-Type": "application/json",
         ...sessionHeaders(cfg),
-        ...(opts.idempotencyKey ? { "Idempotency-Key": opts.idempotencyKey } : {}),
       },
       body: JSON.stringify(body),
     },
