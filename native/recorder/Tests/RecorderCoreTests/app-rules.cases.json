@@ -2,6 +2,7 @@
   "cases": [
     {
       "name": "an app chosen whole records every window",
+      "version": 2,
       "values": {
         "apps": [
           "com.apple.mail"
@@ -22,6 +23,7 @@
     },
     {
       "name": "the default browser narrowed to Gmail records a Gmail window",
+      "version": 2,
       "values": {
         "apps": [
           "default-browser"
@@ -49,6 +51,7 @@
     },
     {
       "name": "the default browser narrowed to Gmail does not record another page",
+      "version": 2,
       "values": {
         "apps": [
           "default-browser"
@@ -75,6 +78,7 @@
     },
     {
       "name": "the narrowed default browser AND the same browser chosen whole: nothing recorded, said",
+      "version": 2,
       "values": {
         "apps": [
           "com.google.Chrome",
@@ -106,6 +110,7 @@
     },
     {
       "name": "the same choices when another browser is the default: Chrome is recorded whole",
+      "version": 2,
       "values": {
         "apps": [
           "com.google.Chrome",
@@ -137,6 +142,7 @@
     },
     {
       "name": "two titles on one browser: a window of either is recorded",
+      "version": 2,
       "values": {
         "apps": [
           "default-browser"
@@ -172,6 +178,7 @@
     },
     {
       "name": "a title for an app that is not chosen adds nothing",
+      "version": 2,
       "values": {
         "apps": [
           "com.apple.mail"
@@ -197,6 +204,7 @@
     },
     {
       "name": "no default browser known: the alias records nothing",
+      "version": 2,
       "values": {
         "apps": [
           "default-browser"
@@ -213,6 +221,387 @@
       "expect": {
         "record": false
       }
+    },
+    {
+      "name": "v3: an app without a title records every window",
+      "version": 3,
+      "values": {
+        "apps": [
+          {
+            "app": "com.apple.mail"
+          }
+        ]
+      },
+      "rules": [
+        {
+          "bundleId": "com.apple.mail"
+        }
+      ],
+      "defaultBrowser": "com.google.Chrome",
+      "front": "com.apple.mail",
+      "title": "Inbox",
+      "expect": {
+        "record": true,
+        "windowTitle": null
+      }
+    },
+    {
+      "name": "v3: the default browser narrowed to Gmail records a Gmail window",
+      "version": 3,
+      "values": {
+        "apps": [
+          {
+            "app": "default-browser",
+            "titleEndsWith": "Gmail"
+          }
+        ]
+      },
+      "rules": [
+        {
+          "bundleId": "default-browser",
+          "windowTitle": "Gmail"
+        }
+      ],
+      "defaultBrowser": "com.google.Chrome",
+      "front": "com.google.Chrome",
+      "title": "Inbox - someone@example.com - Gmail",
+      "expect": {
+        "record": true,
+        "windowTitle": "Gmail"
+      }
+    },
+    {
+      "name": "v3: the default browser narrowed to Gmail does not record another page",
+      "version": 3,
+      "values": {
+        "apps": [
+          {
+            "app": "default-browser",
+            "titleEndsWith": "Gmail"
+          }
+        ]
+      },
+      "rules": [
+        {
+          "bundleId": "default-browser",
+          "windowTitle": "Gmail"
+        }
+      ],
+      "defaultBrowser": "com.google.Chrome",
+      "front": "com.google.Chrome",
+      "title": "Bank - Accounts",
+      "expect": {
+        "record": false
+      }
+    },
+    {
+      "name": "v3: two titles on one app: a window of either is recorded",
+      "version": 3,
+      "values": {
+        "apps": [
+          {
+            "app": "default-browser",
+            "titleEndsWith": "Gmail"
+          },
+          {
+            "app": "default-browser",
+            "titleEndsWith": "Linear"
+          }
+        ]
+      },
+      "rules": [
+        {
+          "bundleId": "default-browser",
+          "windowTitle": "Gmail"
+        },
+        {
+          "bundleId": "default-browser",
+          "windowTitle": "Linear"
+        }
+      ],
+      "defaultBrowser": "com.apple.Safari",
+      "front": "com.apple.Safari",
+      "title": "My issues - Linear",
+      "expect": {
+        "record": true,
+        "windowTitle": "Linear"
+      }
+    },
+    {
+      "name": "v3: an app listed with and without a title records every window",
+      "version": 3,
+      "values": {
+        "apps": [
+          {
+            "app": "com.google.Chrome",
+            "titleEndsWith": "Gmail"
+          },
+          {
+            "app": "com.google.Chrome"
+          }
+        ]
+      },
+      "rules": [
+        {
+          "bundleId": "com.google.Chrome"
+        }
+      ],
+      "defaultBrowser": "com.apple.Safari",
+      "front": "com.google.Chrome",
+      "title": "Bank - Accounts",
+      "expect": {
+        "record": true,
+        "windowTitle": null
+      }
+    },
+    {
+      "name": "v3: a bare app id is read as {app}",
+      "version": 3,
+      "values": {
+        "apps": [
+          "com.apple.mail",
+          {
+            "app": "default-browser",
+            "titleEndsWith": "Gmail"
+          }
+        ]
+      },
+      "rules": [
+        {
+          "bundleId": "com.apple.mail"
+        },
+        {
+          "bundleId": "default-browser",
+          "windowTitle": "Gmail"
+        }
+      ],
+      "defaultBrowser": "com.google.Chrome",
+      "front": "com.apple.mail",
+      "title": "Inbox",
+      "expect": {
+        "record": true,
+        "windowTitle": null
+      }
+    },
+    {
+      "name": "v3: an empty titleEndsWith is no title (every window)",
+      "version": 3,
+      "values": {
+        "apps": [
+          {
+            "app": "com.apple.mail",
+            "titleEndsWith": ""
+          }
+        ]
+      },
+      "rules": [
+        {
+          "bundleId": "com.apple.mail"
+        }
+      ],
+      "defaultBrowser": "com.google.Chrome",
+      "front": "com.apple.mail",
+      "title": "Inbox",
+      "expect": {
+        "record": true,
+        "windowTitle": null
+      }
+    },
+    {
+      "name": "v3: a leftover windowTitles narrows nothing",
+      "version": 3,
+      "values": {
+        "apps": [
+          {
+            "app": "com.apple.mail"
+          }
+        ],
+        "windowTitles": [
+          {
+            "app": "com.apple.mail",
+            "title": "Gmail"
+          }
+        ]
+      },
+      "rules": [
+        {
+          "bundleId": "com.apple.mail"
+        }
+      ],
+      "defaultBrowser": "com.google.Chrome",
+      "front": "com.apple.mail",
+      "title": "Inbox",
+      "expect": {
+        "record": true,
+        "windowTitle": null
+      }
+    },
+    {
+      "name": "v3: the narrowed default browser AND the same browser chosen whole: nothing recorded, said",
+      "version": 3,
+      "values": {
+        "apps": [
+          {
+            "app": "com.google.Chrome"
+          },
+          {
+            "app": "default-browser",
+            "titleEndsWith": "Gmail"
+          }
+        ]
+      },
+      "rules": [
+        {
+          "bundleId": "com.google.Chrome"
+        },
+        {
+          "bundleId": "default-browser",
+          "windowTitle": "Gmail"
+        }
+      ],
+      "defaultBrowser": "com.google.Chrome",
+      "front": "com.google.Chrome",
+      "title": "Bank - Accounts",
+      "expect": {
+        "record": false,
+        "conflict": true
+      }
+    },
+    {
+      "name": "v3: the catalog's default list",
+      "version": 3,
+      "values": {
+        "apps": [
+          {
+            "app": "com.anthropic.claudefordesktop"
+          },
+          {
+            "app": "live.synap.browser"
+          },
+          {
+            "app": "com.apple.mail"
+          },
+          {
+            "app": "default-browser",
+            "titleEndsWith": "Gmail"
+          }
+        ]
+      },
+      "rules": [
+        {
+          "bundleId": "com.anthropic.claudefordesktop"
+        },
+        {
+          "bundleId": "live.synap.browser"
+        },
+        {
+          "bundleId": "com.apple.mail"
+        },
+        {
+          "bundleId": "default-browser",
+          "windowTitle": "Gmail"
+        }
+      ],
+      "defaultBrowser": "com.google.Chrome",
+      "front": "com.google.Chrome",
+      "title": "Inbox - someone@example.com - Gmail",
+      "expect": {
+        "record": true,
+        "windowTitle": "Gmail"
+      }
+    },
+    {
+      "name": "v2 migrated: the catalog's v2 default reads to the same rules as v3's",
+      "version": 2,
+      "values": {
+        "apps": [
+          "com.anthropic.claudefordesktop",
+          "live.synap.browser",
+          "com.apple.mail",
+          "default-browser"
+        ],
+        "windowTitles": [
+          {
+            "app": "default-browser",
+            "title": "Gmail"
+          }
+        ]
+      },
+      "rules": [
+        {
+          "bundleId": "com.anthropic.claudefordesktop"
+        },
+        {
+          "bundleId": "live.synap.browser"
+        },
+        {
+          "bundleId": "com.apple.mail"
+        },
+        {
+          "bundleId": "default-browser",
+          "windowTitle": "Gmail"
+        }
+      ],
+      "defaultBrowser": "com.google.Chrome",
+      "front": "com.google.Chrome",
+      "title": "Inbox - someone@example.com - Gmail",
+      "expect": {
+        "record": true,
+        "windowTitle": "Gmail"
+      }
+    },
+    {
+      "name": "v2 migrated: version 1 reads apps and windowTitles as version 2 does",
+      "version": 1,
+      "values": {
+        "apps": [
+          "com.apple.mail",
+          "default-browser"
+        ],
+        "windowTitles": [
+          {
+            "app": "default-browser",
+            "title": "Gmail"
+          }
+        ]
+      },
+      "rules": [
+        {
+          "bundleId": "com.apple.mail"
+        },
+        {
+          "bundleId": "default-browser",
+          "windowTitle": "Gmail"
+        }
+      ],
+      "defaultBrowser": "com.google.Chrome",
+      "front": "com.google.Chrome",
+      "title": "Bank - Accounts",
+      "expect": {
+        "record": false
+      }
+    },
+    {
+      "name": "v3: an item with no app is refused (nothing recorded)",
+      "version": 3,
+      "values": {
+        "apps": [
+          {
+            "titleEndsWith": "Gmail"
+          }
+        ]
+      },
+      "refused": true
+    },
+    {
+      "name": "v3: an item that is neither an app id nor {app} is refused",
+      "version": 3,
+      "values": {
+        "apps": [
+          42
+        ]
+      },
+      "refused": true
     }
   ]
 }

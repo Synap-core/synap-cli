@@ -136,7 +136,7 @@ umask(0o077)
 // Command-line forms, answered before the lock (the login item and the
 // recipes run the same binary):
 //   --version              the version, for the capability's check
-//   list-apps              the apps a person can choose, as JSON (recipe list-apps)
+//   list-apps              the apps a person can choose, as JSON (recipe list-apps), browsers tagged "browser"
 //   --settings <file>      the capability's settings file (the login item passes
 //                          {tools}/screen-recorder/settings.json)
 //   --root … recipe …      the library recipes: the capability's engine is this
@@ -156,7 +156,7 @@ if arguments.first == "list-apps" || arguments.first == "--list-apps" {
     let found = installedApps()
     let icons = Dictionary(found.map { ($0.bundleId, $0.path) }, uniquingKeysWith: { first, _ in first })
     var undrawn = 0
-    let choices = appChoices(found.map { (bundleId: $0.bundleId, name: $0.name) }).map { c -> AppChoice in
+    let choices = appChoices(found.map { (bundleId: $0.bundleId, name: $0.name) }, browsers: browserBundleIds()).map { c -> AppChoice in
         var c = c
         if let p = icons[c.value] {
             c.icon = appIcon(atPath: p)

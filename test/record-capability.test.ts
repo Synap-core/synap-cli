@@ -132,6 +132,18 @@ describe("the runner's settings file is the recorder's settings", () => {
     expect(readToolSettings(path.join(home, "none.json"))).toBeNull();
     expect(clipPaths(recorderPaths(home), "/s").unfinished).toBe("/s/unfinished");
   });
+
+  it("reads apps by the settings version the runner wrote: version 3's one list, version 2's ids + windowTitles", () => {
+    writeTool({ storage: "/Volumes/T7/rec", apps: [{ app: "com.apple.mail" }, { app: "default-browser", titleEndsWith: "Gmail" }] }, 3);
+    const v3 = loadRecorderConfig();
+    expect(v3.version).toBe(3);
+    expect(v3.settings.apps).toEqual([{ bundleId: "com.apple.mail" }, { bundleId: "default-browser", windowTitle: "Gmail" }]);
+    writeTool({ storage: "/Volumes/T7/rec", apps: ["com.apple.mail", "default-browser"], windowTitles: [{ app: "default-browser", title: "Gmail" }] }, 2);
+    expect(loadRecorderConfig().settings.apps).toEqual(v3.settings.apps);
+    // A version 3 item with no app: the sender sends nothing (as the app records nothing).
+    writeTool({ storage: "/Volumes/T7/rec", apps: [{ titleEndsWith: "Gmail" }] }, 3);
+    expect(() => loadRecorderConfig()).toThrow(/needs an app/);
+  });
 });
 
 describe("where the clips go: the storeOn location the runner wrote (backend#1680)", () => {
@@ -320,7 +332,7 @@ describe("synap record asks the pod's install door, with settings", () => {
     return { env, asked };
   }
 
-  it("install sends only what the person gave, the suggested apps on --default-apps", async () => {
+  it("install sends only what the person gave; --default-apps leaves apps to the catalog's default (the suggested list)", async () => {
     const { env, asked } = fakeEnv();
     const settings = installSettings({ storage: "/Volumes/T7/rec", library: LIB, defaultApps: true });
     await toolViaPod("install", "screen-recorder", env, { settings });
@@ -332,8 +344,6 @@ describe("synap record asks the pod's install door, with settings", () => {
         settings: {
           storage: "/Volumes/T7/rec",
           library: LIB,
-          apps: ["com.anthropic.claudefordesktop", "live.synap.browser", "com.apple.mail", "default-browser"],
-          windowTitles: [{ app: "default-browser", title: "Gmail" }],
         },
       },
     ]);
@@ -365,6 +375,27 @@ describe("synap record asks the pod's install door, with settings", () => {
     expect(appsAfterRemove(v, "com.apple.mail")).toEqual({ apps: [], windowTitles: [] });
     expect(appsAfterRemove(v, "com.nope")).toBeNull();
     expect(defaultAppsValues().apps).toHaveLength(4);
+  });
+
+  it("from settings version 3, apps add / remove / defaults change ONE apps list of {app, titleEndsWith}", () => {
+    const v = { apps: ["com.apple.mail", { app: "default-browser", titleEndsWith: "Gmail" }] };
+    // A bare string is {app}; windowTitles is never sent again.
+    expect(appsAfterAdd(v, "default-browser", "Linear", 3)).toEqual({
+      apps: [{ app: "com.apple.mail" }, { app: "default-browser", titleEndsWith: "Gmail" }, { app: "default-browser", titleEndsWith: "Linear" }],
+    });
+    expect(appsAfterAdd(v, "default-browser", "Gmail", 3)).toEqual({ apps: [{ app: "com.apple.mail" }, { app: "default-browser", titleEndsWith: "Gmail" }] });
+    expect(appsAfterAdd(v, "com.apple.mail", undefined, 3)).toEqual({ apps: [{ app: "com.apple.mail" }, { app: "default-browser", titleEndsWith: "Gmail" }] });
+    // The app added whole beside its title: every window of it (the reader's rule).
+    expect(appsAfterAdd(v, "default-browser", undefined, 3).apps).toContainEqual({ app: "default-browser" });
+    expect(appsAfterRemove(v, "default-browser", "Gmail", 3)).toEqual({ apps: [{ app: "com.apple.mail" }] });
+    expect(appsAfterRemove(v, "default-browser", "Linear", 3)).toBeNull();
+    expect(appsAfterRemove({ apps: [{ app: "x.y" }, { app: "x.y", titleEndsWith: "T" }] }, "x.y", undefined, 3)).toEqual({ apps: [] });
+    expect(appsAfterRemove(v, "com.nope", undefined, 3)).toBeNull();
+    expect(defaultAppsValues(3)).toEqual({
+      apps: [{ app: "com.anthropic.claudefordesktop" }, { app: "live.synap.browser" }, { app: "com.apple.mail" }, { app: "default-browser", titleEndsWith: "Gmail" }],
+    });
+    // The suggested list reads to the same rules in either version.
+    expect(rulesFromTool(defaultAppsValues(3), 3)).toEqual(rulesFromTool(defaultAppsValues(2), 2));
   });
 });
 
@@ -476,11 +507,23 @@ describe("a recorder release bumps the catalog capability (D5)", () => {
 describe("ONE rule for apps and window titles, shared with the app", () => {
   // The Swift suite reads the same cases (SharedAppRuleCases); which rule records a window is the app's alone.
   const file = new URL("../native/recorder/Tests/RecorderCoreTests/app-rules.cases.json", import.meta.url);
-  const cases = JSON.parse(fs.readFileSync(file, "utf8")).cases as Array<{ name: string; values: Record<string, unknown>; rules: Array<{ bundleId: string; windowTitle?: string }> }>;
+  const cases = JSON.parse(fs.readFileSync(file, "utf8")).cases as Array<{
+    name: string;
+    version: number;
+    values: Record<string, unknown>;
+    rules?: Array<{ bundleId: string; windowTitle?: string }>;
+    refused?: boolean;
+  }>;
 
-  it("reads the shared cases", () => expect(cases.length).toBeGreaterThanOrEqual(6));
+  it("reads the shared cases, of both settings shapes", () => {
+    expect(cases.length).toBeGreaterThanOrEqual(6);
+    expect(cases.every((c) => Number.isInteger(c.version))).toBe(true);
+    expect(cases.some((c) => c.version >= 3)).toBe(true);
+    expect(cases.some((c) => c.version < 3)).toBe(true);
+  });
   it.each(cases.map((c) => [c.name, c] as const))("%s", (_name, c) => {
-    expect(rulesFromTool(c.values as never)).toEqual(c.rules);
+    if (c.refused) expect(() => rulesFromTool(c.values as never, c.version)).toThrow();
+    else expect(rulesFromTool(c.values as never, c.version)).toEqual(c.rules);
   });
 });
 
