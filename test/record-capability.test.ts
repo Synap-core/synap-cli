@@ -30,6 +30,7 @@ import {
 import { recorderPaths, saveSettings, defaultSettings } from "../src/lib/recorder/settings.js";
 import {
   appsAfterAdd,
+  wideningNote,
   appsAfterRemove,
   defaultAppsValues,
   installSettings,
@@ -387,6 +388,11 @@ describe("synap record asks the pod's install door, with settings", () => {
     expect(appsAfterAdd(v, "com.apple.mail", undefined, 3)).toEqual({ apps: [{ app: "com.apple.mail" }, { app: "default-browser", titleEndsWith: "Gmail" }] });
     // The app added whole beside its title: every window of it (the reader's rule).
     expect(appsAfterAdd(v, "default-browser", undefined, 3).apps).toContainEqual({ app: "default-browser" });
+    // ...and said, never a silent widening; nothing to say with a title, for another app, or before version 3.
+    expect(wideningNote(v, "default-browser", undefined, 3)).toMatch(/default-browser will record EVERY window.*"Gmail"/);
+    expect(wideningNote(v, "default-browser", "Linear", 3)).toBeNull();
+    expect(wideningNote(v, "com.apple.mail", undefined, 3)).toBeNull();
+    expect(wideningNote({ apps: ["default-browser"], windowTitles: [{ app: "default-browser", title: "Gmail" }] }, "default-browser", undefined, 2)).toBeNull();
     expect(appsAfterRemove(v, "default-browser", "Gmail", 3)).toEqual({ apps: [{ app: "com.apple.mail" }] });
     expect(appsAfterRemove(v, "default-browser", "Linear", 3)).toBeNull();
     expect(appsAfterRemove({ apps: [{ app: "x.y" }, { app: "x.y", titleEndsWith: "T" }] }, "x.y", undefined, 3)).toEqual({ apps: [] });

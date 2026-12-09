@@ -271,6 +271,19 @@ export function appsAfterAdd(values: ToolValues, bundleId: string, windowTitle?:
   return { apps, windowTitles };
 }
 
+/**
+ * From version 3 an app added WHOLE next to its title filters records every window of it (the whole entry wins, in
+ * the app and in `rulesFromTool`): said, never a silent widening. Null when nothing widens.
+ */
+export function wideningNote(values: ToolValues, bundleId: string, windowTitle: string | undefined, version = 1): string | null {
+  if (version < APPS_LIST_FROM_VERSION || windowTitle) return null;
+  const titles = appEntries(values)
+    .filter((e) => e.app === bundleId && e.titleEndsWith)
+    .map((e) => `"${e.titleEndsWith}"`);
+  if (titles.length === 0) return null;
+  return `${bundleId} will record EVERY window: added whole, it no longer keeps to the windows titled ${titles.join(", ")}. To keep only those, remove it and add it again with --window.`;
+}
+
 /** The apps setting after a remove, in the shape of the runner's settings version; null when nothing matched (said, never a silent success). */
 export function appsAfterRemove(values: ToolValues, bundleId: string, windowTitle?: string, version = 1): Pick<ToolValues, "apps" | "windowTitles"> | null {
   if (version >= APPS_LIST_FROM_VERSION) {
@@ -571,7 +584,10 @@ export async function recordAppsAdd(idOrName: string, opts: { window?: string; n
     const resolved = await resolveBundleId(idOrName);
     const config = recorderConfig();
     if (config.source === "tool") {
-      const change = appsAfterAdd(config.values ?? {}, resolved.bundleId, opts.window, config.version);
+      const values = config.values ?? {};
+      const change = appsAfterAdd(values, resolved.bundleId, opts.window, config.version);
+      const widened = wideningNote(values, resolved.bundleId, opts.window, config.version);
+      if (widened) log.warn(widened);
       if (!(await askPod("update", change))) process.exitCode = 1;
       return;
     }
