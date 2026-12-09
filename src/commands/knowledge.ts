@@ -30,6 +30,8 @@ import {
   resolveUserId,
   hubPost,
   hubGet,
+  wasReplayed,
+  REPLAYED_NOTICE,
   resolveActiveSessionId,
   type HubConfig,
   renderHubError,
@@ -315,10 +317,11 @@ async function captureGlobalRunbook(
   };
 
   if (opts.json) {
-    console.log(JSON.stringify({ key, id: res.id, stored: true, ...laneJsonFields(report) }, null, 2));
+    console.log(JSON.stringify({ key, id: res.id, stored: true, ...(wasReplayed(res) ? { replayed: true } : {}), ...laneJsonFields(report) }, null, 2));
     return;
   }
-  log.success(`[${type}] ${claim.slice(0, 80)}`);
+  if (wasReplayed(res)) log.info(`[${type}] ${claim.slice(0, 80)} — ${REPLAYED_NOTICE}`);
+  else log.success(`[${type}] ${claim.slice(0, 80)}`);
   log.dim(`  key: ${key}`);
   console.log("  " + formatLaneLine(report));
 }
@@ -496,8 +499,11 @@ async function runSmartCapture(rawText: string, opts: CaptureOpts): Promise<void
     Object.assign(routingFields, projectRoutingHints(structureRes));
   }
 
-  // The accepted capture: one item, sent with a stable key (the same capture
-  // sent again is answered with the first result, never filed twice).
+  // The accepted capture: one item, sent with a stable key. Best effort: the
+  // pod replays its first answer only for the SAME body, while its in-memory
+  // store (LRU, 5,000 entries, lost on a pod restart) still holds it, and the
+  // structurer may propose different entities on another run, which is a
+  // different body and so a different key.
   const executeBody = {
     userId,
     ...(workspaceId ? { workspaceId } : {}),
@@ -522,6 +528,7 @@ async function runSmartCapture(rawText: string, opts: CaptureOpts): Promise<void
     console.log(JSON.stringify({
       structure: structureRes,
       execute: executeRes,
+      ...(wasReplayed(executeRes) ? { replayed: true } : {}),
       ...(projectId ? { requestedProjectId: projectId } : {}),
       ...laneJsonFields(report),
     }, null, 2));
@@ -569,6 +576,8 @@ async function runSmartCapture(rawText: string, opts: CaptureOpts): Promise<void
     log.info("Capture proposed — under review, not yet stored.");
     if (outcome.proposalId) log.dim(`  proposal: ${outcome.proposalId}`);
     if (outcome.reviewUrl) log.dim(`  review: ${outcome.reviewUrl}`);
+  } else if (wasReplayed(executeRes)) {
+    log.info(`Capture ${REPLAYED_NOTICE} (nothing filed again).`);
   } else {
     const n = outcome.entitiesCreated;
     log.success(`${n} entr${n !== 1 ? "ies" : "y"} created.`);
@@ -852,6 +861,7 @@ export async function captureKnowledge(opts: CaptureOpts): Promise<void> {
         console.log(JSON.stringify({
           id: res.id,
           stored: true,
+          ...(wasReplayed(res) ? { replayed: true } : {}),
           title,
           ...(titleLint.length ? { titleLint } : {}),
           workspace: source,
@@ -869,6 +879,10 @@ export async function captureKnowledge(opts: CaptureOpts): Promise<void> {
       else log.dim(`  Open Synap and approve the pending proposal to persist this entry.`);
       console.log("  " + formatLaneLine(report));
       renderProjectReceipt(res, projectId, true);
+    } else if (wasReplayed(res)) {
+      log.info(`[${opts.type}] ${title} — ${REPLAYED_NOTICE}`);
+      log.dim(`  workspace: ${source}  id: ${String(res.id ?? "")}`);
+      console.log("  " + formatLaneLine(report));
     } else {
       log.success(`[${opts.type}] ${title}`);
       log.dim(`  workspace: ${source}  id: ${String(res.id ?? "")}`);
