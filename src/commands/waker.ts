@@ -49,7 +49,11 @@ export const WAKER_LABEL = "live.synap.waker";
 export interface WakeAgent {
   agentUserId: string;
   name: string | null;
-  sessions: Array<{ id: string; resume?: boolean }>;
+  /**
+   * `running`: a live runner already works that session for this agent (the pod's
+   * `session_runners`): it wakes nothing. Absent from an older pod's items.
+   */
+  sessions: Array<{ id: string; resume?: boolean; running?: boolean }>;
 }
 
 export interface WakeList {
@@ -112,6 +116,8 @@ export interface WakePlan {
  * skipped; one saved under no name here is reported, never guessed. A session
  * the agent's worker refused (`refused`, by agent id: its `--protocols` do not
  * take it) wakes nothing: an agent whose only handed sessions it refused is not started.
+ * Nor does a session the pod says a live runner already works (`running`): the dedupe
+ * is per session, so another session handed to the same agent still starts it.
  */
 export function planWakes(
   list: WakeList,
@@ -127,7 +133,7 @@ export function planWakes(
   if (!list.wakesAgents) return plan;
   for (const a of list.agents) {
     const refused = ctx.refused?.get(a.agentUserId);
-    const sessions = refused ? a.sessions.filter((s) => !refused.has(s.id)) : a.sessions;
+    const sessions = a.sessions.filter((s) => s.running !== true && !refused?.has(s.id));
     if (!sessions.length || ctx.running.has(a.agentUserId)) continue;
     const name = ctx.saved.get(a.agentUserId);
     if (!name) {
@@ -229,7 +235,8 @@ export function createWaker(deps: WakerDeps): Waker {
       const started: string[] = [];
       for (const s of plan.start) {
         const handed = list.agents.find((a) => a.agentUserId === s.agentUserId)!;
-        woken.set(s.agentUserId, { sessions: handed.sessions.map((x) => x.id), at: now() });
+        // A session a runner was working is not recorded: once nobody runs it, it wakes the agent at once.
+        woken.set(s.agentUserId, { sessions: handed.sessions.filter((x) => x.running !== true).map((x) => x.id), at: now() });
         say(`starting ${s.name} (${s.reason})`);
         const { done, stop } = deps.startWorker(s.name);
         const p = done

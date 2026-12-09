@@ -144,6 +144,46 @@ describe("fetchWakeList — the poll is the lease", () => {
   });
 });
 
+describe("planWakes — a session a live runner already works wakes nothing (dedupe per session)", () => {
+  const saved = new Map([["a-1", "hermes-ct112"]]);
+  const base = { saved, running: new Set<string>(), woken: new Map(), now: 1_000_000 };
+  const withRunning = (sessions: Array<{ id: string; running?: boolean }>) =>
+    list({ agents: [{ agentUserId: "a-1", name: "agent a-1", sessions }] });
+
+  it("only running sessions: not started, not even after REWAKE_MS; another session of the same agent still starts it", () => {
+    expect(planWakes(withRunning([{ id: "s-1", running: true }]), base).start).toEqual([]);
+    const woken = new Map([["a-1", { sessions: [], at: base.now }]]);
+    expect(planWakes(withRunning([{ id: "s-1", running: true }]), { ...base, woken, now: base.now + REWAKE_MS }).start).toEqual([]);
+    expect(planWakes(withRunning([{ id: "s-1", running: true }, { id: "s-2", running: false }]), base).start.map((s) => s.reason)).toEqual([
+      "handed s-2",
+    ]);
+  });
+
+  it("an older pod's items (no `running`) wake as before", () => {
+    expect(planWakes(withRunning([{ id: "s-1" }]), base).start.map((s) => s.reason)).toEqual(["handed s-1"]);
+  });
+
+  it("createWaker: once nobody runs that session, it wakes the agent at once (it was never recorded as woken)", async () => {
+    const p = pod([
+      withRunning([{ id: "s-1", running: true }, { id: "s-2" }]),
+      withRunning([{ id: "s-1", running: false }, { id: "s-2" }]),
+    ]);
+    let finish: (code: number) => void = () => {};
+    const w = createWaker({
+      podUrl: "https://p",
+      computerKey: "k",
+      fetchImpl: p.fetchImpl,
+      saved: () => saved,
+      startWorker: () => ({ done: new Promise<number | null>((r) => (finish = r)) }),
+      say: () => {},
+    });
+    expect((await w.tick()).started).toEqual(["hermes-ct112"]);
+    finish(0);
+    await w.waitForWorkers();
+    expect((await w.tick()).started).toEqual(["hermes-ct112"]);
+  });
+});
+
 describe("createWaker — a computer's agents start when work is handed to them", () => {
   it("starts each due agent once, never twice while it runs, and again for new work", async () => {
     const p = pod([
