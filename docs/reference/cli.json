@@ -1812,7 +1812,7 @@
           {
             "flags": "--workspace <id|name>",
             "long": "--workspace",
-            "description": "Import into this space (never the saved default: without it, each item is placed by --home-map, its folder or its kinds)",
+            "description": "Import into this space (a folder or batch import never falls back to the saved default space; a single file or URL still does)",
             "takesValue": "required"
           },
           {

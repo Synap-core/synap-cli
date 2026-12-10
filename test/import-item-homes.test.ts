@@ -2,9 +2,10 @@
  * `synap import` names a space only when the person chose one (wave 1 of the
  * intake plan, decision 1ca54306):
  *
- *  - the saved default space (cfg.workspaceId) is never sent, on any door
- *    (the batch and corpus doors already pinned this; the per-file capture
- *    door still sent it as a hint and as the execute ambient);
+ *  - the batch and corpus doors never send the saved default space; the
+ *    per-file capture door keeps it (it has no per-item routing, and a key
+ *    limited to spaces is fenced on the space it is sent), after the file's
+ *    --home-map space and --workspace;
  *  - `--home-map` gives each matching file its own `workspaceId` instead of
  *    rewriting its path for the pod's folder heuristic;
  *  - the pod's "needs a home" refusal prints as one line per file.
@@ -24,10 +25,12 @@ const h = vi.hoisted(() => {
   class HubError extends Error {
     status: number;
     detail?: string;
-    constructor(message: string, status: number, detail?: string) {
+    body?: unknown;
+    constructor(message: string, status: number, detail?: string, body?: unknown) {
       super(message);
       this.status = status;
       this.detail = detail;
+      this.body = body;
     }
   }
   const state = { refuseAnalyze: null as null | Error };
@@ -111,13 +114,25 @@ const run = async (inputs: string[], opts: Record<string, unknown> = {}) => {
 const bodyOf = (path: string) =>
   h.hubPost.mock.calls.find((c) => c[0] === path)?.[1] as Record<string, unknown>;
 
-describe("the saved default space is never an import's pin", () => {
-  it("the per-file capture door sends no workspace without --workspace", async () => {
+describe("the per-file capture door: --home-map, else --workspace, else the saved default", () => {
+  it("keeps the saved default space as the hint and the ambient, as before", async () => {
     const file = join(dir, "note.md");
     writeFileSync(file, "# Note\nSomething worth keeping.");
     await run([file], { json: true });
-    expect(bodyOf("/capture/structure")).not.toHaveProperty("workspaceId");
-    expect(bodyOf("/capture/execute")).not.toHaveProperty("workspaceId");
+    expect(bodyOf("/capture/structure").workspaceId).toBe(SAVED_WS);
+    expect(bodyOf("/capture/execute")).toMatchObject({
+      workspaceId: SAVED_WS,
+      workspaceRouting: "auto",
+    });
+  });
+
+  it("a single file's --home-map space is its pin", async () => {
+    mkdirSync(join(dir, "Projects"));
+    writeFileSync(join(dir, "Projects", "a.md"), "Alpha plan.");
+    await run([dir], { json: true, homeMap: "Projects=Builder", workspace: CONTENT });
+    expect(bodyOf("/capture/structure").workspaceId).toBe(BUILDER);
+    expect(bodyOf("/capture/execute").workspaceId).toBe(BUILDER);
+    expect(bodyOf("/capture/execute")).not.toHaveProperty("workspaceRouting");
   });
 
   it("--workspace still pins it on both steps", async () => {
@@ -187,18 +202,30 @@ describe("the pod's needs-a-home refusal", () => {
     "A key limited to spaces files each item in one of its spaces. 2 items need a home: " +
     "Inbox/idea.md, loose.md. Name a workspace, use --home-map, or give the item a workspaceId.";
 
-  it("reads as one line per file and the three fixes", () => {
-    expect(needsAHomeLines(new h.HubError("Hub POST /import/analyze failed (HTTP 403)", 403, said))).toEqual([
-      "2 items have no space this key may write, so nothing was imported:",
+  const refusal = (needsAHome?: string[], needsAHomeCount?: number) =>
+    new h.HubError("Hub POST /import/analyze failed (HTTP 403)", 403, said, {
+      error: said,
+      ...(needsAHome ? { needsAHome, needsAHomeCount } : {}),
+    });
+
+  it("reads the refusal's list, one line per file, and the three fixes", () => {
+    // A comma in a file name stays one file: the list is read, never split.
+    expect(needsAHomeLines(refusal(["Inbox/idea.md", "plans, v2.md"], 3))).toEqual([
+      "3 items have no space this key may write, so nothing was imported:",
       "  - Inbox/idea.md",
-      "  - loose.md",
+      "  - plans, v2.md",
+      "  … and 1 more",
       'Give each a home: --workspace <space>, --home-map "Folder=Space", or an item workspaceId.',
     ]);
+  });
+
+  it("is null without the list (an older pod: its sentence prints as is) or for another error", () => {
+    expect(needsAHomeLines(refusal())).toBeNull();
     expect(needsAHomeLines(new Error("something else"))).toBeNull();
   });
 
   it("is printed that way when the batch door refuses", async () => {
-    h.state.refuseAnalyze = new h.HubError("Hub POST /import/analyze failed (HTTP 403)", 403, said);
+    h.state.refuseAnalyze = refusal(["Inbox/idea.md", "loose.md"], 2);
     writeFileSync(join(dir, "a.md"), "A.");
     writeFileSync(join(dir, "b.md"), "B.");
     await run([dir]);

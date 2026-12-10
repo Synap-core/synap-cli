@@ -35,9 +35,10 @@
  * Directory walks cap at DIR_FILE_CAP (sync analyze max); truncate is warned,
  * never silent. After expansion, batch-eligible text is also capped at
  * GLOBAL_BATCH_CAP (same ceiling) across all inputs — not only per-directory.
- * Workspace only from --workspace (never the saved default space: an import
- * names a space only when the person chose one for it); project from
- * --project (or cfg); session from --session (active session id).
+ * Workspace: --workspace. The batch and corpus doors never fall back to the
+ * saved default space (an import names a space only when the person chose
+ * one for it); the per-file capture door still does (it has no per-item
+ * routing). Project from --project (or cfg); session from --session.
  *
  * Optional --home-map gives each matching batch item its own space (the
  * import item's `workspaceId`, which the pod checks against the key's grant).
@@ -650,19 +651,24 @@ function wireItems(
 
 /**
  * The pod's "needs a home" refusal (a key limited to spaces, an item with no
- * space) as lines a person can act on: the items, one per line, then the
- * three ways to give each a home. Null for any other error.
+ * space) as lines a person can act on: the items, one per line, read from the
+ * refusal's structured list (`needsAHome` in the 403 body, never split out of
+ * the sentence: a file name may hold a comma), then the three ways to give
+ * each a home. Null for any other error.
  */
 export function needsAHomeLines(e: unknown): string[] | null {
-  const said =
-    e instanceof HubError ? (e.detail ?? e.message) : e instanceof Error ? e.message : "";
-  const m = /(\d+) items? needs? a home: (.+?)(?: and (\d+) more)?\. Name a workspace/.exec(said);
-  if (!m) return null;
-  const count = Number(m[1]);
-  const more = m[3] ? Number(m[3]) : 0;
+  const body = e instanceof HubError ? e.body : undefined;
+  const list =
+    body && typeof body === "object" && Array.isArray((body as { needsAHome?: unknown }).needsAHome)
+      ? ((body as { needsAHome: unknown[] }).needsAHome.map(String) as string[])
+      : null;
+  if (!list) return null;
+  const rawCount = Number((body as { needsAHomeCount?: unknown }).needsAHomeCount);
+  const count = Number.isFinite(rawCount) && rawCount >= list.length ? rawCount : list.length;
+  const more = count - list.length;
   return [
     `${count} item${count === 1 ? " has" : "s have"} no space this key may write, so nothing was imported:`,
-    ...m[2]!.split(", ").map((p) => `  - ${p}`),
+    ...list.map((p) => `  - ${p}`),
     ...(more > 0 ? [`  … and ${more} more`] : []),
     `Give each a home: --workspace <space>, --home-map "Folder=Space", or an item workspaceId.`,
   ];
@@ -1032,11 +1038,13 @@ async function processItem(
   sessionId: string | undefined,
   rl: readline.Interface | undefined
 ): Promise<ItemOutcome> {
-  // 1. Structure — workspace hint = --workspace only (the AI may still re-route).
-  // The saved default space is not a choice made for THIS import.
+  // 1. Structure — workspace hint = pin (the file's --home-map space, else
+  // --workspace) ?? the saved default space (the AI may still re-route). This
+  // door has no per-item routing and fences a space-limited key on the space
+  // it is sent, so the per-file path keeps the saved default as before.
   const structureBody: Record<string, unknown> = {
     userId,
-    ...(wsOverride ? { workspaceId: wsOverride } : {}),
+    ...(wsOverride ?? cfg.workspaceId ? { workspaceId: wsOverride ?? cfg.workspaceId } : {}),
     ...(sessionId ? { sessionId } : {}),
   };
   if (item.kind === "url") structureBody.url = item.url;
@@ -1054,7 +1062,7 @@ async function processItem(
   // give structure a generous timeout (capture's free-text path is fast).
   const structureRes = (await hubPost("/capture/structure", structureBody, cfg, 120_000)) as StructureResult;
 
-  const wsTarget = wsOverride ?? structureRes.targetWorkspaceId ?? null;
+  const wsTarget = wsOverride ?? structureRes.targetWorkspaceId ?? cfg.workspaceId ?? null;
   // What the receipt reports for the project: the user's pin, else the AI's
   // suggestion. Only the PIN is sent as `projectId` (see the execute body).
   const projTarget = projOverride ?? structureRes.targetProjectId ?? null;
@@ -1106,10 +1114,11 @@ async function processItem(
   }
 
   // 3. Execute — route to the resolved workspace/project.
-  //    An explicit --workspace override is a deliberate pin: send it as-is, no
-  //    AI routing hints. Otherwise stop pre-resolving the target client-side —
-  //    forward the AI's routing signal and let the backend decide (never the
-  //    saved default space: it is not a choice made for this import).
+  //    An explicit pin (the file's --home-map space, else --workspace) is sent
+  //    as-is, no AI routing hints. Otherwise stop pre-resolving the target
+  //    client-side — forward the ambient (saved default) workspace + the AI's
+  //    routing signal and let the backend decide (auto = AI target wins over
+  //    ambient when confidence is high enough AND the user is a member).
   //    The AI's advice goes through the ONE structure → execute mapper
   //    (`captureExecuteRoutingHints`, mirrored in capture-structure.ts) as
   //    ADVISORY hints. Project: only an explicit --project is a `projectId`
@@ -1121,6 +1130,7 @@ async function processItem(
     ...(wsOverride
       ? { workspaceId: wsOverride }
       : {
+          ...(cfg.workspaceId ? { workspaceId: cfg.workspaceId } : {}),
           workspaceRouting: "auto",
           // Headless door: the structure step's PLACEMENT decides what is
           // pinned (the ONE derivation, shared with the pod's headless doors).
@@ -2362,7 +2372,18 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
       for (const item of captureItems) {
         try {
           outcomes.push(
-            await processItem(item, opts, cfg, userId, wsOverride, projOverride, sessionId, rl)
+            await processItem(
+              item,
+              opts,
+              cfg,
+              userId,
+              // A file's --home-map space is its pin, else --workspace.
+              (item.kind === "file" ? homeForPath(item.path, homeMap)?.workspaceId : undefined) ??
+                wsOverride,
+              projOverride,
+              sessionId,
+              rl
+            )
           );
         } catch (e) {
           // Never abort the whole run on one bad item — collect + continue.

@@ -793,7 +793,7 @@ program
   )
   .option(
     "--workspace <id|name>",
-    "Import into this space (never the saved default: without it, each item is placed by --home-map, its folder or its kinds)"
+    "Import into this space (a folder or batch import never falls back to the saved default space; a single file or URL still does)"
   )
   .option("--project <id|name>", "Override AI project routing")
   .option(
