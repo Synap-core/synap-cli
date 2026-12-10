@@ -29,6 +29,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { log } from "../utils/logger.js";
+import { processAlive } from "../lib/process-group.js";
 import { hubGet, renderHubError, resolveHubConfig } from "../lib/hub-client.js";
 import { classifyProposalStatus, statusOf } from "./proposals-await.js";
 import { getActivePodConfig } from "../lib/pod.js";
@@ -139,17 +140,6 @@ interface RecorderState {
 function readState(paths: RecorderPaths): RecorderState | null {
   if (!fs.existsSync(paths.state)) return null;
   return JSON.parse(fs.readFileSync(paths.state, "utf8")) as RecorderState;
-}
-
-function alive(pid: number | undefined): boolean {
-  if (!pid) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    // EPERM: the process exists but is not ours. ESRCH: it is gone.
-    return (err as NodeJS.ErrnoException).code === "EPERM";
-  }
 }
 
 function domain(): string {
@@ -443,7 +433,7 @@ export async function recordStatus(opts: Common): Promise<void> {
     const config = recorderConfig();
     const { settings, paths } = config;
     const state = readState(recorderPaths());
-    const running = alive(state?.pid) && state?.running !== false;
+    const running = processAlive(state?.pid) && state?.running !== false;
     const { readToolState } = await import("../lib/host/tool-setup.js");
     const tool = config.source === "tool" ? readToolState(toolStateFile()) : null;
     const outbox = listClips(paths.outbox);
@@ -711,7 +701,7 @@ export function takeLock(lock: string): (() => void) | null {
     fs.writeFileSync(lock, mine, { flag: "wx" });
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-    if (alive(Number(fs.readFileSync(lock, "utf8").trim()))) return null;
+    if (processAlive(Number(fs.readFileSync(lock, "utf8").trim()))) return null;
     // The holder is gone. Move its lock aside (one rename of it can win),
     // check what was moved is really dead (another sender may have taken
     // the lock meanwhile: give it back), then create ours exclusively.
@@ -722,7 +712,7 @@ export function takeLock(lock: string): (() => void) | null {
       if ((moveErr as NodeJS.ErrnoException).code === "ENOENT") return null; // someone else moved it first
       throw moveErr;
     }
-    if (alive(Number(fs.readFileSync(aside, "utf8").trim()))) {
+    if (processAlive(Number(fs.readFileSync(aside, "utf8").trim()))) {
       fs.renameSync(aside, lock);
       return null;
     }

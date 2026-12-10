@@ -16,6 +16,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { HubConfig } from "../hub-client.js";
+import type { ReadConfinement } from "./confine.js";
 
 /**
  * What a host job does. Mirrors `HOST_JOB_WIRE_KINDS` (`host_jobs.kind`).
@@ -384,8 +385,17 @@ export interface FinishBody extends Partial<ToolCheck> {
    * pod's schema yet: an older pod drops it (`HostJobFinishBodySchema` strips
    * unknown keys), so it is safe to send now.
    */
-  readConfinement?: "sandbox-exec" | "bwrap" | "none";
+  readConfinement?: ReadConfinement;
 }
+
+/**
+ * Why a job's own `stop` signal aborted (`signal.reason`): a person asked to
+ * stop it, the lease was lost, or the runner itself is stopping. An `agent_add`
+ * reads it to finish `stopped`, say nothing, or finish `infra`.
+ */
+export const ABORT_STOPPED = "stopped";
+export const ABORT_LOST = "lease-lost";
+export const ABORT_RUNNER_STOPPED = "runner-stopped";
 
 /** 404 / 409: the pod no longer holds this lease for us. Stop, clean up, never report or finish. */
 export class HostLeaseLostError extends Error {

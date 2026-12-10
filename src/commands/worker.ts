@@ -52,21 +52,8 @@ import fs from "node:fs";
 import { ensureSecretDir, writeSecretFile } from "../lib/atomic-file.js";
 import os from "node:os";
 import path from "node:path";
-import {
-  CONVERSATION_HEADER,
-  PROCESS_HEADER,
-  processIdentity,
-  RUNNER_STATE_HEADER,
-  claudeCodeConversation,
-  modelHeaders,
-  reportableModel,
-  workerRunnerHeader,
-  clientHeader,
-  runningHeader,
-  RUN_EXIT_HEADER,
-  RUN_VERDICT_HEADER,
-  SESSION_HEADER,
-} from "../lib/conversation-headers.js";
+import { processIdentity } from "../lib/conversation-headers.js";
+import { OWN_GROUP, groupAlive, processAlive, sameProcess, signalChild, signalTree, takeProcessFile, THIS_PROCESS } from "../lib/process-group.js";
 import { hubGet, resolveHubConfig } from "../lib/hub-client.js";
 import { unknownAgentMessage } from "../lib/agents-config.js";
 import { resolveAgentUserId } from "../lib/credential-class.js";
@@ -93,8 +80,30 @@ import {
 } from "./worker-github-app.js";
 import { findOnPath, startTokenBroker, writeGithubHelpers, type TokenBroker } from "./worker-github-broker.js";
 import { ensureTreeFolder, sweepTreeFolder, treeFolderFor, type GitFn } from "./worker-worktrees.js";
-import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS } from "./worker-timeouts.js";
-import { REWAKE_MS } from "./waker.js";
+import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS, parseInterval } from "./worker-timeouts.js";
+import {
+  noVerdictLine,
+  pendingSettle,
+  RUN_MCP_SERVER,
+  runEndHeaders,
+  runMcpConfig,
+  verdictRoomLine,
+  workerRunHeaders,
+} from "./worker-run-report.js";
+import { endedOnLimit, failureReason, foldRunEvent, workerVerdict, type LimitHit, type RunEnd } from "./worker-run-stream.js";
+import {
+  loadState,
+  parseProtocols,
+  refusalStands,
+  saveState,
+  stateDir,
+  upgradeLegacyRuns,
+  workerPidFile,
+  WORKER_PROTOCOLS,
+  type RunRecord,
+  type WorkerProtocol,
+  type WorkerState,
+} from "./worker-state.js";
 import {
   CLAUDE_HARNESS,
   checkEnginePin,
@@ -166,142 +175,20 @@ export interface HandedItem {
   quietSince?: string;
 }
 
-/** `limited`: cut off by a usage limit, waiting to be resumed on another account. */
-export type RunStatus = "running" | "done" | "failed" | "limited";
-
-export interface RunRecord {
-  sessionId: string;
-  status: RunStatus;
-  startedAt: string;
-  finishedAt?: string;
-  pid?: number;
-  claudeSessionId?: string;
-  exitCode?: number | null;
-  /** The signal that stopped the latest launch's process, when one did (its exit code is then null). */
-  exitSignal?: string;
-  result?: string;
-  /** How many times a room follow-up resumed this Claude conversation. */
-  resumes?: number;
-  /** How many times a run that failed before Claude started was relaunched. */
-  launchRetries?: number;
-  /** The accounts-file id the latest launch ran on — an id, never a token. */
-  accountId?: string;
-  /** `print` = `claude -p` (default); `bg` = `claude --bg`, a design run. */
-  mode?: "print" | "bg";
-  /** The short id `claude --bg` printed (what `claude agents|stop` take). */
-  bgId?: string;
-  /** When the latest launch (first or resumed) started. */
-  launchedAt?: string;
-  /** How many times a run cut off by a usage limit was resumed on another account. */
-  limitResumes?: number;
-  /** A background run first seen blocked (needs input) at this time. */
-  blockedSince?: string;
-  /** Which protocol the run was launched with (absent: a run from before protocols = code). */
-  protocol?: WorkerProtocol;
-  /** A work-folder run's folder: its cwd, which every resume reuses (Claude finds a conversation by its cwd). */
-  workDir?: string;
-  /** A code run's own folder for its worktrees: its cwd, which every resume reuses. */
-  treeDir?: string;
-  /** Worktrees a finished run left because they hold unpushed or uncommitted work. */
-  keptTrees?: string[];
-  /** The latest launch's process identity (`X-Synap-Process`), what its runner row is keyed by. */
-  process?: string;
-  /** The model the run's Claude Code said it runs (its stream's `init`), reported as `X-Synap-Model`. */
-  model?: string;
-  /** The quiet period (its `quietSince`, "" when the pod gave none) this run was last resumed for. */
-  resumedQuietSince?: string;
-  /** The latest launch's end, not yet recorded on the pod (`settle`): retried each tick until it lands. */
-  unsettled?: PendingSettle;
-  /** When the latest end was recorded on the pod. */
-  settledAt?: string;
-}
-
-/**
- * A run's end the pod has not heard yet, saved before the first try so that a
- * crash or an MCP blip between the local save and the pod write loses nothing:
- * the next tick (of this worker, or of the next one after a restart) retries it.
- * It names its own launch, so a later resume of the same session never changes
- * which runner it ends or which Result post it is.
- */
-export interface PendingSettle {
-  /** The launch's process identity and conversation: what the pod's runner row is keyed by. */
-  process?: string;
-  claudeSessionId?: string;
-  /** The verdict to record; absent: the pod only hears the runner ended. */
-  verdict?: { status: VerdictStatus; sentence: string };
-  /** How the launch's process ended (`runExit`), sent as `X-Synap-Run-Exit`. */
-  exit?: string;
-  /** The Result post's `idempotencyKey`: a retry returns the post that already landed. */
-  key: string;
-  attempts: number;
-}
-
-/** A handed session this worker does not take (`--protocols`): not read or launched again while it stands. */
-export interface RefusedRecord {
-  protocol: WorkerProtocol;
-  /** When it was refused; it stands for {@link REWAKE_MS} from then (`refusalStands`). */
-  at: string;
-}
-
-/**
- * A refusal stands for REWAKE_MS (the waker's re-wake period) from when it was
- * said; then the session is read again, since its protocol may have changed (a
- * playbook attached later), and refused again, re-stamped, if it is still not
- * this worker's. An unreadable time does not stand.
- */
-export function refusalStands(r: Pick<RefusedRecord, "at"> | undefined, now: number): boolean {
-  if (!r) return false;
-  const at = Date.parse(r.at);
-  return Number.isFinite(at) && now - at < REWAKE_MS;
-}
-
-export interface WorkerState {
-  runs: Record<string, RunRecord>;
-  /**
-   * Sessions refused by protocol, kept across processes: a `--once` worker the
-   * waker starts every 15 min must not read and refuse them again while the
-   * refusal stands (`refusalStands`). Dropped when the session is no longer
-   * handed, or when a worker that takes its protocol starts.
-   */
-  refused?: Record<string, RefusedRecord>;
-}
-
 // ─── pure helpers (tested) ────────────────────────────────────────────────────
 
-export { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS };
 /**
  * After the timeout's SIGTERM, a run that has not exited gets SIGKILL this much
  * later; this much after that, its output pipes are closed (a process that
  * escaped its group still holds them) so the run ends and settles.
  */
 export const RUN_KILL_GRACE_MS = 10_000;
-/** A print run is its own process group (not on Windows): a stop reaches what it started. */
-const RUN_DETACHED = process.platform !== "win32";
-
-/** Signal a print run and, when it leads its own process group, everything it started. */
-function signalRun(child: ChildProcess, sig: NodeJS.Signals): void {
-  if (RUN_DETACHED && child.pid) {
-    // empty-ok: the group is gone or cannot be signalled; the child itself is signalled below
-    try {
-      process.kill(-child.pid, sig);
-      return;
-    } catch {}
-  }
-  child.kill(sig);
-}
+/** Signal a print run and, when it leads its own process group (not on Windows), everything it started. */
+const signalRun = (child: ChildProcess, sig: NodeJS.Signals): void => signalChild(child, sig, OWN_GROUP);
 
 /** How much of a program run's output is kept to read its verdict from. */
 const PROGRAM_OUTPUT_KEEP = 64 * 1024;
 
-/** "30s" | "2m" | "1h" | "45" (seconds) → milliseconds. */
-export function parseInterval(raw: string | undefined, fallbackMs = 30_000): number {
-  if (!raw) return fallbackMs;
-  const m = /^(\d+)(ms|s|m|h)?$/.exec(raw.trim());
-  if (!m) throw new Error(`Invalid interval "${raw}" — use e.g. 30s, 2m`);
-  const n = Number(m[1]);
-  const unit = m[2] ?? "s";
-  return unit === "ms" ? n : unit === "s" ? n * 1000 : unit === "m" ? n * 60_000 : n * 3_600_000;
-}
 
 /**
  * The pod hands this agent its work through a provider binding (reach
@@ -416,62 +303,6 @@ export function pickNew(
     .slice(0, slots);
 }
 
-/**
- * The pod MCP server every run gets, under this name, carrying the WORKER
- * AGENT's own key. Runs never inherit the server in ~/.claude.json: whatever
- * key that file holds (a `synap login --reconnect` on the box rewrites it with
- * another agent's) would decide who the run posts as, and the worker would
- * then read its own posts as follow-ups (2026-10-20).
- */
-export const RUN_MCP_SERVER = "synap-worker";
-
-/**
- * The provider every run's model is served by: Anthropic, on the account's
- * subscription. By construction of the run's environment (`workerEnv`): no
- * `ANTHROPIC_*` (key, token, base URL) and no provider switch
- * (`RUN_ENV_BLOCKLIST`) reaches it. Reported as `X-Synap-Model-Provider`.
- */
-export const WORKER_MODEL_PROVIDER = "anthropic";
-
-export function runMcpConfig(
-  podUrl: string,
-  apiKey: string,
-  /** The run's Claude session id: names the conversation to the pod, one id across resumes. */
-  claudeSessionId?: string,
-  /** The launch's process identity (`runProcessIdentity`): the pod keeps one runner row per process. */
-  processIdentity?: string,
-  /** The model the run is known to use (a resume: what its first launch said), when known. */
-  model?: string,
-  /**
-   * The focus session the run works (`X-Synap-Session`: the pod records the runner row on it),
-   * and how its worker runs (`once` for a `--once` worker), sent with the worker's runner stamp.
-   */
-  run: { sessionId?: string; mode?: "once" } = {}
-): { mcpServers: Record<string, unknown> } {
-  const conversation = claudeCodeConversation(claudeSessionId);
-  return {
-    mcpServers: {
-      [RUN_MCP_SERVER]: {
-        type: "http",
-        url: `${podUrl.replace(/\/+$/, "")}/mcp`,
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          ...clientHeader("synap-worker"),
-          ...(conversation ? { [CONVERSATION_HEADER]: conversation } : {}),
-          // A headless run calls the pod only inside its turn, so while it calls it is busy (a
-          // wait for the person's answer included, as the bridge reports an interactive turn).
-          // Its end is reported by the worker when the process exits (`runEndHeaders`).
-          ...(conversation && processIdentity ? { [PROCESS_HEADER]: processIdentity, [RUNNER_STATE_HEADER]: "busy" } : {}),
-          ...(run.sessionId ? { [SESSION_HEADER]: run.sessionId } : {}),
-          // Which program launched it (the pod's `launched_by`); a `once` run never stamps the key served.
-          ...workerRunnerHeader(undefined, run.mode),
-          // What the run runs on: the provider always (the subscription), the model once known.
-          ...modelHeaders(model, WORKER_MODEL_PROVIDER),
-        },
-      },
-    },
-  };
-}
 
 /**
  * A launch's process identity, `<host>:<pid>:<startedAtMs>` (the pod's
@@ -483,43 +314,6 @@ export function runProcessIdentity(launchedAtMs: number, hostname: string = os.h
   return processIdentity(hostname, pid, launchedAtMs);
 }
 
-/**
- * The headers of the worker's calls once a run's process exited: the run's
- * process (the worker's own `runProcessIdentity`), state `ended`, so the pod ends
- * that runner at once rather than when its live window runs out, with how it ended
- * when known: its exit (`X-Synap-Run-Exit`, `runExit`) and its verdict's status
- * (`X-Synap-Run-Verdict`). The run's focus session (`X-Synap-Session`) and the
- * worker's runner stamp ride along, as in the run's own config. Keyed on what the
- * worker always knows: a run that died before Claude Code named its conversation (a
- * login failure, a missing binary) is still reported, its conversation sent only
- * when known. None only for a record with no process (one from before processes).
- */
-export function runEndHeaders(
-  rec: Pick<RunRecord, "claudeSessionId" | "process" | "model"> & {
-    sessionId?: string;
-    exit?: string;
-    verdict?: { status: VerdictStatus };
-  },
-  mode?: "once"
-): Record<string, string> | undefined {
-  if (!rec.process) return undefined;
-  const conversation = claudeCodeConversation(rec.claudeSessionId);
-  return {
-    ...(conversation ? { [CONVERSATION_HEADER]: conversation } : {}),
-    [PROCESS_HEADER]: rec.process,
-    [RUNNER_STATE_HEADER]: "ended",
-    ...(rec.sessionId ? { [SESSION_HEADER]: rec.sessionId } : {}),
-    ...workerRunnerHeader(undefined, mode),
-    ...modelHeaders(rec.model, WORKER_MODEL_PROVIDER),
-    ...(rec.exit ? { [RUN_EXIT_HEADER]: rec.exit } : {}),
-    ...(rec.verdict ? { [RUN_VERDICT_HEADER]: rec.verdict.status } : {}),
-  };
-}
-
-/** How a run's process ended, as the pod reads it: its exit code, or the name of the signal that stopped it. */
-export function runExit(rec: Pick<RunRecord, "exitCode" | "exitSignal">): string | undefined {
-  return typeof rec.exitCode === "number" ? String(rec.exitCode) : rec.exitSignal;
-}
 
 /** Writes the run config owner-only (it holds the key) and returns its path. */
 export function writeRunMcpConfig(dir: string, config: { mcpServers: Record<string, unknown> }, name = "mcp.json"): string {
@@ -536,6 +330,50 @@ export const DESIGN_EXTRA_TOOLS = ["Artifact", "ToolSearch"];
 
 /** The tools a work-folder run adds: skills (the HyperFrames workflow is one). */
 export const WORK_FOLDER_EXTRA_TOOLS = ["Skill"];
+
+/**
+ * THE argv of a Claude Code run, a print run (`claude -p`, stream-json) or a
+ * design run (`claude --bg`). Every run gets `--strict-mcp-config`: only the
+ * run's own MCP config (`runMcpConfig`) connects, never a project's `.mcp.json`
+ * or the servers in the person's `~/.claude.json` (an unattended run would act
+ * through them, and a new project server stops a `--bg` run on a prompt nobody
+ * answers). Permissions: a tool outside the list is never asked about (print:
+ * `acceptEdits` with the tools listed; bg: `dontAsk`, which denies it).
+ */
+export function claudeRunArgs(p: {
+  mode: "print" | "bg";
+  prompt: string;
+  mcpConfigPath: string;
+  /** The conversation a resume continues; a fresh run names its own (`sessionId`). */
+  resumeId?: string;
+  sessionId: string;
+  skipPermissions?: boolean;
+  allowedTools: string[];
+}): string[] {
+  const conversation = p.resumeId ? ["--resume", p.resumeId] : ["--session-id", p.sessionId];
+  const mcp = ["--strict-mcp-config", "--mcp-config", p.mcpConfigPath];
+  if (p.mode === "bg") {
+    return [
+      "--bg",
+      ...conversation,
+      p.prompt,
+      ...mcp,
+      ...(p.skipPermissions
+        ? ["--dangerously-skip-permissions"]
+        : ["--permission-mode", "dontAsk", "--allowedTools", p.allowedTools.join(",")]),
+    ];
+  }
+  return [
+    "-p",
+    p.prompt,
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    ...mcp,
+    ...conversation,
+    ...(p.skipPermissions ? ["--dangerously-skip-permissions"] : ["--permission-mode", "acceptEdits", "--allowedTools", ...p.allowedTools]),
+  ];
+}
 
 /** The protocol the launched Claude Code follows for one handed session. */
 export function buildWorkerPrompt(p: {
@@ -665,168 +503,6 @@ export function workerEnv(
   return env;
 }
 
-// ─── usage limits (stream-json and transcript) ────────────────────────────────
-
-/**
- * The `error` values Claude Code puts on an API-error assistant message that
- * mean the ACCOUNT is out (SDKAssistantMessage.error; transcript `error`).
- * Verified on Claude Code 2.1.309 (and present in 2.1.296): a usage limit is
- * `error: "rate_limit"`, `apiError: "usage_limit_reached"`, status 429, with
- * `apiErrorParams.rate_limit_info.resetsAt` (epoch seconds) — 507 such
- * entries in this Mac's transcripts, text "You've hit your session limit ·
- * resets 7:30am". `billing_error` = out of credits.
- */
-const LIMIT_ERRORS = new Set(["rate_limit", "billing_error"]);
-
-export interface LimitHit {
-  error: string;
-  /** When the limit lifts (ms), when Claude Code said. */
-  resetsAt?: number;
-}
-
-/** What one run's events say about how it ended. */
-export interface RunEnd {
-  claudeSessionId?: string;
-  /** The model the stream's `init` names, when it is an id the pod keeps. */
-  model?: string;
-  /** The `result` text (stream) or the last main assistant text (transcript). */
-  text?: string;
-  /** Set when the run's LAST main-thread turn was refused by a usage limit. */
-  limit?: LimitHit;
-  isError?: boolean;
-  /**
-   * The Claude API error category the run last hit and no healthy turn got past
-   * (`system/api_retry`'s `error`, or an API-error assistant message's): authentication_failed,
-   * billing_error, rate_limit, overloaded… Read only to say why a run failed (`failureReason`).
-   */
-  apiError?: string;
-  /** The `result` said the login failed (Claude Code prints that failure as the result). */
-  authFailed?: boolean;
-  /** MCP servers that did not start: `system/init`'s `mcp_server_errors`, and `mcp_servers` with status `failed`. */
-  mcpFailed?: string[];
-  /** Plugins that did not load: `system/init`'s `plugin_errors`. */
-  pluginFailed?: string[];
-}
-
-/** The names in an init array (`mcp_server_errors[].name`, `plugin_errors[].plugin`), at most 5. */
-function initNames(list: unknown, key: "name" | "plugin", keep: (o: Record<string, unknown>) => boolean = () => true): string[] {
-  if (!Array.isArray(list)) return [];
-  return list
-    .filter((o): o is Record<string, unknown> => !!o && typeof o === "object" && keep(o as Record<string, unknown>))
-    .map((o) => o[key])
-    .filter((n): n is string => typeof n === "string" && n.length > 0)
-    .slice(0, 5);
-}
-
-/**
- * A `result` text that says the run could not sign in (Claude Code prints a login
- * failure as the run's result on stdout): "Not logged in · Please run /login",
- * "Invalid API key · Please run /login", "Failed to authenticate: OAuth session expired".
- */
-const AUTH_FAILURE_TEXT = /not logged in|please run \/login|invalid api key|failed to authenticate|oauth (?:session|token) (?:has )?expired/i;
-
-/**
- * Why a run could not do its work, in plain words, from its own events; undefined
- * when they say nothing. A usage limit is not here: it has its own path (`endedOnLimit`).
- */
-export function failureReason(end: RunEnd): string | undefined {
-  const why: string[] = [];
-  if (end.authFailed || end.apiError === "authentication_failed") {
-    why.push("needs a login on this computer: run `claude` once and sign in");
-  } else if (end.apiError) {
-    why.push(API_ERROR_WORDS[end.apiError] ?? `the Claude API failed (${end.apiError})`);
-  }
-  if (end.mcpFailed?.length) {
-    why.push(`${end.mcpFailed.length === 1 ? "an MCP server" : "MCP servers"} failed to start: ${end.mcpFailed.join(", ")}`);
-  }
-  if (end.pluginFailed?.length) {
-    why.push(`${end.pluginFailed.length === 1 ? "a plugin" : "plugins"} failed to load: ${end.pluginFailed.join(", ")}`);
-  }
-  return why.length ? why.join("; ") : undefined;
-}
-
-/** `system/api_retry`'s error categories (Claude Code's headless docs), as the room reads them. */
-const API_ERROR_WORDS: Record<string, string> = {
-  oauth_org_not_allowed: "this computer's Claude login belongs to an organization that may not use it: sign in with another account",
-  account_on_hold: "the Claude account is on hold",
-  billing_error: "the Claude account has a billing problem (out of credits)",
-  rate_limit: "rate limited by the Claude API",
-  overloaded: "the Claude API was overloaded",
-  model_not_found: "the model was not found",
-  server_error: "the Claude API failed (server error)",
-  cloud_credential_error: "the cloud provider's credentials were refused",
-};
-
-function epochToMs(v: unknown): number | undefined {
-  return typeof v === "number" && Number.isFinite(v) ? v * 1000 : undefined;
-}
-
-/**
- * Fold one event (a stream-json line of `claude -p`, or a transcript line of
- * a background session — the two spell the fields differently) into the run's
- * ending. A later healthy assistant message clears an earlier limit: only a
- * run whose last turn hit the limit "ended on a limit".
- */
-export function foldRunEvent(end: RunEnd, ev: Record<string, unknown>, rejectedResetsAt?: { at?: number }): RunEnd {
-  const type = ev.type;
-  if (type === "system" && ev.subtype === "init") {
-    const mcpFailed = [
-      ...new Set([
-        ...initNames(ev.mcp_server_errors, "name"),
-        ...initNames(ev.mcp_servers, "name", (o) => o.status === "failed"),
-      ]),
-    ];
-    const pluginFailed = initNames(ev.plugin_errors, "plugin");
-    const next: RunEnd = {
-      ...end,
-      ...(mcpFailed.length ? { mcpFailed } : {}),
-      ...(pluginFailed.length ? { pluginFailed } : {}),
-    };
-    if (typeof ev.session_id !== "string" || end.claudeSessionId) return next;
-    const model = typeof ev.model === "string" ? reportableModel(ev.model) : undefined;
-    return { ...next, claudeSessionId: ev.session_id, ...(model ? { model } : {}) };
-  }
-  if (type === "system" && ev.subtype === "api_retry") {
-    return typeof ev.error === "string" && ev.error ? { ...end, apiError: ev.error } : end;
-  }
-  if (type === "rate_limit_event") {
-    const info = ev.rate_limit_info as { status?: string; resetsAt?: number } | undefined;
-    if (info?.status === "rejected" && rejectedResetsAt) rejectedResetsAt.at = epochToMs(info.resetsAt);
-    return end;
-  }
-  if (type === "assistant") {
-    // Subagent turns (parent_tool_use_id / isSidechain) never decide how the run ended.
-    if (ev.parent_tool_use_id || ev.isSidechain) return end;
-    const error = typeof ev.error === "string" ? ev.error : undefined;
-    if (error && LIMIT_ERRORS.has(error)) {
-      const params = (ev.api_error_params ?? ev.apiErrorParams) as { rate_limit_info?: { resetsAt?: number } } | undefined;
-      return { ...end, limit: { error, resetsAt: epochToMs(params?.rate_limit_info?.resetsAt) ?? rejectedResetsAt?.at } };
-    }
-    if (error || ev.isApiErrorMessage) return error ? { ...end, apiError: error } : end;
-    const content = (ev.message as { content?: unknown } | undefined)?.content;
-    const text = Array.isArray(content)
-      ? content
-          .filter((b): b is { type: string; text: string } => !!b && (b as { type?: unknown }).type === "text" && typeof (b as { text?: unknown }).text === "string")
-          .map((b) => b.text)
-          .join("\n")
-      : undefined;
-    return { ...end, limit: undefined, apiError: undefined, ...(text ? { text } : {}) };
-  }
-  if (type === "result") {
-    const next: RunEnd = { ...end, isError: ev.is_error === true };
-    if (typeof ev.result === "string") next.text = ev.result;
-    if (next.isError && typeof ev.result === "string" && AUTH_FAILURE_TEXT.test(ev.result)) next.authFailed = true;
-    if (ev.api_error_status === 429 && !next.limit) next.limit = { error: "rate_limit", resetsAt: rejectedResetsAt?.at };
-    return next;
-  }
-  return end;
-}
-
-/** A run that printed its WORKER-RESULT verdict finished its protocol: never a limit. */
-export function endedOnLimit(end: RunEnd): LimitHit | undefined {
-  if (workerVerdict(end.text)) return undefined;
-  return end.limit;
-}
 
 /** How long an account stays out after a limit with no reset time given. */
 export function limitUntil(hit: LimitHit, now: number): number {
@@ -868,14 +544,6 @@ export function isDesignSession(getSessionText: string): boolean {
   return o.outcomes.some((x) => x?.kind === DESIGN_OUTCOME_KIND);
 }
 
-// ─── protocols ────────────────────────────────────────────────────────────────
-
-/**
- * `code`: a git worktree, a `devbox/<id>` branch, a draft PR, room `QUESTION:`s.
- * `work-folder`: a folder per session, no git, outputs filed to the pod, asks
- * through the session's human-owned slots.
- */
-export type WorkerProtocol = "code" | "work-folder";
 
 /** The run params that name a repository — the ones the pod's dispatch path mounts (`repoInputs`, external-agent-executor.ts). */
 export const REPO_PARAM_KEYS = ["repo", "repos", "branch"] as const;
@@ -934,25 +602,6 @@ export function sessionProtocol(getSessionText: string): WorkerProtocol {
   return "work-folder";
 }
 
-export const WORKER_PROTOCOLS: readonly WorkerProtocol[] = ["code", "work-folder"];
-
-/**
- * `--protocols`: the protocols a worker takes. Absent = every protocol. An
- * unknown or empty list THROWS: a typo must never quietly widen (or empty)
- * what a computer runs.
- */
-export function parseProtocols(list: string | undefined): ReadonlySet<WorkerProtocol> {
-  if (list === undefined) return new Set(WORKER_PROTOCOLS);
-  const names = list
-    .split(",")
-    .map((t) => t.trim())
-    .filter(Boolean);
-  const bad = names.filter((n) => !(WORKER_PROTOCOLS as readonly string[]).includes(n));
-  if (bad.length || !names.length) {
-    throw new Error(`--protocols takes ${WORKER_PROTOCOLS.join(", ")} (comma-separated); got "${list}"`);
-  }
-  return new Set(names as WorkerProtocol[]);
-}
 
 /** The one room line a session gets when this worker does not take its protocol. */
 export function refusedProtocolLine(protocol: WorkerProtocol, takes: ReadonlySet<WorkerProtocol>): string {
@@ -1036,77 +685,6 @@ export const BG_BLOCKED_MAX_MS = 15 * 60_000;
 /** A background run not yet listed, or listed with nothing new, is waited for this long after launch. */
 export const BG_SETTLE_MS = 2 * 60_000;
 
-/** The final `WORKER-RESULT:` line of a run's result text, if present. */
-export function workerVerdict(resultText: string | undefined): string | undefined {
-  if (!resultText) return undefined;
-  const lines = resultText.trim().split(/\r?\n/);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const m = /WORKER-RESULT:\s*(.+)$/.exec(lines[i]);
-    if (m) return m[1].trim();
-  }
-  return undefined;
-}
-
-export type VerdictStatus = "done" | "blocked" | "failed";
-
-/**
- * `done — <sentence>` (a `workerVerdict`) → its status and sentence; anything
- * else is no verdict. The prompt's own template echoed back
- * (`done | blocked | failed — …`) names no status: it is no verdict either.
- */
-export function parseVerdict(verdict: string | undefined): { status: VerdictStatus; sentence: string } | undefined {
-  const m = /^(done|blocked|failed)\b\s*(?:[—–:-]+\s*)?(.*)$/i.exec(verdict?.trim() ?? "");
-  if (!m || m[2].startsWith("|")) return undefined;
-  return { status: m[1].toLowerCase() as VerdictStatus, sentence: m[2].trim() };
-}
-
-/**
- * The verdict the session hears, given how the process ended: `done` only from
- * a run that exited cleanly; a run that said `done` and then exited non-zero is
- * `failed`, with what it said kept. `blocked` and `failed` stand as they are.
- */
-export function verdictForExit(
-  v: { status: VerdictStatus; sentence: string },
-  exitedOk: boolean,
-  exitCode?: number | null
-): { status: VerdictStatus; sentence: string } {
-  if (v.status !== "done" || exitedOk) return v;
-  const how = typeof exitCode === "number" ? `the run exited ${exitCode}` : "the run did not end cleanly";
-  return { status: "failed", sentence: `${how}${v.sentence ? `; it said done — ${v.sentence}` : ""}` };
-}
-
-/** The one room line a verdict becomes. */
-export function verdictRoomLine(v: { status: VerdictStatus; sentence: string }): string {
-  return `Result: ${v.status}${v.sentence ? ` — ${v.sentence}` : ""}`;
-}
-
-/**
- * What the room hears from a run that FAILED without a verdict (it crashed,
- * exited non-zero without `WORKER-RESULT:`, sat blocked, vanished, ran out of
- * usage-limit resumes, or the worker restarted under it): how it ended and the
- * reason the record keeps, on one line.
- */
-export function deadRunSentence(rec: Pick<RunRecord, "result" | "exitCode" | "exitSignal">): string {
-  const how =
-    typeof rec.exitCode === "number"
-      ? `the run exited ${rec.exitCode} without a verdict`
-      : rec.exitSignal
-        ? `the run was stopped by ${rec.exitSignal} without a verdict`
-        : "the run ended without a verdict";
-  const why = (rec.result ?? "").replace(/\s+/g, " ").trim();
-  const line = why ? `${how}: ${why}` : how;
-  return line.length > 300 ? `${line.slice(0, 299)}…` : line;
-}
-
-/**
- * The verdict line of a run that exited cleanly without a `WORKER-RESULT:`
- * line (a Claude run or a program run): what it printed, as `blocked` for a
- * person to judge, never a `done` that would claim a deliverable on prose.
- */
-export function noVerdictLine(program: string, printed: string | undefined, why?: string): string {
-  const tail = (printed ?? "").replace(/\s+/g, " ").trim().slice(-200);
-  return `blocked — ${program} ended without a WORKER-RESULT line${why ? ` (${why})` : ""}; ${tail ? `it printed: ${tail}` : "it printed nothing"}`;
-}
 
 /**
  * At most this many tries to record one run's end on the pod. A retry runs
@@ -1114,31 +692,6 @@ export function noVerdictLine(program: string, printed: string | undefined, why?
  */
 export const MAX_SETTLE_ATTEMPTS = 10;
 
-/**
- * The end a run owes the pod, given what it said and how its process ended:
- * its verdict (`verdictForExit`), or for a run that failed without one a
- * synthesised `failed` (`deadRunSentence`), so a dead run is never silent.
- * `undefined` when there is nothing to tell (no verdict, not failed, and no
- * runner to end).
- */
-export function pendingSettle(rec: RunRecord, verdictLine: string | undefined, exitedOk: boolean): PendingSettle | undefined {
-  const said = parseVerdict(verdictLine);
-  const verdict = said
-    ? verdictForExit(said, exitedOk, rec.exitCode)
-    : rec.status === "failed"
-      ? { status: "failed" as const, sentence: deadRunSentence(rec) }
-      : undefined;
-  if (!verdict && !runEndHeaders(rec)) return undefined;
-  const exit = runExit(rec);
-  return {
-    process: rec.process,
-    claudeSessionId: rec.claudeSessionId,
-    ...(verdict ? { verdict } : {}),
-    ...(exit ? { exit } : {}),
-    key: `result:${rec.sessionId}:${rec.process ?? rec.launchedAt ?? rec.startedAt}`,
-    attempts: 0,
-  };
-}
 
 /**
  * Outcome kinds a verdict never claims: a pull request is delivered only when
@@ -1282,54 +835,6 @@ export function buildFollowUpPrompt(messages: RoomMessage[]): string {
   ].join("\n");
 }
 
-// ─── state ────────────────────────────────────────────────────────────────────
-
-function stateDir(agent: string): string {
-  return path.join(os.homedir(), ".synap", "worker", agent);
-}
-
-/**
- * Runs recorded by the `feat/worker-non-code-sessions` build (the CRM worker,
- * Oct 2026) carry `protocol: "task"`: a playbook run over pod data, worked in
- * the worker's own `--cwd` with no folder of its own. That is the work-folder
- * protocol now. A follow-up resumes it as one, in the folder it ran in (Claude
- * finds a conversation by its cwd), never as a code run.
- */
-export function upgradeLegacyRuns(state: WorkerState, cwd: string): number {
-  let n = 0;
-  for (const r of Object.values(state.runs)) {
-    if ((r.protocol as string | undefined) !== "task") continue;
-    r.protocol = "work-folder";
-    r.workDir ??= cwd;
-    n++;
-  }
-  return n;
-}
-
-function loadState(agent: string): WorkerState {
-  const file = path.join(stateDir(agent), "state.json");
-  if (!fs.existsSync(file)) return { runs: {} };
-  return JSON.parse(fs.readFileSync(file, "utf8")) as WorkerState;
-}
-
-/**
- * The sessions `agent`'s worker refused by protocol whose refusal still stands
- * and that a worker taking `takes` would refuse again (what the waker skips;
- * an expired one is wakeable). THROWS when the state file cannot be read: that
- * is not "nothing refused".
- */
-export function refusedSessionIds(agent: string, takes: ReadonlySet<WorkerProtocol>, now: number = Date.now()): Set<string> {
-  const refused = loadState(agent).refused ?? {};
-  return new Set(Object.keys(refused).filter((id) => !takes.has(refused[id].protocol) && refusalStands(refused[id], now)));
-}
-
-function saveState(agent: string, state: WorkerState): void {
-  const dir = stateDir(agent);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmp = path.join(dir, "state.json.tmp");
-  writeSecretFile(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, path.join(dir, "state.json"));
-}
 
 function say(line: string): void {
   process.stdout.write(`[synap worker ${new Date().toISOString()}] ${line}\n`);
@@ -1380,11 +885,12 @@ export interface WorkerDeps {
 
 export interface Worker {
   tick(): Promise<{ handed: number; launched: number }>;
-  /** Re-read the background runs' state (design runs). */
+  /** Re-read the background runs' state (design runs), and end a previous worker's print runs once they are gone. */
   watch(): Promise<void>;
   /** The poll that names the runs still alive (`X-Synap-Running`), its reply unread; nothing while none is. */
   heartbeat(): Promise<void>;
   waitForChildren(): Promise<void>;
+  /** Runs this process holds no child of: background (design) runs, and print runs a previous worker left that are being stopped. */
   backgroundRunning(): number;
   stop(): void;
   readonly state: WorkerState;
@@ -1445,16 +951,48 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   const state = loadState(agent);
   const upgraded = upgradeLegacyRuns(state, cwd);
   if (upgraded) log(`${upgraded} run${upgraded === 1 ? "" : "s"} recorded under the old task protocol now resume${upgraded === 1 ? "s" : ""} as work-folder runs, in ${cwd}`);
+  /**
+   * Runs recorded `running` that this process did not start (52374925):
+   *  - one whose worker (`RunRecord.worker`) is still that live process is a
+   *    PEER's (two workers of one agent: a service and a `--once` the waker
+   *    started): left as it is, never touched;
+   *  - a print run whose worker is gone but whose own process is still the one
+   *    it launched (`sameProcess`: a reused pid is never taken for it) is an
+   *    ORPHAN: a print run is its own process group, which outlives a worker that
+   *    was killed (SIGKILL, a crash). The rule: STOPPED, never adopted: nobody
+   *    reads its output any more, so its verdict and its usage limit can never be
+   *    read, and its timer died with the old worker. It gets SIGTERM now and
+   *    SIGKILL {@link RUN_KILL_GRACE_MS} later (`reapOrphans`), stays `running`
+   *    (named live on every poll) while any process of its group runs, and its end
+   *    is reported only once the group is gone. On Windows, where a run leads no
+   *    group, it is marked failed as before, never signalled;
+   *  - anything else ended with its worker: failed, and said.
+   * `orphans`: session id → when it was told to stop.
+   */
+  const orphans = new Map<string, number>();
   for (const r of Object.values(state.runs)) {
-    // A print run dies with this process. A background run outlives it and is
-    // watched again — unless it never got its id (the worker died mid-launch).
-    if (r.status === "running" && (r.mode !== "bg" || !r.bgId)) {
-      r.status = "failed";
-      r.result = "worker restarted while this run was in flight";
-      r.finishedAt = iso();
-      // Its runner never heard it end and its room never heard why: both are owed (the first tick settles them).
-      r.unsettled = pendingSettle(r, undefined, false);
+    // A background run outlives this process and is watched again — unless it never got its id (the worker died mid-launch).
+    if (r.status !== "running" || (r.mode === "bg" && r.bgId)) continue;
+    if (r.worker && r.worker.pid !== process.pid && sameProcess(r.worker.pid, r.worker.startedAt)) {
+      log(`session ${r.sessionId}: its run belongs to another worker of ${agent} still running (pid ${r.worker.pid}); left to it`);
+      continue;
     }
+    const launched = Date.parse(r.launchedAt ?? r.startedAt);
+    // Its leader still the process it launched, or (Claude ended on its broken pipe) a leader gone while its
+    // group runs on, launched recently enough that the group id is still the run's (an old one may be reused).
+    const runAlive =
+      sameProcess(r.pid, launched) || (!processAlive(r.pid) && groupAlive(r.pid) && now() - launched <= runTimeoutMs + 2 * RUN_KILL_GRACE_MS);
+    if (OWN_GROUP && r.mode !== "bg" && runAlive) {
+      signalTree(r.pid, "SIGTERM");
+      orphans.set(r.sessionId, now());
+      log(`session ${r.sessionId}: a previous worker's run is still running (pid ${r.pid}); it is stopped, and reported once it has ended`);
+      continue;
+    }
+    r.status = "failed";
+    r.result = "worker restarted while this run was in flight";
+    r.finishedAt = iso();
+    // Its runner never heard it end and its room never heard why: both are owed (the first tick settles them).
+    r.unsettled = pendingSettle(r, undefined, false);
   }
   // A session refused under other --protocols is read again by a worker that takes it.
   for (const [id, r] of Object.entries(state.refused ?? {})) if (takes.has(r.protocol)) delete state.refused![id];
@@ -1484,7 +1022,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   const children = new Map<string, ChildProcess>();
   const sweeps = new Set<Promise<void>>();
   const bgRunning = () => Object.values(state.runs).filter((r) => r.status === "running" && r.mode === "bg");
-  const active = () => children.size + bgRunning().length;
+  const active = () => children.size + bgRunning().length + orphans.size;
 
   const who = engine.kind === "program"
     ? `${engineLine(engine)}, runs stopped after ${runTimeoutLabel}`
@@ -1685,7 +1223,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       cwd: runCwd,
       env: stripWakeEnv(baseEnv, engine.wake.envStrip),
       stdio: ["ignore", "pipe", "pipe"],
-      detached: RUN_DETACHED,
+      detached: OWN_GROUP,
     });
     children.set(item.id, child);
     record.pid = child.pid;
@@ -1809,6 +1347,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       workDir,
       treeDir,
       process: processIdentity,
+      // Which worker holds it: a second worker of this agent leaves it alone while this one lives.
+      worker: THIS_PROCESS,
     };
     const record: RunRecord =
       how.kind !== "fresh" && prior
@@ -1844,20 +1384,16 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     if (engine.kind === "program") return launchProgram(item, record, prompt, protocol, runCwd, workDir, treeDir, env, what);
 
     if (design) {
-      // `claude --bg` is the mode that has the Artifact tool. --strict-mcp-config: a
-      // project .mcp.json would stop it on an interactive "new MCP servers" prompt.
-      // dontAsk: a tool outside the list is denied, never a prompt nobody answers.
-      const args = [
-        "--bg",
-        ...(resumeId ? ["--resume", resumeId] : ["--session-id", runSessionId]),
+      // `claude --bg` is the mode that has the Artifact tool.
+      const args = claudeRunArgs({
+        mode: "bg",
         prompt,
-        "--strict-mcp-config",
-        "--mcp-config",
         mcpConfigPath,
-        ...(opts.skipPermissions
-          ? ["--dangerously-skip-permissions"]
-          : ["--permission-mode", "dontAsk", "--allowedTools", [...allowed, ...DESIGN_EXTRA_TOOLS].join(",")]),
-      ];
+        resumeId,
+        sessionId: runSessionId,
+        skipPermissions: opts.skipPermissions,
+        allowedTools: [...allowed, ...DESIGN_EXTRA_TOOLS],
+      });
       if (opts.dryRun) {
         record.status = "done";
         record.result = `dry run: would launch ${claudeBin} --bg in ${cwd}${on}`;
@@ -1884,10 +1420,15 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       return true;
     }
 
-    const args = ["-p", prompt, "--output-format", "stream-json", "--verbose", "--mcp-config", mcpConfigPath];
-    args.push(...(resumeId ? ["--resume", resumeId] : ["--session-id", runSessionId]));
-    if (opts.skipPermissions) args.push("--dangerously-skip-permissions");
-    else args.push("--permission-mode", "acceptEdits", "--allowedTools", ...allowed, ...(workDir ? WORK_FOLDER_EXTRA_TOOLS : []));
+    const args = claudeRunArgs({
+      mode: "print",
+      prompt,
+      mcpConfigPath,
+      resumeId,
+      sessionId: runSessionId,
+      skipPermissions: opts.skipPermissions,
+      allowedTools: [...allowed, ...(workDir ? WORK_FOLDER_EXTRA_TOOLS : [])],
+    });
 
     if (opts.dryRun) {
       record.status = "done";
@@ -1905,7 +1446,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     }
     fs.mkdirSync(runsDir, { recursive: true, mode: 0o700 });
     const out = fs.createWriteStream(path.join(runsDir, `${item.id}.jsonl`), { flags: "a", mode: 0o600 });
-    const child = spawn(claudeBin, args, { cwd: runCwd, env, stdio: ["ignore", "pipe", "pipe"], detached: RUN_DETACHED });
+    const child = spawn(claudeBin, args, { cwd: runCwd, env, stdio: ["ignore", "pipe", "pipe"], detached: OWN_GROUP });
     children.set(item.id, child);
     record.pid = child.pid;
     save();
@@ -2004,7 +1545,26 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     await settleOwed(rec);
   };
 
+  /** A previous worker's print runs being stopped (`orphans`): SIGKILL after the grace, ended once their group is gone. */
+  const reapOrphans = async () => {
+    for (const [id, since] of [...orphans]) {
+      const rec = state.runs[id];
+      if (rec && groupAlive(rec.pid)) {
+        if (now() - since >= RUN_KILL_GRACE_MS) signalTree(rec.pid, "SIGKILL");
+        continue;
+      }
+      orphans.delete(id);
+      if (!rec) continue;
+      rec.status = "failed";
+      rec.result = "worker restarted while this run was in flight; its process group was stopped";
+      rec.finishedAt = iso();
+      log(`session ${id}: ${rec.result}`);
+      await settle(rec, undefined, false);
+    }
+  };
+
   const watch = async () => {
+    await reapOrphans();
     const running = bgRunning().filter((r) => r.bgId);
     if (!running.length) return;
     const res = await exec(claudeBin, ["agents", "--json", "--all", "--cwd", cwd], {
@@ -2152,7 +1712,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   /** The process identities of this worker's runs still alive: the poll names them (`X-Synap-Running`), their heartbeat. */
   const liveProcesses = () =>
     Object.values(state.runs).flatMap((r) => (r.status === "running" && r.process ? [r.process] : []));
-  const pollHeaders = () => ({ ...workerRunnerHeader(undefined, runnerMode), ...runningHeader(liveProcesses()) });
+  const pollHeaders = () => workerRunHeaders({ running: liveProcesses() }, runnerMode);
   /**
    * The poll alone, its reply unread: what keeps the runs still alive live on the pod
    * while nothing else polls (`--once` waiting for its runs, `waitForRuns`). Nothing to
@@ -2317,7 +1877,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     watch,
     heartbeat,
     state,
-    backgroundRunning: () => bgRunning().length,
+    backgroundRunning: () => bgRunning().length + orphans.size,
     waitForChildren: async () => {
       while (children.size) {
         await Promise.all([...children.values()].map((c) => new Promise((r) => c.once("close", r))));
@@ -2358,6 +1918,31 @@ export async function waitForRuns(
     }
   } finally {
     clearInterval(beat);
+  }
+}
+
+/**
+ * Take this computer's ONE worker of `agent` (`workerPidFile`). Held by another
+ * live worker: a `--once` worker (the waker's) says so and answers undefined,
+ * the work being that worker's; a long-running one (a service) waits for it to
+ * end, said once, then takes it. Answers the release.
+ */
+export async function holdAgentWorker(
+  agent: string,
+  o: { once: boolean; intervalMs: number; say: (line: string) => void; sleep?: (ms: number) => Promise<void> }
+): Promise<(() => void) | undefined> {
+  let said = false;
+  for (;;) {
+    const t = takeProcessFile(workerPidFile(agent));
+    if ("release" in t) return t.release;
+    const who = `another worker of ${agent} runs on this computer (pid ${t.heldBy.pid})`;
+    if (o.once) {
+      o.say(`${who}: it takes ${agent}'s work; this --once worker exits`);
+      return undefined;
+    }
+    if (!said) o.say(`${who}: waiting for it to end, then this worker takes ${agent}'s work`);
+    said = true;
+    await (o.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms))))(o.intervalMs);
   }
 }
 
@@ -2428,6 +2013,10 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   // here; one whose key was copied from another computer does not run.
   await bindAgentToThisComputer(agent, cfg, enrol);
   const intervalMs = parseInterval(opts.interval);
+  // ONE worker of this agent on this computer: its state file is rewritten whole by the worker that holds it.
+  const release = await holdAgentWorker(agent, { once: !!opts.once, intervalMs, say });
+  if (!release) return;
+  process.once("exit", release);
 
   const mcp: McpCallClient = createMcpClient({
     url: `${cfg.podUrl.replace(/\/+$/, "")}/mcp`,
@@ -2458,16 +2047,21 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   // what the person approved on the pod gets installed, updated, removed and
   // checked here, as THIS computer (its own key), one runner per computer.
   const device = createDeviceReporter({ reporter: "worker", log: (l) => say(`device: ${l}`) });
-  // The waker is the computer's one host runner (it alone adds agents): defer to it.
-  const { wakerRunsHostJobs } = await import("./waker.js");
-  const wakerHosts = wakerRunsHostJobs(process.env, { home: os.homedir(), platform: process.platform });
-  if (wakerHosts) say(`host: ${wakerHosts}; this worker runs none`);
-  const host = wakerHosts ? undefined : await startHostRunner(cfg.podUrl, enrol.computerKey, opts, device);
+  // The waker is the computer's one host runner (it alone adds agents): a worker the waker started
+  // (its hosts mark) runs none; any other worker runs one that leases nothing while a waker's runs,
+  // asked again before each pass (a worker started at login before the waker yields once it is up).
+  const { wakerRunsHostJobs, WAKER_HOSTS_ENV } = await import("./waker.js");
+  const wakerHosts = () => wakerRunsHostJobs(process.env, os.homedir());
+  const startedByHostingWaker = process.env[WAKER_HOSTS_ENV] === "1";
+  if (startedByHostingWaker) say(`host: ${wakerHosts()}; this worker runs none`);
+  const host = startedByHostingWaker ? undefined : await startHostRunner(cfg.podUrl, enrol.computerKey, opts, device, wakerHosts);
   // On a timer, not beside each poll: a poll can wait hours (`--interval`, backoff), and
-  // capabilities the pod has not heard about for 30 min are dropped.
-  const stopReporting = device.keepReporting(cfg.podUrl, enrol.computerKey, { hostsServices: !!host || !!wakerHosts });
+  // capabilities the pod has not heard about for 30 min are dropped. Only a process whose host
+  // runner leases says it hosts services: the waker reports its own.
+  const stopReporting = device.keepReporting(cfg.podUrl, enrol.computerKey, () => ({ hostsServices: !!host && !wakerHosts() }));
   // The screen recorder's clips, sent every minute while it is installed here (lib/recorder/sender-loop.ts).
-  const stopSender = host && !opts.once ? await startRecorderSenderOnMac((l) => say(l)) : () => {};
+  const { startRecorderSenderOnMac } = await import("../lib/recorder/sender-loop.js");
+  const stopSender = host && !opts.once ? startRecorderSenderOnMac((l) => say(l)) : () => {};
   const stopAll = () => {
     stop();
     host?.stop.abort();
@@ -2521,12 +2115,6 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   await hostLoop;
 }
 
-/** The recorder's sender beside the host runner, on a Mac only (the recorder is macOS-only). */
-export async function startRecorderSenderOnMac(say: (line: string) => void): Promise<() => void> {
-  if (process.platform !== "darwin") return () => {};
-  const { startRecorderSender } = await import("../lib/recorder/sender-loop.js");
-  return startRecorderSender({ log: say }).stop;
-}
 
 /**
  * The host runner beside the agent's work. Its failures are said, never the
@@ -2537,7 +2125,9 @@ async function startHostRunner(
   podUrl: string,
   computerKey: string,
   opts: Pick<WorkerOptions, "hostConfig" | "dryRun">,
-  device: DeviceReporter
+  device: DeviceReporter,
+  /** Another host runner takes this computer's jobs (the waker's): asked before each pass. */
+  yieldTo: () => string | null
 ): Promise<{ stop: AbortController; loop: () => Promise<void>; once: () => Promise<void> } | undefined> {
   if (opts.dryRun) {
     say("host: --dry-run: this computer's host jobs are not leased");
@@ -2553,7 +2143,7 @@ async function startHostRunner(
   }
   const stop = new AbortController();
   const run = (once: boolean) =>
-    runHostLoop(deps, { idleMs: 30_000, errorWaitMs: 60_000, once, signal: stop.signal }).catch((err: Error) => say(`host: ${err.message}`));
+    runHostLoop(deps, { idleMs: 30_000, errorWaitMs: 60_000, once, signal: stop.signal, yieldTo }).catch((err: Error) => say(`host: ${err.message}`));
   return { stop, loop: () => run(false), once: () => run(true) };
 }
 
@@ -2571,7 +2161,8 @@ export async function hostOnlyCommand(opts: Pick<WorkerOptions, "once" | "hostCo
   const stopReporting = device.keepReporting(cfg.podUrl, enrol.computerKey, { hostsServices: true });
   const stop = new AbortController();
   for (const sig of ["SIGINT", "SIGTERM"] as const) process.once(sig, () => stop.abort());
-  const stopSender = opts.once ? () => {} : await startRecorderSenderOnMac(say);
+  const { startRecorderSenderOnMac } = await import("../lib/recorder/sender-loop.js");
+  const stopSender = opts.once ? () => {} : startRecorderSenderOnMac(say);
   try {
     await runHostLoop(deps, { idleMs: 10_000, errorWaitMs: 30_000, once: opts.once, signal: stop.signal });
   } finally {

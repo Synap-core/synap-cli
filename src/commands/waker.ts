@@ -35,6 +35,8 @@ import os from "node:os";
 import path from "node:path";
 import { clientHeader, wakerRunnerHeader } from "../lib/conversation-headers.js";
 import { savedAgentsById } from "../lib/agents-config.js";
+import { liveHolder, takeProcessFile } from "../lib/process-group.js";
+import { parseInterval, REWAKE_MS } from "./worker-timeouts.js";
 
 /** How often the waker polls (and renews its lease). */
 export const WAKER_INTERVAL_MS = 30_000;
@@ -47,8 +49,6 @@ export const WAKER_MIN_INTERVAL_MS = 5_000;
 export const WAKER_MAX_INTERVAL_MS = 60_000;
 /** Back-off after failed polls never waits longer than this. */
 export const WAKER_MAX_BACKOFF_MS = 10 * 60_000;
-/** While work stays handed to an agent, it is started again after this long (room follow-ups). */
-export const REWAKE_MS = 15 * 60_000;
 /** The launchd label of this computer's waker service. */
 export const WAKER_LABEL = "live.synap.waker";
 
@@ -320,11 +320,15 @@ export function workerLogName(name: string): string {
   return `${name.replace(/[^\w.-]/g, "_").replace(/^\.+/, "_")}.log`;
 }
 
-/** The real worker start: this synap, `worker --agent <name> --once`, its output in ~/.synap/waker/<name>.log. */
+/**
+ * The real worker start: this synap, `worker --agent <name> --once`, its output in ~/.synap/waker/<name>.log.
+ * `wakerHosts`: the waker's own host runner runs, so the worker runs none (`WAKER_HOSTS_ENV`); only then is
+ * the mark set, never by a waker whose host runner did not start.
+ */
 export function spawnWorker(
   name: string,
   extraArgs: string[] = [],
-  ctx: { nodePath?: string; synapPath?: string; home?: string } = {}
+  ctx: { nodePath?: string; synapPath?: string; home?: string; wakerHosts?: boolean } = {}
 ): { child: ChildProcess; done: Promise<number | null>; stop: () => void } {
   const home = ctx.home ?? os.homedir();
   const logDir = path.join(home, ".synap", "waker");
@@ -333,13 +337,20 @@ export function spawnWorker(
   const child = spawn(
     ctx.nodePath ?? process.execPath,
     [ctx.synapPath ?? path.resolve(process.argv[1] ?? ""), "worker", "--agent", name, "--once", ...extraArgs],
-    { stdio: ["ignore", out, out], env: { ...process.env, [WAKER_HOSTS_ENV]: "1" } }
+    { stdio: ["ignore", out, out], env: workerEnvFromWaker(process.env, ctx.wakerHosts === true) }
   );
   const done = new Promise<number | null>((resolve) => {
     child.on("error", () => resolve(null));
     child.on("close", (code) => resolve(code));
   }).finally(() => fs.closeSync(out));
   return { child, done, stop: () => void child.kill("SIGTERM") };
+}
+
+/** The environment of a worker the waker starts: the mark that the waker hosts, only when it does. */
+function workerEnvFromWaker(env: NodeJS.ProcessEnv, wakerHosts: boolean): NodeJS.ProcessEnv {
+  const out = { ...env };
+  delete out[WAKER_HOSTS_ENV];
+  return wakerHosts ? { ...out, [WAKER_HOSTS_ENV]: "1" } : out;
 }
 
 // ─── the service (launchd), the same machinery as `synap worker install` ──────
@@ -518,20 +529,20 @@ async function computerOfThisPod(): Promise<{ podUrl: string; computerKey: strin
 }
 
 export async function wakerCommand(opts: { interval?: string; once?: boolean; protocols?: string }): Promise<void> {
-  const { parseInterval, parseProtocols, refusedSessionIds } = await import("./worker.js");
+  const { parseProtocols, refusedSessionIds } = await import("./worker-state.js");
   const takes = parseProtocols(opts.protocols); // a typo stops here, not in every worker
   const intervalMs = parseWakerInterval(opts.interval, parseInterval);
   const { podUrl, computerKey } = await computerOfThisPod();
   const extra = opts.protocols ? ["--protocols", opts.protocols] : [];
   const { createDeviceReporter } = await import("../lib/device-manifest.js");
   const device = createDeviceReporter({ reporter: "waker", log: (l) => console.error(`[synap-waker] device: ${l}`) });
-  // THE host runner of this computer: the workers it starts, and any worker while its service
-  // is installed, run none (`wakerRunsHostJobs`), so its lease never waits behind theirs.
+  // THE host runner of this computer: the workers it starts, and any worker while it runs, run
+  // none (`wakerRunsHostJobs`), so its lease never waits behind theirs.
   const host = await startWakerHostRunner(podUrl, computerKey, device);
   const waker = createWaker({
     podUrl,
     computerKey,
-    startWorker: (name) => spawnWorker(name, extra),
+    startWorker: (name) => spawnWorker(name, extra, { wakerHosts: !!host }),
     // Its workers take the same --protocols: a session they refused wakes nothing.
     refused: (name) => refusedSessionIds(name, takes),
     // The poll (every 5-60 s) is the waker's timer: the report goes when due or when "Wakes agents" changed.
@@ -542,8 +553,8 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
   for (const sig of ["SIGTERM", "SIGINT"] as const) process.once(sig, () => stop.abort());
   const hostLoop = host ? host(opts.once === true, stop.signal) : Promise.resolve();
   // The screen recorder's clips go with the host runner (the workers no longer start it here).
-  const { startRecorderSenderOnMac } = await import("./worker.js");
-  const stopSender = host && !opts.once ? await startRecorderSenderOnMac((l) => console.log(`[synap-waker] ${l}`)) : () => {};
+  const { startRecorderSenderOnMac } = await import("../lib/recorder/sender-loop.js");
+  const stopSender = host && !opts.once ? startRecorderSenderOnMac((l) => console.log(`[synap-waker] ${l}`)) : () => {};
   try {
     await runWakerLoop({ waker, intervalMs, once: opts.once, signal: stop.signal });
     await hostLoop;
@@ -556,17 +567,77 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
 export const WAKER_HOSTS_ENV = "SYNAP_WAKER_HOSTS";
 
 /**
+ * Where a waker whose host runner is running writes `{pid, startedAt}`
+ * (`~/.synap/waker/host.pid`), and removes it when the runner stops.
+ */
+export function wakerHostPidFile(home: string): string {
+  return path.join(home, ".synap", "waker", "host.pid");
+}
+
+/**
  * Why a `synap worker` here must NOT run the host runner, or null when it may:
  * the waker is THE computer's one host runner (it alone adds agents). The host
  * lock is taken per pass, so a worker holding it through a 20 s long poll would
  * leave the waker's lease, and every `agent_add`, almost never a turn. A worker
- * the waker started says so in its environment; any other worker defers while
- * the waker's service is installed on this computer.
+ * defers only to a host runner that runs: the waker that started it (it says so
+ * in its environment), or the waker process whose host runner wrote its pid and
+ * start time (`wakerHostPidFile`), still alive and still that process (a pid
+ * reused by another program is not: `sameProcess`). A worker asks again before
+ * each host pass, so one that started before the waker stops hosting once the
+ * waker's runner is up (`yieldTo`). A waker service file alone is not one: a service
+ * that is installed but stopped, or whose host config is broken, runs nothing,
+ * and the computer's host jobs would wait for nobody (finding 63908b7c).
  */
-export function wakerRunsHostJobs(env: NodeJS.ProcessEnv, at: { home: string; platform: NodeJS.Platform }): string | null {
+export function wakerRunsHostJobs(env: NodeJS.ProcessEnv, home: string): string | null {
   if (env[WAKER_HOSTS_ENV] === "1") return "the waker that started this worker runs this computer's host jobs";
-  const service = wakerServiceFile(at.home, at.platform);
-  return service ? `the waker service (${path.basename(service)}) runs this computer's host jobs` : null;
+  const held = liveHolder(wakerHostPidFile(home));
+  return held ? `the waker (pid ${held.pid}) runs this computer's host jobs` : null;
+}
+
+/**
+ * The options the waker's service was installed with, read back from its
+ * service file (the launchd plist's ProgramArguments, the systemd unit's
+ * ExecStart): what a refresh of the service (`synap init`, `synap update`)
+ * carries forward, so it never drops the `--protocols` a person chose.
+ * Empty when no service is installed here, or it was installed without them.
+ * A service file that cannot be read, or whose `--protocols` is not one, is
+ * `problem`, said by the caller, and the service is installed without them:
+ * a refresh never writes a service that would stop at every start.
+ */
+export async function installedWakerOptions(
+  home: string,
+  platform: NodeJS.Platform
+): Promise<{ options: { protocols?: string }; problem?: string }> {
+  const file = wakerServiceFile(home, platform);
+  if (!file) return { options: {} };
+  let protocols: string | undefined;
+  try {
+    const text = fs.readFileSync(file, "utf8");
+    const { parsePlist } = await import("./worker-service.js");
+    const args = platform === "darwin" ? parsePlist(text).programArguments : unitExecStart(text);
+    const at = args.indexOf("--protocols");
+    const inline = args.find((a) => a.startsWith("--protocols="));
+    protocols = at >= 0 ? args[at + 1] : inline?.slice("--protocols=".length);
+    if (protocols === undefined) return { options: {} };
+    const { parseProtocols } = await import("./worker-state.js");
+    parseProtocols(protocols);
+    return { options: { protocols } };
+  } catch (err) {
+    return { options: {}, problem: `options could not be read from its service file (${path.basename(file)}: ${(err as Error).message}); it is installed without --protocols` };
+  }
+}
+
+/** The `waker install` arguments that install the service with these options (what `synap update` runs). */
+export function wakerInstallArgs(opts: { protocols?: string }): string[] {
+  return ["waker", "install", ...(opts.protocols ? ["--protocols", opts.protocols] : [])];
+}
+
+/** The words of a unit's ExecStart, unquoted the way `systemdWord` quotes them. */
+function unitExecStart(unit: string): string[] {
+  const line = /^ExecStart=(.*)$/m.exec(unit)?.[1] ?? "";
+  return [...line.matchAll(/"((?:[^"\\]|\\.)*)"|(\S+)/g)].map((m) =>
+    (m[1] ?? m[2]).replace(/\\(.)/g, "$1").replace(/%%/g, "%").replace(/\$\$/g, "$")
+  );
 }
 
 /** The waker's service file when it is installed here (launchd plist, systemd unit), else null. */
@@ -600,8 +671,18 @@ export async function startWakerHostRunner(
     say(`this computer's host jobs do not run: ${(err as Error).message}`);
     return undefined;
   }
-  return (once, signal) =>
-    runHostLoop(deps, { idleMs: 30_000, errorWaitMs: 60_000, once, signal }).catch((err: Error) => say(err.message));
+  return async (once, signal) => {
+    // While it runs, the workers on this computer defer to it (`wakerRunsHostJobs`). A later waker takes the
+    // file over (the one that writes last holds it); each removes it only while it still names itself.
+    const held = takeProcessFile(wakerHostPidFile(os.homedir()));
+    if ("heldBy" in held) say(`another waker (pid ${held.heldBy.pid}) already runs this computer's host jobs; this one runs them too`);
+    const release = "release" in held ? held.release : () => {};
+    try {
+      await runHostLoop(deps, { idleMs: 30_000, errorWaitMs: 60_000, once, signal }).catch((err: Error) => say(err.message));
+    } finally {
+      release();
+    }
+  };
 }
 
 /** What installing the waker's service needs (`liveWakerInstallDeps`; fakes in tests). */
@@ -677,7 +758,7 @@ export async function installWaker(opts: { protocols?: string }, d: WakerInstall
 
 export async function wakerInstallCommand(opts: { protocols?: string }): Promise<void> {
   const ws = await import("./worker-service.js");
-  const { parseProtocols } = await import("./worker.js");
+  const { parseProtocols } = await import("./worker-state.js");
   if (opts.protocols !== undefined) parseProtocols(opts.protocols);
   const d = liveWakerInstallDeps(ws);
   const entryProblem = ws.checkSynapEntry(d.synapPath, "synap waker install");
@@ -701,7 +782,10 @@ export async function installWakerAfterInit(d: WakerInstallDeps): Promise<"insta
     return "not-installed";
   }
   try {
-    await installWaker({}, d);
+    // A refresh keeps what the installed service was set up with (its --protocols).
+    const installed = await installedWakerOptions(d.service.home, d.service.platform);
+    if (installed.problem) say(`The waker's ${installed.problem}.`);
+    await installWaker(installed.options, d);
     return "installed";
   } catch (err) {
     say(`The waker was not installed: ${(err as Error).message}. Try again with \`synap waker install\`.`);
@@ -725,9 +809,8 @@ export async function restartWakerService(d: {
     if (!fs.existsSync(ws.plistPathFor(home, WAKER_LABEL))) return "none";
     if (!(await ws.printService(d.service, WAKER_LABEL))) return "stopped";
     // -k: kill the running one first, so the new version starts now.
-    const target = `gui/${d.service.uid}/${WAKER_LABEL}`;
-    const r = await d.service.launchctl(["kickstart", "-k", target]);
-    if (r.code !== 0) throw new Error(`launchctl kickstart -k ${target}: ${(r.stderr || r.stdout).trim() || `exit ${r.code}`}`);
+    const r = await ws.restartService(d.service, WAKER_LABEL);
+    if (r.code !== 0) throw new Error(`launchctl kickstart -k gui/${d.service.uid}/${WAKER_LABEL}: ${(r.stderr || r.stdout).trim() || `exit ${r.code}`}`);
     return "restarted";
   }
   if (d.service.platform === "linux") {

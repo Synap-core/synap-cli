@@ -17,23 +17,26 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  DEFAULT_CLAUDE_RUN_TIMEOUT_MS,
-  DEFAULT_RUN_TIMEOUT_MS,
   MAX_LIMIT_RESUMES,
   MAX_SETTLE_ATTEMPTS,
+  RUN_KILL_GRACE_MS,
   RUN_HEARTBEAT_MS,
   createWorker,
-  deadRunSentence,
+  holdAgentWorker,
   waitForRuns,
-  noVerdictLine,
   type ExecFn,
-  type RunRecord,
   type WorkerDeps,
 } from "../src/commands/worker.js";
+import { deadRunSentence, noVerdictLine } from "../src/commands/worker-run-report.js";
+import type { RunRecord } from "../src/commands/worker-state.js";
+import { processAlive, processStartedAt } from "../src/lib/process-group.js";
+import { workerPidFile } from "../src/commands/worker-state.js";
+import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS } from "../src/commands/worker-timeouts.js";
 import type { McpCallClient } from "../src/lib/mcp-call.js";
 
 const VERSION = (JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
@@ -608,6 +611,215 @@ describe("a run that dies says so in its room (task e337af57)", () => {
       "Result: failed — the run ended without a verdict: worker restarted while this run was in flight",
     ]);
     expect(posts(pod.calls)[0].args.idempotencyKey).toBe(`result:${A}:${proc}`);
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "a previous worker's print run still running (52374925): stopped (SIGTERM, then SIGKILL after the grace), named live while its group runs, reported ended only once it is gone",
+    async () => {
+      const proc = "box:4243:1793600000000";
+      // A run that outlived its SIGKILLed worker: its own process group, and it ignores SIGTERM.
+      const spawnedAt = Date.now();
+      const orphan = spawn(process.execPath, ["-e", `process.on("SIGTERM", () => {}); console.log("ready"); setInterval(() => {}, 1000);`], {
+        detached: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const exited = new Promise((r) => orphan.once("exit", r));
+      try {
+        await new Promise((r) => orphan.stdout!.once("data", r));
+        let clock = Date.now();
+        fs.mkdirSync(path.dirname(stateFile("dead2b")), { recursive: true });
+        // Its worker is gone (a pid that has exited).
+        const gone = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+        await new Promise((r) => gone.once("exit", r));
+        const running: RunRecord = {
+          sessionId: A,
+          status: "running",
+          startedAt: new Date(spawnedAt).toISOString(),
+          launchedAt: new Date(spawnedAt).toISOString(),
+          worker: { pid: gone.pid!, startedAt: spawnedAt },
+          mode: "print",
+          pid: orphan.pid,
+          claudeSessionId: CLAUDE_SID,
+          process: proc,
+        };
+        fs.writeFileSync(stateFile("dead2b"), JSON.stringify({ runs: { [A]: running } }));
+        const pod = stubPod({ items: [{ id: A, goal: "g" }] });
+        const said: string[] = [];
+        const w = mk("dead2b", pod.mcp, said, { now: () => clock });
+
+        expect(said.join("\n")).toContain(`a previous worker's run is still running (pid ${orphan.pid})`);
+        expect(w.state.runs[A].status).toBe("running");
+        expect(w.backgroundRunning()).toBe(1);
+        await w.tick();
+        // Alive (SIGTERM ignored): still running, named on the poll, nothing said ended, nothing relaunched.
+        expect(w.state.runs[A].status).toBe("running");
+        expect(pod.calls.find((c) => c.tool === "synap_orient")?.headers["X-Synap-Running"]).toBe(proc);
+        expect(posts(pod.calls)).toEqual([]);
+        expect(pod.calls.some((c) => c.headers["X-Synap-Runner-State"] === "ended")).toBe(false);
+        expect(fakeRuns()).toEqual([]);
+
+        clock += RUN_KILL_GRACE_MS;
+        await w.tick();
+        await exited;
+        await w.tick();
+        expect(w.state.runs[A].status).toBe("failed");
+        expect(w.backgroundRunning()).toBe(0);
+        expect(posts(pod.calls).map((c) => c.args.content)).toEqual([
+          "Result: failed — the run ended without a verdict: worker restarted while this run was in flight; its process group was stopped",
+        ]);
+        expect(pod.calls.find((c) => c.headers["X-Synap-Runner-State"] === "ended")?.headers["X-Synap-Process"]).toBe(proc);
+      } finally {
+        orphan.kill("SIGKILL");
+      }
+    },
+    20_000
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "a second worker of the agent (a --once the waker started) leaves a LIVE worker's run alone: never signalled, never reported ended",
+    async () => {
+      const spawnedAt = Date.now();
+      const peer = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+      const run = spawn(process.execPath, ["-e", `console.log("ready"); setInterval(() => {}, 1000);`], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+      try {
+        await new Promise((r) => run.stdout!.once("data", r));
+        fs.mkdirSync(path.dirname(stateFile("peer1")), { recursive: true });
+        const running: RunRecord = {
+          sessionId: A,
+          status: "running",
+          startedAt: new Date(spawnedAt).toISOString(),
+          launchedAt: new Date(spawnedAt).toISOString(),
+          mode: "print",
+          pid: run.pid,
+          claudeSessionId: CLAUDE_SID,
+          process: "box:4244:1793600000000",
+          worker: { pid: peer.pid!, startedAt: processStartedAt(peer.pid!) ?? spawnedAt },
+        };
+        fs.writeFileSync(stateFile("peer1"), JSON.stringify({ runs: { [A]: running } }));
+        const pod = stubPod({ items: [{ id: A, goal: "g" }] });
+        const said: string[] = [];
+        const w = createWorker(
+          { agent: "peer1", claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "work"), maxParallel: "3", once: true },
+          { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: (l) => said.push(l) }
+        );
+        expect(said.join("\n")).toContain(`its run belongs to another worker of peer1 still running (pid ${peer.pid})`);
+        await w.tick();
+        expect(w.state.runs[A].status).toBe("running");
+        expect(w.backgroundRunning()).toBe(0);
+        expect(posts(pod.calls)).toEqual([]);
+        expect(pod.calls.some((c) => c.headers["X-Synap-Runner-State"] === "ended")).toBe(false);
+        expect(fakeRuns()).toEqual([]);
+        // The run was never signalled.
+        expect(run.exitCode).toBeNull();
+        expect(run.signalCode).toBeNull();
+      } finally {
+        run.kill("SIGKILL");
+        peer.kill("SIGKILL");
+      }
+    },
+    20_000
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "a previous worker's run whose leader ended (Claude on its broken pipe) while a tool it started runs on in its group: the group is stopped, then reported",
+    async () => {
+      // The leader starts a child in ITS group (not detached), prints the child's pid, and exits.
+      const spawnedAt = Date.now();
+      const leader = spawn(
+        process.execPath,
+        ["-e", `const c = require("child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }); c.unref(); console.log(c.pid);`],
+        { detached: true, stdio: ["ignore", "pipe", "ignore"] }
+      );
+      const childPid = Number(await new Promise<string>((r) => leader.stdout!.once("data", (b: Buffer) => r(b.toString().trim()))));
+      await new Promise((r) => leader.once("exit", r));
+      try {
+        expect(processAlive(childPid)).toBe(true);
+        fs.mkdirSync(path.dirname(stateFile("dead2c")), { recursive: true });
+        const running: RunRecord = {
+          sessionId: A,
+          status: "running",
+          startedAt: new Date(spawnedAt).toISOString(),
+          launchedAt: new Date(spawnedAt).toISOString(),
+          mode: "print",
+          pid: leader.pid,
+          claudeSessionId: CLAUDE_SID,
+          process: "box:4246:1793600000000",
+        };
+        fs.writeFileSync(stateFile("dead2c"), JSON.stringify({ runs: { [A]: running } }));
+        const pod = stubPod({ items: [] });
+        const said: string[] = [];
+        const w = mk("dead2c", pod.mcp, said);
+        expect(said.join("\n")).toContain(`a previous worker's run is still running (pid ${leader.pid})`);
+        expect(w.state.runs[A].status).toBe("running");
+        // SIGTERM reached the group: the child ends.
+        for (let i = 0; i < 50 && processAlive(childPid); i++) await new Promise((r) => setTimeout(r, 100));
+        expect(processAlive(childPid)).toBe(false);
+        await w.tick();
+        expect(w.state.runs[A].status).toBe("failed");
+        expect(posts(pod.calls).map((c) => c.args.content)).toEqual([
+          "Result: failed — the run ended without a verdict: worker restarted while this run was in flight; its process group was stopped",
+        ]);
+      } finally {
+        try {
+          process.kill(childPid, "SIGKILL");
+        } catch {
+          // already gone
+        }
+      }
+    },
+    20_000
+  );
+
+  it.skipIf(process.platform === "win32")("ONE worker of an agent on this computer: a --once worker exits while another lives; a service waits, then takes it", async () => {
+    const holder = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    try {
+      await new Promise((r) => setTimeout(r, 200));
+      const file = workerPidFile("lock1");
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify({ pid: holder.pid, startedAt: processStartedAt(holder.pid!) ?? Date.now() }));
+      const said: string[] = [];
+      expect(await holdAgentWorker("lock1", { once: true, intervalMs: 10, say: (l) => said.push(l) })).toBeUndefined();
+      expect(said).toEqual([`another worker of lock1 runs on this computer (pid ${holder.pid}): it takes lock1's work; this --once worker exits`]);
+      expect(JSON.parse(fs.readFileSync(file, "utf8")).pid).toBe(holder.pid);
+
+      const waits: string[] = [];
+      const release = await holdAgentWorker("lock1", {
+        once: false,
+        intervalMs: 10,
+        say: (l) => waits.push(l),
+        sleep: async () => {
+          holder.kill("SIGKILL");
+          await new Promise((r) => holder.once("exit", r));
+        },
+      });
+      expect(release).toBeTypeOf("function");
+      expect(waits).toEqual([`another worker of lock1 runs on this computer (pid ${holder.pid}): waiting for it to end, then this worker takes lock1's work`]);
+      expect(JSON.parse(fs.readFileSync(file, "utf8")).pid).toBe(process.pid);
+      release!();
+      expect(fs.existsSync(file)).toBe(false);
+    } finally {
+      holder.kill("SIGKILL");
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("a recorded pid now held by another program (it started at another time) is never signalled: the run is reported ended", async () => {
+    const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+    try {
+      await new Promise((r) => setTimeout(r, 200));
+      const hourAgo = new Date(Date.now() - 3_600_000).toISOString();
+      fs.mkdirSync(path.dirname(stateFile("reuse1")), { recursive: true });
+      const running: RunRecord = { sessionId: A, status: "running", startedAt: hourAgo, launchedAt: hourAgo, mode: "print", pid: other.pid, process: "box:4245:1793600000000" };
+      fs.writeFileSync(stateFile("reuse1"), JSON.stringify({ runs: { [A]: running } }));
+      const pod = stubPod({ items: [] });
+      const w = mk("reuse1", pod.mcp);
+      expect(w.state.runs[A].status).toBe("failed");
+      expect(w.backgroundRunning()).toBe(0);
+      await new Promise((r) => setTimeout(r, 200));
+      expect(other.exitCode).toBeNull();
+      expect(other.signalCode).toBeNull();
+    } finally {
+      other.kill("SIGKILL");
+    }
   });
 
   it("a run cut off by usage limits too many times: failed, and said in the room", async () => {

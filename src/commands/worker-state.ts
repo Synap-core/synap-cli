@@ -1,0 +1,182 @@
+/**
+ * A worker's memory on this computer, `~/.synap/worker/<agent>/state.json`:
+ * the runs it launched (`RunRecord`) and the sessions it refused because it
+ * does not take their protocol (`RefusedRecord`, read by the waker too through
+ * `refusedSessionIds`). It never holds a token.
+ */
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { writeSecretFile } from "../lib/atomic-file.js";
+import type { PendingSettle } from "./worker-run-report.js";
+import { REWAKE_MS } from "./worker-timeouts.js";
+
+/**
+ * `code`: a git worktree, a `devbox/<id>` branch, a draft PR, room `QUESTION:`s.
+ * `work-folder`: a folder per session, no git, outputs filed to the pod, asks
+ * through the session's human-owned slots.
+ */
+export type WorkerProtocol = "code" | "work-folder";
+
+export const WORKER_PROTOCOLS: readonly WorkerProtocol[] = ["code", "work-folder"];
+
+/**
+ * `--protocols`: the protocols a worker takes. Absent = every protocol. An
+ * unknown or empty list THROWS: a typo must never quietly widen (or empty)
+ * what a computer runs.
+ */
+export function parseProtocols(list: string | undefined): ReadonlySet<WorkerProtocol> {
+  if (list === undefined) return new Set(WORKER_PROTOCOLS);
+  const names = list
+    .split(",")
+    .map((t) => t.trim())
+    .filter(Boolean);
+  const bad = names.filter((n) => !(WORKER_PROTOCOLS as readonly string[]).includes(n));
+  if (bad.length || !names.length) {
+    throw new Error(`--protocols takes ${WORKER_PROTOCOLS.join(", ")} (comma-separated); got "${list}"`);
+  }
+  return new Set(names as WorkerProtocol[]);
+}
+
+/** `limited`: cut off by a usage limit, waiting to be resumed on another account. */
+export type RunStatus = "running" | "done" | "failed" | "limited";
+
+export interface RunRecord {
+  sessionId: string;
+  status: RunStatus;
+  startedAt: string;
+  finishedAt?: string;
+  pid?: number;
+  claudeSessionId?: string;
+  exitCode?: number | null;
+  /** The signal that stopped the latest launch's process, when one did (its exit code is then null). */
+  exitSignal?: string;
+  result?: string;
+  /** How many times a room follow-up resumed this Claude conversation. */
+  resumes?: number;
+  /** How many times a run that failed before Claude started was relaunched. */
+  launchRetries?: number;
+  /** The accounts-file id the latest launch ran on — an id, never a token. */
+  accountId?: string;
+  /** `print` = `claude -p` (default); `bg` = `claude --bg`, a design run. */
+  mode?: "print" | "bg";
+  /** The short id `claude --bg` printed (what `claude agents|stop` take). */
+  bgId?: string;
+  /** When the latest launch (first or resumed) started. */
+  launchedAt?: string;
+  /** How many times a run cut off by a usage limit was resumed on another account. */
+  limitResumes?: number;
+  /** A background run first seen blocked (needs input) at this time. */
+  blockedSince?: string;
+  /** Which protocol the run was launched with (absent: a run from before protocols = code). */
+  protocol?: WorkerProtocol;
+  /** A work-folder run's folder: its cwd, which every resume reuses (Claude finds a conversation by its cwd). */
+  workDir?: string;
+  /** A code run's own folder for its worktrees: its cwd, which every resume reuses. */
+  treeDir?: string;
+  /** Worktrees a finished run left because they hold unpushed or uncommitted work. */
+  keptTrees?: string[];
+  /** The latest launch's process identity (`X-Synap-Process`), what its runner row is keyed by. */
+  process?: string;
+  /** The worker process that launched it (pid and start, ms): another worker leaves it alone while that one lives. */
+  worker?: { pid: number; startedAt: number };
+  /** The model the run's Claude Code said it runs (its stream's `init`), reported as `X-Synap-Model`. */
+  model?: string;
+  /** The quiet period (its `quietSince`, "" when the pod gave none) this run was last resumed for. */
+  resumedQuietSince?: string;
+  /** The latest launch's end, not yet recorded on the pod (`settle`): retried each tick until it lands. */
+  unsettled?: PendingSettle;
+  /** When the latest end was recorded on the pod. */
+  settledAt?: string;
+}
+
+/** A handed session this worker does not take (`--protocols`): not read or launched again while it stands. */
+export interface RefusedRecord {
+  protocol: WorkerProtocol;
+  /** When it was refused; it stands for {@link REWAKE_MS} from then (`refusalStands`). */
+  at: string;
+}
+
+/**
+ * A refusal stands for REWAKE_MS (the waker's re-wake period) from when it was
+ * said; then the session is read again, since its protocol may have changed (a
+ * playbook attached later), and refused again, re-stamped, if it is still not
+ * this worker's. An unreadable time does not stand.
+ */
+export function refusalStands(r: Pick<RefusedRecord, "at"> | undefined, now: number): boolean {
+  if (!r) return false;
+  const at = Date.parse(r.at);
+  return Number.isFinite(at) && now - at < REWAKE_MS;
+}
+
+export interface WorkerState {
+  runs: Record<string, RunRecord>;
+  /**
+   * Sessions refused by protocol, kept across processes: a `--once` worker the
+   * waker starts every 15 min must not read and refuse them again while the
+   * refusal stands (`refusalStands`). Dropped when the session is no longer
+   * handed, or when a worker that takes its protocol starts.
+   */
+  refused?: Record<string, RefusedRecord>;
+}
+
+// ─── state ────────────────────────────────────────────────────────────────────
+
+export function stateDir(agent: string): string {
+  return path.join(os.homedir(), ".synap", "worker", agent);
+}
+
+/**
+ * Where the ONE worker of `agent` running on this computer writes itself
+ * (`takeProcessFile`): its state file is rewritten whole from that worker's
+ * memory, so a second worker of the agent (a service, and a `--once` the waker
+ * started) would bring finished runs back as running, lose records and launch
+ * a session twice.
+ */
+export function workerPidFile(agent: string): string {
+  return path.join(stateDir(agent), "worker.pid");
+}
+
+/**
+ * Runs recorded by the `feat/worker-non-code-sessions` build (the CRM worker,
+ * Oct 2026) carry `protocol: "task"`: a playbook run over pod data, worked in
+ * the worker's own `--cwd` with no folder of its own. That is the work-folder
+ * protocol now. A follow-up resumes it as one, in the folder it ran in (Claude
+ * finds a conversation by its cwd), never as a code run.
+ */
+export function upgradeLegacyRuns(state: WorkerState, cwd: string): number {
+  let n = 0;
+  for (const r of Object.values(state.runs)) {
+    if ((r.protocol as string | undefined) !== "task") continue;
+    r.protocol = "work-folder";
+    r.workDir ??= cwd;
+    n++;
+  }
+  return n;
+}
+
+export function loadState(agent: string): WorkerState {
+  const file = path.join(stateDir(agent), "state.json");
+  if (!fs.existsSync(file)) return { runs: {} };
+  return JSON.parse(fs.readFileSync(file, "utf8")) as WorkerState;
+}
+
+/**
+ * The sessions `agent`'s worker refused by protocol whose refusal still stands
+ * and that a worker taking `takes` would refuse again (what the waker skips;
+ * an expired one is wakeable). THROWS when the state file cannot be read: that
+ * is not "nothing refused".
+ */
+export function refusedSessionIds(agent: string, takes: ReadonlySet<WorkerProtocol>, now: number = Date.now()): Set<string> {
+  const refused = loadState(agent).refused ?? {};
+  return new Set(Object.keys(refused).filter((id) => !takes.has(refused[id].protocol) && refusalStands(refused[id], now)));
+}
+
+export function saveState(agent: string, state: WorkerState): void {
+  const dir = stateDir(agent);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = path.join(dir, "state.json.tmp");
+  writeSecretFile(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, path.join(dir, "state.json"));
+}

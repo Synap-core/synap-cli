@@ -26,7 +26,7 @@ import { mcpBridgeHeaders, CLIENT_HEADER, RUNNER_HEADER, claudeCodeProcess, clie
 import { mcpBridge } from "../commands/mcp.js";
 import { createMcpClient } from "./mcp-call.js";
 import { fetchWakeList } from "../commands/waker.js";
-import { runMcpConfig, RUN_MCP_SERVER } from "../commands/worker.js";
+import { runMcpConfig, RUN_MCP_SERVER } from "../commands/worker-run-report.js";
 import { pollForApproval } from "./approval-poll.js";
 
 const VERSION = (

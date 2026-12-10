@@ -12,8 +12,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "path";
 import { CLI_LATEST, runUpdate } from "../src/commands/update.js";
-import { WAKER_LABEL, WAKER_UNIT, wakerUnitPath } from "../src/commands/waker.js";
-import { plistPathFor, type ServiceDeps } from "../src/commands/worker-service.js";
+import { buildWakerServiceSpec, renderWakerUnit, WAKER_LABEL, WAKER_UNIT, wakerUnitPath } from "../src/commands/waker.js";
+import { plistPathFor, renderPlist, type ServiceDeps } from "../src/commands/worker-service.js";
 
 const ROOT = path.join(__dirname, "..");
 const CLI = path.join(ROOT, "src/index.ts");
@@ -53,7 +53,7 @@ function update(
     synapPath: over.synapPath ?? GLOBAL_SYNAP,
     service,
     npm: async (args) => (order.push(`npm ${args.join(" ")}`), over.npmExit === undefined ? 0 : over.npmExit),
-    refreshWaker: async () => (order.push("new synap: waker install"), over.refreshExit === undefined ? 0 : over.refreshExit),
+    refreshWaker: async (args) => (order.push(`new synap: ${args.join(" ")}`), over.refreshExit === undefined ? 0 : over.refreshExit),
     ...(over.run ? { run: over.run } : {}),
     say: (l) => said.push(l),
     warn: (l) => said.push(`warn: ${l}`),
@@ -107,6 +107,35 @@ describe("synap update", () => {
     expect(await u.done).toBe(0);
     expect(u.order).toEqual([`npm install -g ${CLI_LATEST}`, "new synap: waker install"]);
     expect(calls).toEqual([`systemctl --user restart ${WAKER_UNIT}`]);
+  });
+
+  it("the new synap rewrites the service with the --protocols it was installed with (4f2aecf8), on a Mac and on Linux", async () => {
+    const ctx = (home: string) => ({ home, nodePath: "/usr/local/bin/node", synapPath: GLOBAL_SYNAP, searchPath: "/usr/bin" });
+    const m = mac({ running: true });
+    fs.mkdirSync(path.dirname(plistPathFor(m.service.home, WAKER_LABEL)), { recursive: true });
+    fs.writeFileSync(plistPathFor(m.service.home, WAKER_LABEL), renderPlist(buildWakerServiceSpec({ protocols: "work-folder" }, ctx(m.service.home))));
+    const u = update(m.service);
+    expect(await u.done).toBe(0);
+    expect(u.order).toEqual([`npm install -g ${CLI_LATEST}`, "new synap: waker install --protocols work-folder"]);
+
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "update-linux-protocols-"));
+    fs.mkdirSync(path.dirname(wakerUnitPath(home)), { recursive: true });
+    fs.writeFileSync(wakerUnitPath(home), renderWakerUnit(buildWakerServiceSpec({ protocols: "code,work-folder" }, ctx(home))));
+    const run = async () => ({ code: 0, stdout: "", stderr: "" });
+    const l = update({ home, uid: 1000, platform: "linux", launchctl: async () => ({ code: 1, stdout: "", stderr: "" }) }, { run });
+    expect(await l.done).toBe(0);
+    expect(l.order).toEqual([`npm install -g ${CLI_LATEST}`, "new synap: waker install --protocols code,work-folder"]);
+  });
+
+  it("an installed service whose --protocols is not one: said, and rewritten without them (never a service that stops at every start)", async () => {
+    const m = mac({ running: true });
+    fs.mkdirSync(path.dirname(plistPathFor(m.service.home, WAKER_LABEL)), { recursive: true });
+    const ctx = { home: m.service.home, nodePath: "/usr/local/bin/node", synapPath: GLOBAL_SYNAP, searchPath: "/usr/bin" };
+    fs.writeFileSync(plistPathFor(m.service.home, WAKER_LABEL), renderPlist(buildWakerServiceSpec({ protocols: "cod" }, ctx)));
+    const u = update(m.service);
+    expect(await u.done).toBe(0);
+    expect(u.order).toEqual([`npm install -g ${CLI_LATEST}`, "new synap: waker install"]);
+    expect(u.said.join("\n")).toMatch(/warn: The waker's options could not be read from its service file \(live\.synap\.waker\.plist: --protocols takes/);
   });
 
   it("npm fails: nothing is restarted, exit 1", async () => {

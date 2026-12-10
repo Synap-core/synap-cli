@@ -30,9 +30,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { writeFileAtomic } from "../lib/atomic-file.js";
-import { unknownAgentMessage } from "../lib/agents-config.js";
+import { AGENT_NAME, unknownAgentMessage } from "../lib/agents-config.js";
 import { findOnPath } from "./worker-github-broker.js";
-import { parseProtocols, engineForSavedAgent } from "./worker.js";
+import { engineForSavedAgent } from "./worker.js";
+import { parseProtocols } from "./worker-state.js";
 import { engineLine, writeEnginePin, type WorkerEngine } from "./worker-engine.js";
 
 export const LABEL_PREFIX = "live.synap.worker-";
@@ -40,8 +41,6 @@ export const LABEL_PREFIX = "live.synap.worker-";
 const SERVICE_FILE = /^live\.synap\.worker[-.].*\.plist$/;
 
 // ─── names and paths ──────────────────────────────────────────────────────────
-
-const AGENT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 export function serviceLabel(agent: string): string {
   if (!AGENT_NAME.test(agent)) {
@@ -331,6 +330,11 @@ const target = (deps: ServiceDeps, label: string) => `gui/${deps.uid}/${label}`;
 export async function printService(deps: ServiceDeps, label: string): Promise<LaunchdState | null> {
   const r = await deps.launchctl(["print", target(deps, label)]);
   return r.code === 0 ? parseLaunchctlPrint(r.stdout) : null;
+}
+
+/** `launchctl kickstart -k`: the running service is killed and started again now (on the version installed). */
+export function restartService(deps: ServiceDeps, label: string): Promise<LaunchctlResult> {
+  return deps.launchctl(["kickstart", "-k", target(deps, label)]);
 }
 
 async function must(deps: ServiceDeps, args: string[], what: string): Promise<void> {

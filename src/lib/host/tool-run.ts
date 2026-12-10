@@ -23,6 +23,7 @@ import os from "node:os";
 import path from "node:path";
 import chalk from "chalk";
 import { writeSecretFileNoFollow } from "../atomic-file.js";
+import { OWN_GROUP, signalChild, signalGroup } from "../process-group.js";
 import {
   buildToolCheck,
   elevationRefusal,
@@ -166,7 +167,7 @@ export function runProcess(
       }
     };
     let child: ReturnType<typeof spawn>;
-    const group = !!opts.ownGroup && process.platform !== "win32";
+    const group = !!opts.ownGroup && OWN_GROUP;
     try {
       child = spawn(argv[0]!, argv.slice(1), {
         env: opts.env ?? toolEnv(),
@@ -179,16 +180,7 @@ export function runProcess(
       done({ exitCode: null, stdout, stderr, error: `${argv[0]} could not start: ${(err as Error).message}` });
       return;
     }
-    const end = (signal: NodeJS.Signals) => {
-      if (group && child.pid !== undefined) {
-        try {
-          process.kill(-child.pid, signal);
-          return;
-          // empty-ok: the group is already gone; the child itself is signalled below.
-        } catch {}
-      }
-      child.kill(signal);
-    };
+    const end = (signal: NodeJS.Signals) => signalChild(child, signal, group);
     const timer = opts.timeoutMs
       ? setTimeout(() => {
           end(group ? "SIGKILL" : "SIGTERM");
@@ -218,15 +210,7 @@ export function runProcess(
       done({ exitCode: null, stdout, stderr, error: why });
     });
     // What it left running in its group ends with it (and lets go of its output pipes, so `close` comes).
-    if (group) {
-      child.on("exit", () => {
-        if (child.pid === undefined) return;
-        try {
-          process.kill(-child.pid, "SIGKILL");
-          // empty-ok: nothing was left (ESRCH).
-        } catch {}
-      });
-    }
+    if (group) child.on("exit", () => void signalGroup(child.pid, "SIGKILL"));
     child.on("close", (code) => {
       if (timer) clearTimeout(timer);
       opts.signal?.removeEventListener("abort", onAbort);

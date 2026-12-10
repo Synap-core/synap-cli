@@ -71,10 +71,13 @@ import {
   type ToolSetupPlan,
 } from "./tool-setup.js";
 import { capabilityKeyOk } from "./tool-settings.js";
-import { isReadJob, runRecipe, type RecipeRunDeps } from "./recipe-run.js";
+import { isReadJob, RecipeFailure, runRecipe, type RecipeRunDeps } from "./recipe-run.js";
 import { checkComputerFilesJob, runComputerFiles } from "./computer-files.js";
 import { runAgentAddJob, type AgentAddContext } from "./agent-add.js";
 import {
+  ABORT_LOST,
+  ABORT_RUNNER_STOPPED,
+  ABORT_STOPPED,
   AGENT_ADD_JOB_KIND,
   COMPUTER_FILES_CAPABILITY,
   fitFinishBody,
@@ -183,17 +186,15 @@ function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
  * Work one leased job to its end. Returns the finish body sent, or null when
  * the lease was lost (nothing more was said to the pod).
  */
-export async function runJob(leased: LeasedJob, deps: RunnerDeps): Promise<FinishBody | null> {
-  // An `agent_add` has no installation: its own short protocol (agent-add.ts).
-  if (leased.kind === AGENT_ADD_JOB_KIND) return runAgentAddJob(leased, deps);
-  const job = leased;
+export async function runJob(job: LeasedJob, deps: RunnerDeps): Promise<FinishBody | null> {
   const now = deps.now ?? Date.now;
   const clocks = { ...DEFAULT_CLOCKS, ...deps.clocks };
   const startedAt = now();
   const steps: FinishStep[] = [];
   const cleanedUp: string[] = [];
   const stop = new AbortController();
-  let phase: "setup" | "running" = "setup";
+  // An `agent_add` runs from its first heartbeat on: its key is handed out only while the job runs.
+  let phase: "setup" | "running" = job.kind === AGENT_ADD_JOB_KIND ? "running" : "setup";
   let lost = false;
   let stopped = false;
   let logsRequested = false;
@@ -229,19 +230,35 @@ export async function runJob(leased: LeasedJob, deps: RunnerDeps): Promise<Finis
       if (a.stopRequested && !stopped) {
         stopped = true;
         deps.log(`job ${job.id}: Stop requested`);
-        stop.abort();
+        stop.abort(ABORT_STOPPED);
       }
     } catch (err) {
       if (err instanceof HostLeaseLostError) {
         lost = true;
         deps.log(`job ${job.id}: ${err.message}`);
-        stop.abort();
+        stop.abort(ABORT_LOST);
         return;
       }
       // Transient: the next beat retries before the lease runs out; held() decides when it is too late.
       deps.log(`job ${job.id}: heartbeat failed: ${(err as Error).message}`);
     }
   };
+
+  const heartbeatEvery = deps.heartbeatMs ?? Math.max(5, job.heartbeatIntervalSeconds) * 1000;
+
+  // An `agent_add` has no installation: its own short protocol (agent-add.ts), its lease kept
+  // by this loop's heartbeat (a stop asked on the pod, or the lease lost, aborts `signal`).
+  if (job.kind === AGENT_ADD_JOB_KIND) {
+    const onAbort = () => stop.abort(ABORT_RUNNER_STOPPED);
+    deps.signal?.addEventListener("abort", onAbort);
+    const timer = setInterval(() => void beat(), heartbeatEvery);
+    try {
+      return await runAgentAddJob(job, { ...deps, signal: stop.signal });
+    } finally {
+      clearInterval(timer);
+      deps.signal?.removeEventListener("abort", onAbort);
+    }
+  }
 
   const step = async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
     assertGoing();
@@ -368,7 +385,7 @@ export async function runJob(leased: LeasedJob, deps: RunnerDeps): Promise<Finis
     deps.signal?.removeEventListener("abort", onAbort);
     return null;
   }
-  const timer = setInterval(() => void beat(), deps.heartbeatMs ?? Math.max(5, job.heartbeatIntervalSeconds) * 1000);
+  const timer = setInterval(() => void beat(), heartbeatEvery);
 
   let verdict: FinishBody["status"] = "done";
   let infraReason: string | undefined;
@@ -684,11 +701,11 @@ export async function runJob(leased: LeasedJob, deps: RunnerDeps): Promise<Finis
             if (answer) contractOutput = answer;
             deps.log(`job ${job.id}: ${r.message}`);
           } catch (err) {
-            const partial = err as Error & { steps?: FinishStep[]; files?: HostJobFile[]; readConfinement?: ReadConfinement };
-            if (partial.steps) steps.push(...partial.steps);
+            const partial = err instanceof RecipeFailure ? err : undefined;
+            if (partial?.steps) steps.push(...partial.steps);
             // What confined it, or `none` when it was refused for want of a sandbox that holds.
-            readConfinement = partial.readConfinement;
-            if (partial.files) verbFiles = partial.files;
+            readConfinement = partial?.readConfinement;
+            if (partial?.files) verbFiles = partial.files;
             if (err instanceof LeaseGone || err instanceof StepFailure) throw err;
             if (err instanceof HostLeaseLostError) {
               lost = true;
@@ -703,7 +720,7 @@ export async function runJob(leased: LeasedJob, deps: RunnerDeps): Promise<Finis
         }
 
         default:
-          throw new StepFailure(`unknown job kind "${String(job.kind)}"`);
+          throw new StepFailure(`unknown job kind "${String((job as { kind: unknown }).kind)}"`);
       }
     } catch (err) {
       if (err instanceof LeaseGone || lost) throw new LeaseGone();
@@ -797,6 +814,12 @@ export interface ServeOptions {
    * holds it (this pass then leases nothing).
    */
   lock?: () => (() => void) | undefined;
+  /**
+   * Another host runner on this computer takes its jobs (the waker's:
+   * `wakerRunsHostJobs`): asked before each pass; while it answers why, this
+   * runner leases nothing (said once, and again when it lets go).
+   */
+  yieldTo?: () => string | null;
 }
 
 /** Lease and work jobs until the signal aborts (or one pass with `once`). */
@@ -927,7 +950,18 @@ export async function serveHost(deps: RunnerDeps, opts: ServeOptions): Promise<v
   const sleep = opts.sleep ?? realSleep;
   const waitSeconds = Math.max(0, Math.floor(opts.leaseWaitSeconds ?? HOST_LEASE_WAIT_SECONDS));
   let closedSaid: string | undefined;
+  let yielded: string | undefined;
   while (!opts.signal?.aborted) {
+    const other = opts.yieldTo?.() ?? null;
+    if (other) {
+      if (yielded === undefined) deps.log(`${other}; this runner leases nothing while it does`);
+      yielded = other;
+      if (opts.once) return;
+      await sleep(opts.idleMs);
+      continue;
+    }
+    if (yielded !== undefined) deps.log("no other host runner runs here now: this runner leases again");
+    yielded = undefined;
     const release = opts.lock ? opts.lock() : () => {};
     if (!release) {
       if (opts.once) return;
