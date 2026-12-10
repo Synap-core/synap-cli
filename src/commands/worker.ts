@@ -1929,14 +1929,15 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   // what the person approved on the pod gets installed, updated, removed and
   // checked here, as THIS computer (its own key), one runner per computer.
   const device = createDeviceReporter({ reporter: "worker", log: (l) => say(`device: ${l}`) });
-  // The waker is the computer's one host runner (it alone adds agents): defer to it.
+  // The waker is the computer's one host runner (it alone adds agents): defer to it while it runs one.
   const { wakerRunsHostJobs } = await import("./waker.js");
-  const wakerHosts = wakerRunsHostJobs(process.env, { home: os.homedir(), platform: process.platform });
+  const wakerHosts = wakerRunsHostJobs(process.env, os.homedir());
   if (wakerHosts) say(`host: ${wakerHosts}; this worker runs none`);
   const host = wakerHosts ? undefined : await startHostRunner(cfg.podUrl, enrol.computerKey, opts, device);
   // On a timer, not beside each poll: a poll can wait hours (`--interval`, backoff), and
-  // capabilities the pod has not heard about for 30 min are dropped.
-  const stopReporting = device.keepReporting(cfg.podUrl, enrol.computerKey, { hostsServices: !!host || !!wakerHosts });
+  // capabilities the pod has not heard about for 30 min are dropped. Only the process that
+  // holds the host runner says it hosts services: the waker reports its own.
+  const stopReporting = device.keepReporting(cfg.podUrl, enrol.computerKey, { hostsServices: !!host });
   // The screen recorder's clips, sent every minute while it is installed here (lib/recorder/sender-loop.ts).
   const { startRecorderSenderOnMac } = await import("../lib/recorder/sender-loop.js");
   const stopSender = host && !opts.once ? startRecorderSenderOnMac((l) => say(l)) : () => {};

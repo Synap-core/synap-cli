@@ -35,6 +35,8 @@ import os from "node:os";
 import path from "node:path";
 import { clientHeader, wakerRunnerHeader } from "../lib/conversation-headers.js";
 import { savedAgentsById } from "../lib/agents-config.js";
+import { writeSecretFile } from "../lib/atomic-file.js";
+import { pidAlive } from "../lib/wait-state.js";
 import { parseInterval, REWAKE_MS } from "./worker-timeouts.js";
 
 /** How often the waker polls (and renews its lease). */
@@ -524,8 +526,8 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
   const extra = opts.protocols ? ["--protocols", opts.protocols] : [];
   const { createDeviceReporter } = await import("../lib/device-manifest.js");
   const device = createDeviceReporter({ reporter: "waker", log: (l) => console.error(`[synap-waker] device: ${l}`) });
-  // THE host runner of this computer: the workers it starts, and any worker while its service
-  // is installed, run none (`wakerRunsHostJobs`), so its lease never waits behind theirs.
+  // THE host runner of this computer: the workers it starts, and any worker while it runs, run
+  // none (`wakerRunsHostJobs`), so its lease never waits behind theirs.
   const host = await startWakerHostRunner(podUrl, computerKey, device);
   const waker = createWaker({
     podUrl,
@@ -555,17 +557,48 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
 export const WAKER_HOSTS_ENV = "SYNAP_WAKER_HOSTS";
 
 /**
+ * Where a waker whose host runner is running writes its pid
+ * (`~/.synap/waker/host.pid`), and removes it when the runner stops.
+ */
+export function wakerHostPidFile(home: string): string {
+  return path.join(home, ".synap", "waker", "host.pid");
+}
+
+/**
  * Why a `synap worker` here must NOT run the host runner, or null when it may:
  * the waker is THE computer's one host runner (it alone adds agents). The host
  * lock is taken per pass, so a worker holding it through a 20 s long poll would
  * leave the waker's lease, and every `agent_add`, almost never a turn. A worker
- * the waker started says so in its environment; any other worker defers while
- * the waker's service is installed on this computer.
+ * defers only to a host runner that runs: the waker that started it (it says so
+ * in its environment), or a waker process alive now whose host runner wrote its
+ * pid (`wakerHostPidFile`). A waker service file alone is not one: a service
+ * that is installed but stopped, or whose host config is broken, runs nothing,
+ * and the computer's host jobs would wait for nobody (finding 63908b7c).
  */
-export function wakerRunsHostJobs(env: NodeJS.ProcessEnv, at: { home: string; platform: NodeJS.Platform }): string | null {
+export function wakerRunsHostJobs(env: NodeJS.ProcessEnv, home: string): string | null {
   if (env[WAKER_HOSTS_ENV] === "1") return "the waker that started this worker runs this computer's host jobs";
-  const service = wakerServiceFile(at.home, at.platform);
-  return service ? `the waker service (${path.basename(service)}) runs this computer's host jobs` : null;
+  let pid: number;
+  try {
+    pid = Number(fs.readFileSync(wakerHostPidFile(home), "utf8").trim());
+  } catch {
+    // No pid file: no waker runs a host runner here.
+    return null;
+  }
+  return pid !== process.pid && pidAlive(pid) ? `the waker (pid ${pid}) runs this computer's host jobs` : null;
+}
+
+/** Write this process's pid as the waker's running host runner; the release removes it while it is still ours. */
+function holdWakerHostPid(home: string): () => void {
+  const file = wakerHostPidFile(home);
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  writeSecretFile(file, String(process.pid), { mode: 0o600 });
+  return () => {
+    try {
+      if (fs.readFileSync(file, "utf8").trim() === String(process.pid)) fs.unlinkSync(file);
+    } catch {
+      // Already gone, or taken over by a later waker.
+    }
+  };
 }
 
 /**
@@ -631,8 +664,15 @@ export async function startWakerHostRunner(
     say(`this computer's host jobs do not run: ${(err as Error).message}`);
     return undefined;
   }
-  return (once, signal) =>
-    runHostLoop(deps, { idleMs: 30_000, errorWaitMs: 60_000, once, signal }).catch((err: Error) => say(err.message));
+  return async (once, signal) => {
+    // While it runs, the workers on this computer defer to it (`wakerRunsHostJobs`).
+    const release = holdWakerHostPid(os.homedir());
+    try {
+      await runHostLoop(deps, { idleMs: 30_000, errorWaitMs: 60_000, once, signal }).catch((err: Error) => say(err.message));
+    } finally {
+      release();
+    }
+  };
 }
 
 /** What installing the waker's service needs (`liveWakerInstallDeps`; fakes in tests). */
