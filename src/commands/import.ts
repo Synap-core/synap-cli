@@ -19,6 +19,18 @@
  *       (enqueueing is itself a write).
  *   - Mixed binary/URL + text      → capture path for URLs/binaries;
  *                                    batch text via /import/* when N≥2
+ *   - A binary whose base64 body
+ *     would pass the pod's 10 MB
+ *     request cap                  → stored whole as a `file` entity through the
+ *                                    store-first door (lib/store-first-units):
+ *                                    presigned PUT + ONE enqueue-units job. No
+ *                                    text extraction (see binaryLane). Over the
+ *                                    pod's per-mime file cap → skipped, with why.
+ *
+ * Never sends a body the pod refuses for its size (lib/pod-file-limits): a
+ * refused item is skipped with its reason and the run goes on; the corpus
+ * request is refused before sending when the whole corpus is over the cap.
+ * The corpus run's pod-admin page (its session) is printed after the enqueue.
  *
  * Directory walks cap at DIR_FILE_CAP (sync analyze max); truncate is warned,
  * never silent. After expansion, batch-eligible text is also capped at
@@ -74,6 +86,23 @@ import {
   type StructureResult,
   type ExecuteResult,
 } from "../lib/capture-structure.js";
+import { openUrl as podOpenUrl } from "@synap-core/hub-rest-client";
+import { podAdminOrigin } from "../lib/safe-open.js";
+import {
+  BodyTooLargeError,
+  CORPUS_BODY_MAX_BYTES,
+  POD_BODY_MAX_BYTES,
+  assertBodyFits,
+  formatBytes,
+  maxUploadBytesForMime,
+  payloadTooLargeMessage,
+  podStoresMimeType,
+} from "../lib/pod-file-limits.js";
+import {
+  fileUnitKey,
+  storeFilesFirst,
+  type StoreFirstFile,
+} from "../lib/store-first-units.js";
 
 export interface ImportOpts {
   workspace?: string;
@@ -209,7 +238,12 @@ type ImportItem =
       /** Source-relative path for /import/analyze (vault structure). */
       path: string;
       file: { content: string; mimeType: string; filename: string; encoding: "base64" | "utf8" };
-    };
+    }
+  /**
+   * A binary too big for the capture door's JSON body: stored whole as a file
+   * entity through the store-first door (its bytes are never read here).
+   */
+  | { kind: "store-first"; label: string; path: string; file: StoreFirstFile & { key: string } };
 
 type BatchTextItem = {
   path: string;
@@ -262,8 +296,58 @@ function mimeFor(path: string): string {
   return MIME[extname(path).toLowerCase()] ?? "application/octet-stream";
 }
 
-/** Read a single file into an ImportItem (utf8 for text-like, base64 otherwise). */
-function fileToItem(path: string, displayPath?: string): ImportItem {
+/**
+ * Room a `/capture/structure` body needs around the base64 file: userId,
+ * workspace and session ids, filename, mime type and the JSON keys. Generous on
+ * purpose: the real body is measured again before it is sent.
+ */
+const CAPTURE_BODY_OVERHEAD_BYTES = 16 * 1024;
+
+export type BinaryLane =
+  | { lane: "capture" }
+  | { lane: "store-first" }
+  | { lane: "skip"; reason: string };
+
+/**
+ * Which door a binary file (pdf, image, audio, video…) takes, by its size.
+ *
+ *  - capture: its base64 JSON body fits the pod's 10 MB request cap, so the
+ *    capture door can extract its text and structure entities from it (the
+ *    path every binary took before);
+ *  - store-first: too big for that body (over ~7.5 MB of bytes) but within the
+ *    pod's file cap for its type: stored whole as a file entity, uploaded
+ *    straight to storage. No text is extracted — the capture door is the only
+ *    one that extracts, and it cannot take this body;
+ *  - skip: over the pod's file cap for its type, or a type its file store
+ *    refuses. Never sent; the reason is reported.
+ */
+export function binaryLane(size: number, mimeType: string): BinaryLane {
+  const base64Bytes = 4 * Math.ceil(size / 3);
+  if (base64Bytes + CAPTURE_BODY_OVERHEAD_BYTES <= POD_BODY_MAX_BYTES) return { lane: "capture" };
+  const cap = maxUploadBytesForMime(mimeType);
+  if (size > cap) {
+    return {
+      lane: "skip",
+      reason: `${formatBytes(size)} is over the pod's ${formatBytes(cap)} limit for ${mimeType} files`,
+    };
+  }
+  if (!podStoresMimeType(mimeType)) {
+    return {
+      lane: "skip",
+      reason:
+        `${formatBytes(size)} is too big for the capture door (${formatBytes(POD_BODY_MAX_BYTES)} request cap), ` +
+        `and the pod's file store does not accept ${mimeType}`,
+    };
+  }
+  return { lane: "store-first" };
+}
+
+/**
+ * Read a single file into an ImportItem (utf8 for text-like, base64 otherwise).
+ * A binary too big for the capture body is not read: it becomes a store-first
+ * item, or a skip with its reason.
+ */
+function fileToItem(path: string, displayPath?: string): ImportItem | { kind: "skip"; label: string; reason: string } {
   const ext = extname(path).toLowerCase();
   const filename = basename(path);
   const mimeType = mimeFor(path);
@@ -274,6 +358,25 @@ function fileToItem(path: string, displayPath?: string): ImportItem {
       label: rel,
       path: rel,
       file: { content: readFileSync(path, "utf8"), mimeType, filename, encoding: "utf8" },
+    };
+  }
+  const st = statSync(path);
+  const lane = binaryLane(st.size, mimeType);
+  if (lane.lane === "skip") return { kind: "skip", label: rel, reason: lane.reason };
+  if (lane.lane === "store-first") {
+    return {
+      kind: "store-first",
+      label: rel,
+      path: rel,
+      file: {
+        key: fileUnitKey(path, st.size, st.mtimeMs),
+        label: rel,
+        absPath: path,
+        filename,
+        mimeType,
+        size: st.size,
+        properties: { importPath: rel },
+      },
     };
   }
   return {
@@ -314,11 +417,18 @@ function walkDir(dir: string, acc: string[]): void {
 function expandInputs(inputs: string[]): {
   items: ImportItem[];
   failures: { label: string; error: string }[];
+  /** Files never sent, each with why (too big for every door, refused type). */
+  skipped: { label: string; reason: string }[];
   truncated: boolean;
 } {
   const items: ImportItem[] = [];
   const failures: { label: string; error: string }[] = [];
+  const skipped: { label: string; reason: string }[] = [];
   let truncated = false;
+  const take = (item: ReturnType<typeof fileToItem>) => {
+    if (item.kind === "skip") skipped.push({ label: item.label, reason: item.reason });
+    else items.push(item);
+  };
 
   for (const raw of inputs) {
     if (URL_RE.test(raw)) {
@@ -344,20 +454,20 @@ function expandInputs(inputs: string[]): {
         try {
           // Preserve vault-relative paths so wikilink/relation resolution works.
           const rel = relative(raw, f) || basename(f);
-          items.push(fileToItem(f, rel));
+          take(fileToItem(f, rel));
         } catch (e) {
           failures.push({ label: f, error: (e as Error).message });
         }
       }
     } else {
       try {
-        items.push(fileToItem(raw));
+        take(fileToItem(raw));
       } catch (e) {
         failures.push({ label: raw, error: (e as Error).message });
       }
     }
   }
-  return { items, failures, truncated };
+  return { items, failures, skipped, truncated };
 }
 
 /** True when this item can join a multi-file /import/analyze batch. */
@@ -706,6 +816,16 @@ export interface ItemOutcome {
   projectId?: string | null;
   error?: string;
   /**
+   * Why an item was NOT sent (too big for every door, a type the pod refuses,
+   * a pod without the door it needs). Absent on a `skipped` the person chose
+   * (declined at the prompt). See importExitCode.
+   */
+  skipReason?: string;
+  /** The entity a store-first file became. */
+  entityId?: string;
+  /** The background job still running when this command stopped waiting. */
+  jobId?: string;
+  /**
    * Why the item degraded. Either a pod plumbing reason (`is_auth_error` |
    * `is_invalid_response` | `is_empty_result`) or an Intelligence Service
    * extraction reason (`vision_provider_not_configured`,
@@ -739,6 +859,10 @@ export interface ItemOutcome {
     /** Present for the background /import/enqueue-corpus path. */
     corpus?: {
       jobId: string | null;
+      /** The run's session on the pod (enqueue-corpus `sessionId`); null on an older pod. */
+      sessionId?: string | null;
+      /** Where the person follows the run in pod admin; null without a session. */
+      runUrl?: string | null;
       /** Last pg-boss state we observed, or "unknown" if we never got one. */
       state: string;
       /** True when the wait window elapsed with the job still running. */
@@ -791,14 +915,23 @@ export function degradedOutcome(
  * non-zero outcome exactly like `failed`.
  *
  * Everything else stays 0, including a clean `--dry-run` (nothing was meant to
- * be written), a `skipped` item (the user declined) and an `empty` one (the
+ * be written), a `skipped` item the user declined and an `empty` one (the
  * structurer ran fine and honestly found nothing to create).
  *
  * Scoped to `import` on purpose: this is `import`'s own final line, not a
  * shared helper, so no other command's exit semantics change.
  */
-export function importExitCode(outcomes: Array<{ status: ItemOutcome["status"] }>): number {
-  return outcomes.some((o) => o.status === "failed" || o.status === "degraded") ? 1 : 0;
+export function importExitCode(
+  outcomes: Array<{ status: ItemOutcome["status"]; skipReason?: string }>
+): number {
+  // A file the CLI could not send (`skipped` WITH a reason) was not imported:
+  // non-zero like `failed`, so a script never reads it as done. A skip the
+  // person chose at the prompt carries no reason and stays 0.
+  return outcomes.some(
+    (o) => o.status === "failed" || o.status === "degraded" || (o.status === "skipped" && !!o.skipReason)
+  )
+    ? 1
+    : 0;
 }
 
 /**
@@ -864,8 +997,11 @@ export function keepRawLine(res: ExecuteResult): string | null {
   }
 }
 
+/** What the per-item capture door takes: a URL or a file read into memory. */
+type CaptureItem = Exclude<ImportItem, { kind: "store-first" }>;
+
 async function processItem(
-  item: ImportItem,
+  item: CaptureItem,
   opts: ImportOpts,
   cfg: HubConfig,
   userId: string,
@@ -882,6 +1018,14 @@ async function processItem(
   };
   if (item.kind === "url") structureBody.url = item.url;
   else structureBody.file = item.file;
+
+  // Never send a body the pod refuses for its size (binaryLane already moved
+  // big binaries off this door; this catches a big text file or a long id set).
+  assertBodyFits(
+    "/capture/structure",
+    structureBody,
+    "Split the file into smaller ones and import those."
+  );
 
   // File extraction (PDF/audio/image) runs through the IS extractor and is slow —
   // give structure a generous timeout (capture's free-text path is fast).
@@ -972,6 +1116,13 @@ async function processItem(
     // entity has no `documentId` and no source document at all.
     ...buildKeepRawPayload(opts, item, structureRes),
   };
+  assertBodyFits(
+    "/capture/execute",
+    executeBody,
+    opts.keepRaw
+      ? "Nothing was created. Re-run without --keep-raw, or import this file on its own."
+      : "Nothing was created. Import this file on its own."
+  );
   const executeRes = (await hubPost("/capture/execute", executeBody, cfg, 60_000)) as ExecuteResult;
 
   // Report what the pod ACTUALLY returned. A workspace policy can queue the
@@ -1035,6 +1186,79 @@ async function processItem(
   };
 }
 
+// ─── big binaries via the store-first door ────────────────────────────────────
+
+/**
+ * Store the binaries too big for the capture door as file entities (the
+ * shared store-first door: presigned upload, one queued job). One outcome per
+ * file. The file is kept; no text is extracted from it — said up front.
+ */
+async function processStoreFirstFiles(
+  items: Array<ImportItem & { kind: "store-first" }>,
+  opts: ImportOpts,
+  cfg: HubConfig,
+  wsOverride: string | undefined,
+  rl: readline.Interface | undefined
+): Promise<ItemOutcome[]> {
+  const n = items.length;
+  if (!opts.json) {
+    log.heading(`▸ ${n} large file${n !== 1 ? "s" : ""} (over the capture door's ${formatBytes(POD_BODY_MAX_BYTES)} request cap)`);
+    log.info(
+      `  Each is stored whole as a file entity, uploaded straight to storage. ` +
+        `No text is extracted from ${n !== 1 ? "them" : "it"} (only the capture door extracts, and it cannot take a file this big).`
+    );
+    for (const it of items) log.dim(`    ${it.label} · ${formatBytes(it.file.size)}`);
+  }
+  if (opts.dryRun) {
+    return items.map((it) => ({ label: it.label, status: "dry-run" as const, entities: 1, workspaceId: wsOverride ?? null }));
+  }
+  let confirmed = Boolean(opts.yes);
+  if (!confirmed && !opts.json && rl) {
+    const answer = await rl.question(chalk.bold(`  Store ${n} large file${n !== 1 ? "s" : ""}? [y/N] `));
+    confirmed = answer.trim().toLowerCase() === "y";
+  }
+  if (!confirmed) {
+    if (!opts.json) log.dim("  Skipped.");
+    return items.map((it) => ({ label: it.label, status: "skipped" as const, workspaceId: wsOverride ?? null }));
+  }
+
+  // Only an explicit --workspace pins (as on every other door of this command).
+  const results = await storeFilesFirst(
+    items.map((it) => it.file),
+    cfg,
+    { json: opts.json, ...(wsOverride ? { workspaceId: wsOverride } : {}) }
+  );
+  return results.map((r): ItemOutcome => {
+    const base = { label: r.label, workspaceId: wsOverride ?? null, projectId: null };
+    switch (r.status) {
+      case "stored":
+        if (r.fileSkippedReason) {
+          if (!opts.json) log.warn(`  ${r.label}: entity created, but the pod did not attach the file (${r.fileSkippedReason})`);
+          return { ...base, status: "degraded", entities: 1, entityId: r.entityId, degradedReason: `file_not_attached:${r.fileSkippedReason}` };
+        }
+        if (!opts.json) log.success(`  ${r.label}: stored as a file entity`);
+        return { ...base, status: "stored", entities: 1, entityId: r.entityId };
+      case "proposed": {
+        const reviewUrl = r.proposalId ? proposalWebLink(cfg.podUrl, r.proposalId) : undefined;
+        if (!opts.json) log.info(`  ${r.label}: proposed — waiting for review${reviewUrl ? ` (${reviewUrl})` : ""}`);
+        return { ...base, status: "proposed", entities: 0, ...(reviewUrl ? { reviewUrl } : {}) };
+      }
+      case "running":
+        if (!opts.json) {
+          log.info(`  ${r.label}: still being stored by job ${r.jobId} on the pod — nothing is lost`);
+          if (r.note) log.dim(`    ${r.note}`);
+        }
+        return { ...base, status: "queued", jobId: r.jobId };
+      case "unavailable":
+        if (!opts.json) log.warn(`  ${r.label}: skipped — ${r.reason}`);
+        return { ...base, status: "skipped", skipReason: r.reason };
+      case "failed":
+        if (!opts.json) log.error(`  ${r.label}: ${r.error}`);
+        return { ...base, status: "failed", error: r.error };
+    }
+  });
+}
+
 // ─── background corpus door (/import/enqueue-corpus + poll) ───────────────────
 
 /** Wire shape from POST /import/enqueue-corpus (HTTP 202). */
@@ -1043,6 +1267,8 @@ interface EnqueueCorpusResult {
   jobId?: string | null;
   itemCount?: number;
   workspaceId?: string | null;
+  /** The run's session (its room), minted before the job is queued. Absent on older pods. */
+  sessionId?: string | null;
 }
 
 /**
@@ -1068,7 +1294,14 @@ interface CorpusJobStatus {
   jobId?: string;
   state?: string;
   createdOn?: string | null;
+  /** When a worker picked the job up. Absent on older pods. */
+  startedOn?: string | null;
   completedOn?: string | null;
+  /**
+   * While the job waits for a worker: for how long, and the pod's reason.
+   * Absent on older pods (the CLI then counts from its own clock).
+   */
+  waiting?: { sinceSeconds?: number; reason?: string } | null;
   /**
    * Absent on a pod older than the worker that returns its result, and on any
    * unfinished job. Absence is UNKNOWN — never read it as "nothing failed".
@@ -1216,6 +1449,74 @@ export function corpusTimeoutLines(jobId: string, waitedMs: number): string[] {
   ];
 }
 
+/**
+ * The pod-admin page of an import run (its session): `<pod admin>/open/session/<id>`.
+ * A pod whose admin origin cannot be derived gets the pod's own `/open/<id>`
+ * bounce, which sends a signed-in person to the same page.
+ */
+export function runUrlFor(podUrl: string, sessionId: string): string {
+  const admin = podAdminOrigin(podUrl);
+  return admin
+    ? `${admin}/open/session/${encodeURIComponent(sessionId)}`
+    : podOpenUrl(podUrl, sessionId);
+}
+
+/** The run lines printed right after the enqueue (human output). */
+export function corpusRunLines(jobId: string, runUrl: string | null): string[] {
+  return [
+    ...(runUrl ? [`run: ${runUrl}`] : []),
+    `The import runs on the pod: closing this terminal does not stop it.` +
+      (runUrl ? " Follow it at the link above," : "") +
+      ` or re-check it with:  synap import --job-status ${jobId}`,
+  ];
+}
+
+/** How long a job may wait in `created` before the poller says so. */
+export const CORPUS_WAITING_NOTICE_MS = 2 * 60_000;
+
+/** What the poller has already said, so it never says it twice. */
+export interface CorpusPollMemory {
+  lastState: string | null;
+  /** The waiting reason already reported (one line per distinct reason). */
+  waitingReason: string | null;
+}
+
+/**
+ * The lines one poll adds: a state change (`created → active`), and — while
+ * the job sits in `created` past CORPUS_WAITING_NOTICE_MS — ONE line saying it
+ * was not picked up and why. The wait is the pod's own `waiting.sinceSeconds`
+ * when it sends it, else `localElapsedMs` (time since the enqueue returned).
+ * Pure, so the tests pin exactly what a person sees.
+ */
+export function corpusPollLines(
+  memory: CorpusPollMemory,
+  status: CorpusJobStatus | null,
+  localElapsedMs: number
+): { lines: string[]; memory: CorpusPollMemory } {
+  const state = status?.state;
+  if (!state) return { lines: [], memory };
+  const lines: string[] = [];
+  const next = { ...memory };
+  if (state !== memory.lastState) {
+    lines.push(`state: ${memory.lastState ? `${memory.lastState} → ` : ""}${state}`);
+    next.lastState = state;
+  }
+  if (state === "created") {
+    const waitedMs =
+      typeof status?.waiting?.sinceSeconds === "number"
+        ? status.waiting.sinceSeconds * 1000
+        : localElapsedMs;
+    const reason = status?.waiting?.reason?.trim() || "the pod did not say why";
+    if (waitedMs >= CORPUS_WAITING_NOTICE_MS && reason !== memory.waitingReason) {
+      lines.push(
+        `not picked up by a worker for ${Math.floor(waitedMs / 60_000)} min: ${reason}`
+      );
+      next.waitingReason = reason;
+    }
+  }
+  return { lines, memory: next };
+}
+
 /** Poll a corpus job to completion. Returns the last observed status. */
 async function pollCorpusJob(
   jobId: string,
@@ -1230,6 +1531,8 @@ async function pollCorpusJob(
 
   let lastState = "created";
   let lastProgressAt = 0;
+  let lastHeartbeat: string | null = null;
+  let memory: CorpusPollMemory = { lastState: null, waitingReason: null };
   const startedAt = Date.now();
 
   try {
@@ -1253,14 +1556,19 @@ async function pollCorpusJob(
       rejectedError: "corpus import job did not complete",
       timeoutError: "__corpus_timeout__",
       onTick: ({ data, elapsedMs }) => {
-        const state = (data as CorpusJobStatus | null)?.state;
-        if (state) lastState = state;
+        const status = data as CorpusJobStatus | null;
+        if (status?.state) lastState = status.state;
         if (quiet) return;
+        const step = corpusPollLines(memory, status, elapsedMs);
+        memory = step.memory;
+        for (const line of step.lines) log.info(`  ${line}`);
         if (elapsedMs - lastProgressAt < CORPUS_PROGRESS_EVERY_MS) return;
         lastProgressAt = elapsedMs;
-        log.dim(
-          `  … ${lastState} · ${humanDuration(elapsedMs)} elapsed (waiting up to ${humanDuration(timeoutMs)})`
-        );
+        const heartbeat = `  … ${lastState} · ${humanDuration(elapsedMs)} elapsed (waiting up to ${humanDuration(timeoutMs)})`;
+        // Minutes round: two ticks can read the same — never print it twice.
+        if (heartbeat === lastHeartbeat) return;
+        lastHeartbeat = heartbeat;
+        log.dim(heartbeat);
       },
     });
     return { status, timedOut: false, waitedMs: Date.now() - startedAt };
@@ -1318,21 +1626,34 @@ async function processCorpusImport(
     );
   }
 
+  const enqueueBody = {
+    userId,
+    source,
+    items: mappedItems.map((i) => ({ path: i.path, content: i.content })),
+    ...(workspaceId ? { workspaceId } : {}),
+  };
+  // The whole corpus is ONE request: over the door's cap it is a 413 after the
+  // upload. Refuse it here, before any byte is sent (the caller reports it).
+  assertBodyFits(
+    "/import/enqueue-corpus",
+    enqueueBody,
+    `Nothing was imported. The ${itemCount} text files travel as one request: ` +
+      `import the folder in parts (e.g. one sub-folder per run) so each part stays under the cap.`,
+    CORPUS_BODY_MAX_BYTES
+  );
+
   const enqueueRes = (await hubPost(
     "/import/enqueue-corpus",
-    {
-      userId,
-      source,
-      items: mappedItems.map((i) => ({ path: i.path, content: i.content })),
-      ...(workspaceId ? { workspaceId } : {}),
-    },
+    enqueueBody,
     cfg,
     60_000
   )) as EnqueueCorpusResult;
 
   const jobId = enqueueRes.jobId ?? null;
   const finalWs = enqueueRes.workspaceId ?? workspaceId ?? null;
-  const corpusBase = { jobId, itemCount, waitedMs: 0 };
+  const runSessionId = enqueueRes.sessionId ?? null;
+  const runUrl = runSessionId ? runUrlFor(cfg.podUrl, runSessionId) : null;
+  const corpusBase = { jobId, itemCount, waitedMs: 0, sessionId: runSessionId, runUrl };
 
   // pg-boss can accept a send and still return no id (dedup/throttle). We were
   // told "queued", so nothing failed — but we cannot poll a job we cannot name.
@@ -1341,6 +1662,7 @@ async function processCorpusImport(
       log.warn(
         "  The pod accepted the corpus but returned no job id — it is running, but this command cannot follow it."
       );
+      if (runUrl) log.info(`  run: ${runUrl}`);
       log.dim("  Watch for the import.graph proposal with:  synap proposals list");
     }
     return {
@@ -1352,13 +1674,14 @@ async function processCorpusImport(
         source,
         fileCount: itemCount,
         proposalId: null,
-        sessionId: null,
+        sessionId: runSessionId,
         corpus: { ...corpusBase, state: "unknown", timedOut: false },
       },
     };
   }
 
   if (!opts.json) {
+    for (const line of corpusRunLines(jobId, runUrl)) log.info(`  ${line}`);
     log.dim(`  job ${jobId} · polling every ${CORPUS_POLL_INTERVAL_MS / 1000}s`);
   }
 
@@ -1370,12 +1693,12 @@ async function processCorpusImport(
     Boolean(opts.json)
   );
   const state = status?.state ?? "unknown";
-  const corpus = { jobId, itemCount, state, timedOut, waitedMs };
+  const corpus = { jobId, itemCount, state, timedOut, waitedMs, sessionId: runSessionId, runUrl };
   const batchMeta = {
     source,
     fileCount: itemCount,
     proposalId: null,
-    sessionId: null,
+    sessionId: runSessionId,
     corpus,
   };
 
@@ -1536,6 +1859,11 @@ async function processBatchImport(
     }
   }
 
+  assertBodyFits(
+    "/import/analyze",
+    analyzeBody,
+    "Nothing was imported. Import these files one at a time, or split the largest."
+  );
   const analyzeRes = (await hubPost(
     "/import/analyze",
     analyzeBody,
@@ -1768,7 +2096,9 @@ export async function importJobStatus(
             jobId,
             state,
             createdOn: res.createdOn ?? null,
+            startedOn: res.startedOn ?? null,
             completedOn: res.completedOn ?? null,
+            waiting: res.waiting ?? null,
             // Same UNKNOWN-vs-zero distinction the run path makes.
             outcomeKnown: state === "completed" ? fileOutcome.known : false,
             filesProcessed: fileOutcome.known ? fileOutcome.filesProcessed : null,
@@ -1787,7 +2117,20 @@ export async function importJobStatus(
     log.heading(`Corpus import job ${jobId}`);
     log.info(`  state: ${state}`);
     if (res.createdOn) log.dim(`  created:   ${res.createdOn}`);
+    if (res.startedOn) log.dim(`  started:   ${res.startedOn}`);
     if (res.completedOn) log.dim(`  completed: ${res.completedOn}`);
+    if (state === "created") {
+      // One read: the pod's own wait when it sends it, else the age of the job.
+      const waitedSec =
+        res.waiting?.sinceSeconds ??
+        (res.createdOn ? (Date.now() - Date.parse(res.createdOn)) / 1000 : NaN);
+      const { lines } = corpusPollLines(
+        { lastState: "created", waitingReason: null },
+        res,
+        Number.isFinite(waitedSec) ? waitedSec * 1000 : 0
+      );
+      for (const line of lines) log.warn(`  ${line}`);
+    }
 
     if (state === "completed") {
       if (lostFiles) {
@@ -1874,7 +2217,7 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
       homeMap = await resolveHomeMap(parseHomeMap(opts.homeMap), cfg);
     }
 
-    const { items, failures, truncated: dirTruncated } = expandInputs(inputs);
+    const { items, failures, skipped: notSent, truncated: dirTruncated } = expandInputs(inputs);
     let truncated = dirTruncated;
 
     if (dirTruncated && !opts.json) {
@@ -1885,26 +2228,31 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
     }
 
     if (items.length === 0) {
+      const skipped = notSent.map((s) => ({ label: s.label, status: "skipped" as const, skipReason: s.reason }));
       if (opts.json) {
-        console.log(JSON.stringify({ imported: [], failures, truncated }, null, 2));
+        console.log(JSON.stringify({ imported: skipped, failures, truncated }, null, 2));
       } else {
         log.warn("No importable items found.");
         for (const f of failures) log.dim(`  ✗ ${f.label}: ${f.error}`);
+        for (const s of notSent) log.dim(`  – ${s.label}: skipped — ${s.reason}`);
       }
-      process.exit(failures.length > 0 ? 1 : 0);
+      process.exit(failures.length > 0 || notSent.length > 0 ? 1 : 0);
     }
 
     // Partition: N≥2 batch-eligible text → /import/*; rest → per-item capture.
     // Single text file stays on capture structure/execute (same as a lone URL).
     const batchFileItems: Array<ImportItem & { kind: "file" }> = [];
-    const captureItems: ImportItem[] = [];
+    const captureItems: CaptureItem[] = [];
+    const storeFirstItems: Array<ImportItem & { kind: "store-first" }> = [];
     // `--keep-raw` is a PER-FILE disposition and the batch door
     // (/import/analyze → /import/apply) has no `keepRaw` half at all. Routing a
     // kept-raw text file through it would accept the flag and silently discard
     // every original — an inert flag rendered as a live one. Send those items
     // down the per-item capture path instead, which is where `keepRaw` exists.
     for (const item of items) {
-      if (isBatchTextItem(item) && !opts.keepRaw) {
+      if (item.kind === "store-first") {
+        storeFirstItems.push(item);
+      } else if (isBatchTextItem(item) && !opts.keepRaw) {
         batchFileItems.push(item);
       } else {
         captureItems.push(item);
@@ -1947,6 +2295,11 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
           `${captureItems.length} item${captureItems.length !== 1 ? "s" : ""} (capture pipeline)`
         );
       }
+      if (storeFirstItems.length > 0) {
+        parts.push(
+          `${storeFirstItems.length} large file${storeFirstItems.length !== 1 ? "s" : ""} (stored whole)`
+        );
+      }
       log.info(
         `Importing ${parts.join(" + ") || `${items.length} item${items.length !== 1 ? "s" : ""}`}` +
           `${opts.dryRun ? " (dry run)" : ""}…`
@@ -1974,7 +2327,8 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
             )
           );
         } catch (e) {
-          const error = (e as Error).message;
+          const error =
+            payloadTooLargeMessage(e, `the batch of ${batchCandidates.length} files`) ?? (e as Error).message;
           if (!opts.json) log.error(`  batch import: ${error}`);
           outcomes.push({
             label: `batch (${batchCandidates.length} files)`,
@@ -1991,9 +2345,25 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
           );
         } catch (e) {
           // Never abort the whole run on one bad item — collect + continue.
-          const error = (e as Error).message;
+          if (e instanceof BodyTooLargeError) {
+            // Refused BEFORE sending: skipped, with the reason.
+            if (!opts.json) log.warn(`  ${item.label}: skipped — ${e.message}`);
+            outcomes.push({ label: item.label, status: "skipped", skipReason: e.message });
+            continue;
+          }
+          const error = payloadTooLargeMessage(e, "this item") ?? (e as Error).message;
           if (!opts.json) log.error(`  ${item.label}: ${error}`);
           outcomes.push({ label: item.label, status: "failed", error });
+        }
+      }
+
+      if (storeFirstItems.length > 0) {
+        try {
+          outcomes.push(...(await processStoreFirstFiles(storeFirstItems, opts, cfg, wsOverride, rl)));
+        } catch (e) {
+          const error = (e as Error).message;
+          if (!opts.json) log.error(`  large files: ${error}`);
+          for (const it of storeFirstItems) outcomes.push({ label: it.label, status: "failed", error });
         }
       }
     } finally {
@@ -2002,6 +2372,8 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
 
     // Fold read-time failures (missing paths) into the outcome list.
     for (const f of failures) outcomes.push({ label: f.label, status: "failed", error: f.error });
+    // And the files never sent (too big for every door, a refused type).
+    for (const s of notSent) outcomes.push({ label: s.label, status: "skipped", skipReason: s.reason });
 
     if (opts.json) {
       // Surface analyze/apply payloads for the batch path (agents need ops + receipt).
@@ -2016,7 +2388,14 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
             // Background corpus path: a script needs the jobId + final state to
             // decide whether to re-poll, and nextSteps to chain the review.
             ...(batchOutcome?.batch?.corpus
-              ? { corpus: batchOutcome.batch.corpus, nextSteps: FLOW.afterCorpusImport() }
+              ? {
+                  corpus: batchOutcome.batch.corpus,
+                  // Where the run is followed on the pod (null on a pod that
+                  // returns no run session).
+                  runUrl: batchOutcome.batch.corpus.runUrl ?? null,
+                  sessionId: batchOutcome.batch.corpus.sessionId ?? null,
+                  nextSteps: FLOW.afterCorpusImport(),
+                }
               : {}),
           },
           null,
@@ -2038,7 +2417,8 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
       // is a separate line below.
       const corpusMeta = outcomes.find((o) => o.batch?.corpus)?.batch?.corpus;
       const corpusLost = (corpusMeta?.filesFailed ?? 0) > 0;
-      const noun = corpusMeta ? "job" : "item";
+      // A lone corpus outcome is a job; mixed with per-file outcomes, each is an item.
+      const noun = corpusMeta && outcomes.length === 1 ? "job" : "item";
       log.info(
         `${outcomes.length} ${noun}${outcomes.length !== 1 ? "s" : ""} · ` +
           `${stored.length} stored (${totalEntities} entit${totalEntities !== 1 ? "ies" : "y"}) · ` +
@@ -2056,6 +2436,11 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
           (corpusLost ? "" : `${failed.length} failed`)
       );
       for (const f of failed) log.dim(`  ✗ ${f.label}: ${f.error ?? "unknown error"}`);
+      // Every file that was not sent, with why (a declined prompt has no reason).
+      for (const o of outcomes) {
+        if (o.status === "skipped" && o.skipReason) log.dim(`  – ${o.label}: skipped — ${o.skipReason}`);
+      }
+      if (corpusMeta?.runUrl) log.info(`  run: ${corpusMeta.runUrl}`);
 
       if (corpusMeta && !corpusMeta.timedOut) {
         if (corpusMeta.outcomeKnown) {

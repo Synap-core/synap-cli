@@ -43,13 +43,26 @@ import { log } from "../utils/logger.js";
 import {
   resolveHubConfig,
   resolveUserId,
-  hubGet,
   hubPost,
   hubPostMultipartRetryable,
   renderHubError,
-  HubError,
   type HubConfig,
 } from "./hub-client.js";
+import {
+  BulkDoorUnavailable,
+  JOB_DEAD_STATES,
+  JOB_WAIT_MAX_MS,
+  PUT_CONCURRENCY,
+  UPLOAD_BATCH,
+  enqueueUnits,
+  isDoorMissing,
+  mintUploads,
+  pollUnitsJob,
+  putFile,
+  readUnitsJob,
+  type UnitsJobStatus,
+  type UploadTicket,
+} from "./store-first-units.js";
 
 export interface SuperwhisperImportOpts {
   dryRun?: boolean;
@@ -124,15 +137,9 @@ function ledgerPath(): string {
 const AUDIO_MAX_BYTES = 32 * 1024 * 1024;
 /** The bulk door's cap for audio (presigned, backend maxUploadBytesForMimeType). */
 const BULK_AUDIO_MAX_BYTES = 100 * 1024 * 1024;
-/** Files per `POST /import/unit-uploads` (backend IMPORT_UNIT_UPLOADS_MAX). */
-const UPLOAD_BATCH = 100;
 /** Units per `POST /import/enqueue-units` (backend max 2000; under the 10 MB body cap). */
 const MANIFEST_MAX_UNITS = 1000;
 const MANIFEST_MAX_BYTES = 8 * 1024 * 1024;
-/** PUTs to storage in flight at once (storage, not hub requests). */
-const PUT_CONCURRENCY = 4;
-/** Stop waiting after this long; the job keeps running and stays in the ledger. */
-const JOB_WAIT_MAX_MS = 60 * 60 * 1000;
 
 function loadLedger(): LedgerFile {
   try {
@@ -360,10 +367,6 @@ function buildStoreUnitForm(
 /** Prefer 1-request store-unit; fall back to create + source-file if 404. */
 let storeUnitMode: "combined" | "two-step" | "unknown" = "unknown";
 
-function isDoorMissing(e: unknown): boolean {
-  return e instanceof HubError && (e.status === 404 || e.status === 405);
-}
-
 /**
  * Store one unit through the per-unit door. Returns its ledger entry, stored
  * OR proposed (a create the pod's governance parked is waiting for review, not
@@ -507,37 +510,8 @@ async function storeUnitsOneByOne(
 
 // ─── bulk door: batch-minted uploads + one queued job ────────────────────────
 
-/** The pod has no bulk door, or its storage cannot presign: use the per-unit door. */
-class BulkDoorUnavailable extends Error {}
 /** This manifest was not queued; its units are already counted failed. */
 class ManifestRefused extends Error {}
-
-interface UploadTicket {
-  uploadUrl: string;
-  method: "PUT";
-  headers: Record<string, string>;
-  uploadToken: string;
-}
-
-interface UnitsJobStatus {
-  jobId: string;
-  state: string;
-  output: {
-    total: number;
-    stored: number;
-    proposed: number;
-    failed: number;
-    results: Record<
-      string,
-      | { status: "stored"; entityId: string; audio: boolean; audioSkippedReason: string | null }
-      | { status: "proposed"; proposalId: string | null; audioSkippedReason: string | null }
-      | { status: "failed"; error: string }
-    >;
-  } | null;
-}
-
-/** pg-boss states a job never leaves. */
-const JOB_DEAD_STATES = new Set(["failed", "cancelled", "expired"]);
 
 interface RunContext {
   cfg: HubConfig;
@@ -556,49 +530,9 @@ function bulkSkipReason(unit: SuperwhisperUnit, withAudio: boolean): string | un
   return undefined;
 }
 
-async function mintUploads(
-  units: SuperwhisperUnit[],
-  cfg: HubConfig
-): Promise<UploadTicket[]> {
-  try {
-    const res = (await hubPost(
-      "/import/unit-uploads",
-      {
-        files: units.map((u) => ({
-          filename: "output.wav",
-          mimeType: "audio/wav",
-          size: u.wavSize,
-        })),
-      },
-      cfg,
-      60_000
-    )) as { uploads?: UploadTicket[] };
-    if (!Array.isArray(res.uploads) || res.uploads.length !== units.length) {
-      throw new Error(`unit-uploads returned ${res.uploads?.length ?? 0} tickets for ${units.length} files`);
-    }
-    return res.uploads;
-  } catch (e) {
-    if (isDoorMissing(e) || (e instanceof HubError && e.status === 501)) {
-      throw new BulkDoorUnavailable((e as Error).message);
-    }
-    throw e;
-  }
-}
-
-/** PUT one file to storage (a storage request, not a hub request). */
-async function putFile(ticket: UploadTicket, path: string): Promise<void> {
-  const body = readFileSync(path);
-  const res = await fetch(ticket.uploadUrl, {
-    method: "PUT",
-    headers: ticket.headers,
-    body,
-    signal: AbortSignal.timeout(300_000),
-  });
-  if (!res.ok) {
-    // empty-ok: the upload already failed and is thrown below with its HTTP status; an unreadable body only drops the extra detail
-    const text = await res.text().catch(() => "");
-    throw new Error(`upload failed (HTTP ${res.status}) ${text.slice(0, 200)}`);
-  }
+/** The WAV of each unit, as the upload mint wants it. */
+function wavUploads(units: SuperwhisperUnit[]) {
+  return units.map((u) => ({ filename: "output.wav", mimeType: "audio/wav", size: u.wavSize }));
 }
 
 /** Split units into manifests under the unit and byte caps of one enqueue. */
@@ -643,7 +577,7 @@ async function submitManifest(
     const batch = withWav.slice(i, i + UPLOAD_BATCH);
     let tickets: UploadTicket[];
     try {
-      tickets = await mintUploads(batch, cfg);
+      tickets = await mintUploads(wavUploads(batch), cfg);
     } catch (e) {
       if (e instanceof BulkDoorUnavailable) throw e;
       // The pod refused this batch (a file over its cap, a bad type): its
@@ -682,26 +616,21 @@ async function submitManifest(
   }
   let res: { jobId?: string | null };
   try {
-    res = (await hubPost(
-      "/import/enqueue-units",
-      {
-        source: "cli",
-        units: sent.map((u) => ({
-          key: unitKey(u.recordingId),
-          title: u.title,
-          profileSlug: "note",
-          ...(u.transcript
-            ? { content: u.transcript }
-            : { description: "Empty Superwhisper transcript" }),
-          properties: unitProperties(u),
-          ...(tokens.has(u.recordingId) ? { uploadToken: tokens.get(u.recordingId) } : {}),
-        })),
-      },
-      cfg,
-      120_000
-    )) as { jobId?: string | null };
+    res = await enqueueUnits(
+      sent.map((u) => ({
+        key: unitKey(u.recordingId),
+        title: u.title,
+        profileSlug: "note",
+        ...(u.transcript
+          ? { content: u.transcript }
+          : { description: "Empty Superwhisper transcript" }),
+        properties: unitProperties(u),
+        ...(tokens.has(u.recordingId) ? { uploadToken: tokens.get(u.recordingId) } : {}),
+      })),
+      cfg
+    );
   } catch (e) {
-    if (isDoorMissing(e)) throw new BulkDoorUnavailable((e as Error).message);
+    if (e instanceof BulkDoorUnavailable) throw e;
     for (const u of sent) recordFailure(tally, u.recordingId, (e as Error).message, opts.json);
     throw new ManifestRefused((e as Error).message);
   }
@@ -767,10 +696,6 @@ function applyJobOutput(
   saveLedger(ledger);
 }
 
-async function readJob(jobId: string, cfg: HubConfig): Promise<UnitsJobStatus> {
-  return (await hubGet(`/import/units-job/${jobId}`, {}, cfg)) as UnitsJobStatus;
-}
-
 /**
  * Poll a job until it ends. `done`: its outcome is in the ledger. `dead`: it
  * ended without output; its units are counted failed and left out of the
@@ -782,31 +707,28 @@ async function waitForJob(
   ctx: RunContext
 ): Promise<"done" | "dead" | "running"> {
   const { cfg, ledger, tally, opts } = ctx;
-  const interval = opts.pollIntervalMs ?? 10_000;
-  const startedAt = Date.now();
-  for (;;) {
-    const status = await readJob(job.jobId, cfg);
-    if (status.state === "completed" && status.output) {
-      applyJobOutput(job, status.output, ctx);
-      return "done";
+  const { status, timedOut } = await pollUnitsJob(job.jobId, cfg, {
+    intervalMs: opts.pollIntervalMs ?? 10_000,
+    maxWaitMs: JOB_WAIT_MAX_MS,
+  });
+  if (timedOut) {
+    if (!opts.json) {
+      log.warn(`Job ${job.jobId} is still ${status.state}; nothing is lost.`);
+      log.hint(`Read it back later:  synap import --job-status ${job.jobId} --source superwhisper`);
     }
-    if (JOB_DEAD_STATES.has(status.state) || (status.state === "completed" && !status.output)) {
-      for (const id of job.recordingIds) {
-        recordFailure(tally, id, `job ${job.jobId} ended "${status.state}" without an outcome`, opts.json);
-      }
-      ledger.pendingJobs = (ledger.pendingJobs ?? []).filter((j) => j.jobId !== job.jobId);
-      saveLedger(ledger);
-      return "dead";
-    }
-    if (Date.now() - startedAt > JOB_WAIT_MAX_MS) {
-      if (!opts.json) {
-        log.warn(`Job ${job.jobId} is still ${status.state}; nothing is lost.`);
-        log.hint(`Read it back later:  synap import --job-status ${job.jobId} --source superwhisper`);
-      }
-      return "running";
-    }
-    if (interval > 0) await new Promise((r) => setTimeout(r, interval));
+    return "running";
   }
+  if (status.state === "completed" && status.output) {
+    applyJobOutput(job, status.output, ctx);
+    return "done";
+  }
+  // Dead, or completed without an outcome.
+  for (const id of job.recordingIds) {
+    recordFailure(tally, id, `job ${job.jobId} ended "${status.state}" without an outcome`, opts.json);
+  }
+  ledger.pendingJobs = (ledger.pendingJobs ?? []).filter((j) => j.jobId !== job.jobId);
+  saveLedger(ledger);
+  return "dead";
 }
 
 /**
@@ -1008,7 +930,7 @@ export async function importSuperwhisperJobStatus(
     const cfg = await resolveHubConfig(opts);
     const ledger = loadLedger();
     const tally = newTally();
-    const status = await readJob(jobId, cfg);
+    const status = await readUnitsJob(jobId, cfg);
     const known = (ledger.pendingJobs ?? []).find((j) => j.jobId === jobId);
     if (status.state === "completed" && status.output) {
       applyJobOutput(
