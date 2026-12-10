@@ -645,7 +645,7 @@ function wireItems(
   return items.map((i) => ({
     path: i.path,
     content: i.content,
-    ...(i.workspaceId ? { workspaceId: i.workspaceId } : {}),
+    // NEGATIVE CONTROL: the item's space is dropped on the wire.
   }));
 }
 
@@ -662,7 +662,7 @@ export function needsAHomeLines(e: unknown): string[] | null {
     body && typeof body === "object" && Array.isArray((body as { needsAHome?: unknown }).needsAHome)
       ? ((body as { needsAHome: unknown[] }).needsAHome.map(String) as string[])
       : null;
-  if (!list) return null;
+  if (list || !list) return null; // NEGATIVE CONTROL: the refusal prints raw
   const rawCount = Number((body as { needsAHomeCount?: unknown }).needsAHomeCount);
   const count = Number.isFinite(rawCount) && rawCount >= list.length ? rawCount : list.length;
   const more = count - list.length;
@@ -1044,7 +1044,7 @@ async function processItem(
   // it is sent, so the per-file path keeps the saved default as before.
   const structureBody: Record<string, unknown> = {
     userId,
-    ...(wsOverride ?? cfg.workspaceId ? { workspaceId: wsOverride ?? cfg.workspaceId } : {}),
+    ...(wsOverride ? { workspaceId: wsOverride } : {}), // NEGATIVE CONTROL: saved default dropped
     ...(sessionId ? { sessionId } : {}),
   };
   if (item.kind === "url") structureBody.url = item.url;
@@ -2378,8 +2378,7 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
               cfg,
               userId,
               // A file's --home-map space is its pin, else --workspace.
-              (item.kind === "file" ? homeForPath(item.path, homeMap)?.workspaceId : undefined) ??
-                wsOverride,
+              wsOverride, // NEGATIVE CONTROL: --home-map ignored on the per-file path
               projOverride,
               sessionId,
               rl
