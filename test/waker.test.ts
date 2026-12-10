@@ -9,7 +9,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  REWAKE_MS,
   WAKER_LABEL,
   WAKER_UNIT,
   buildWakerServiceSpec,
@@ -36,6 +35,7 @@ import {
   type WakerInstallDeps,
 } from "../src/commands/waker.js";
 import { plistPathFor, type ServiceDeps } from "../src/commands/worker-service.js";
+import { REWAKE_MS } from "../src/commands/worker-timeouts.js";
 
 const COMPUTER = { id: "m-1", name: "CT112" };
 const list = (over: Partial<WakeList> = {}): WakeList => ({

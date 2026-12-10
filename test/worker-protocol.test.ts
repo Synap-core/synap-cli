@@ -9,8 +9,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createWorker, parseProtocols, refusedProtocolLine, refusedSessionIds, WORK_FOLDER_EXTRA_TOOLS } from "../src/commands/worker.js";
-import { REWAKE_MS } from "../src/commands/waker.js";
+import { createWorker, refusedProtocolLine, WORK_FOLDER_EXTRA_TOOLS } from "../src/commands/worker.js";
+import { parseProtocols, refusedSessionIds } from "../src/commands/worker-state.js";
+import { REWAKE_MS } from "../src/commands/worker-timeouts.js";
 import type { McpCallClient } from "../src/lib/mcp-call.js";
 
 const CODE = "33333333-3333-4333-8333-333333333333";

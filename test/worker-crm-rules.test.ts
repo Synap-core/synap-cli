@@ -6,7 +6,8 @@
  * move"). The rules came from the Month'Immo e2e of 27 Oct.
  */
 import { describe, expect, it } from "vitest";
-import { buildWorkFolderPrompt, upgradeLegacyRuns, type WorkerState } from "../src/commands/worker.js";
+import { buildWorkFolderPrompt } from "../src/commands/worker.js";
+import { upgradeLegacyRuns, type WorkerState } from "../src/commands/worker-state.js";
 
 const sid = "8c34a72b-b1c1-4c37-9c1f-02920b69ccb2";
 const p = buildWorkFolderPrompt({ sessionId: sid, goal: "Draft the first message", agentName: "crm", workDir: `/w/${sid}`, mcpServer: "synap-worker" });

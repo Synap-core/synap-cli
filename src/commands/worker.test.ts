@@ -4,29 +4,22 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   buildWorkerPrompt,
-  RUN_MCP_SERVER,
-  runMcpConfig,
   writeRunMcpConfig,
   AgentBoundForDispatchError,
   AgentPausedError,
   parseHandedToYou,
-  parseInterval,
   pickNew,
   LAUNCH_RETRY_BASE_MS,
   MAX_LAUNCH_RETRIES,
   workerEnv,
-  workerVerdict,
-  parseVerdict,
   verdictClaim,
-  verdictForExit,
   quietIsOwnRun,
   runProcessIdentity,
-  runEndHeaders,
-  foldRunEvent as foldOne,
-  failureReason,
-  runExit,
   RUN_ENV_BLOCKLIST,
 } from "./worker.js";
+import { parseVerdict, RUN_MCP_SERVER, runEndHeaders, runExit, runMcpConfig, verdictForExit } from "./worker-run-report.js";
+import { failureReason, foldRunEvent as foldOne, workerVerdict } from "./worker-run-stream.js";
+import { parseInterval } from "./worker-timeouts.js";
 import { createMcpClient, lastJsonPayload } from "../lib/mcp-call.js";
 
 const orient = (handed: unknown) =>
@@ -264,15 +257,13 @@ import {
   BG_SETTLE_MS,
   bgPhase,
   DESIGN_OUTCOME_KIND,
-  endedOnLimit,
-  foldRunEvent,
   isDesignSession,
   limitUntil,
   parseAgentsList,
   parseBgId,
   readTranscriptEnd,
-  type RunEnd,
 } from "./worker.js";
+import { endedOnLimit, foldRunEvent, type RunEnd } from "./worker-run-stream.js";
 
 const fold = (lines: Array<Record<string, unknown>>): RunEnd => {
   const rejected: { at?: number } = {};

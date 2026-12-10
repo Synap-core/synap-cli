@@ -32,7 +32,8 @@ import path from "node:path";
 import { writeFileAtomic } from "../lib/atomic-file.js";
 import { unknownAgentMessage } from "../lib/agents-config.js";
 import { findOnPath } from "./worker-github-broker.js";
-import { parseProtocols, engineForSavedAgent } from "./worker.js";
+import { engineForSavedAgent } from "./worker.js";
+import { parseProtocols } from "./worker-state.js";
 import { engineLine, writeEnginePin, type WorkerEngine } from "./worker-engine.js";
 
 export const LABEL_PREFIX = "live.synap.worker-";

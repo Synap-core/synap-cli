@@ -1,0 +1,267 @@
+/**
+ * What a worker tells the pod about its runs: the headers of a run's own MCP
+ * config, of the call that reports a run's end and of the worker's poll (ONE
+ * builder, `workerRunHeaders`), and the verdict a run's end owes its session
+ * (`pendingSettle`: what it said, or for a run that died without a verdict the
+ * sentence that says how it ended). Pure: the worker makes the calls.
+ */
+
+import {
+  CONVERSATION_HEADER,
+  PROCESS_HEADER,
+  RUNNER_STATE_HEADER,
+  RUN_EXIT_HEADER,
+  RUN_VERDICT_HEADER,
+  SESSION_HEADER,
+  claudeCodeConversation,
+  clientHeader,
+  modelHeaders,
+  runningHeader,
+  workerRunnerHeader,
+} from "../lib/conversation-headers.js";
+import type { RunRecord } from "./worker-state.js";
+
+/**
+ * The pod MCP server every run gets, under this name, carrying the WORKER
+ * AGENT's own key. Runs never inherit the server in ~/.claude.json: whatever
+ * key that file holds (a `synap login --reconnect` on the box rewrites it with
+ * another agent's) would decide who the run posts as, and the worker would
+ * then read its own posts as follow-ups (2026-10-20).
+ */
+export const RUN_MCP_SERVER = "synap-worker";
+
+/**
+ * The provider every run's model is served by: Anthropic, on the account's
+ * subscription. By construction of the run's environment (`workerEnv`): no
+ * `ANTHROPIC_*` (key, token, base URL) and no provider switch
+ * (`RUN_ENV_BLOCKLIST`) reaches it. Reported as `X-Synap-Model-Provider`.
+ */
+export const WORKER_MODEL_PROVIDER = "anthropic";
+
+/** What one set of worker headers says; every fact is optional, and an absent one sends nothing. */
+export interface RunHeaderFacts {
+  /** The run's Claude session id: names the conversation to the pod, one id across resumes. */
+  claudeSessionId?: string;
+  /** The launch's process identity (`runProcessIdentity`), sent with `state`: the pod keeps one runner row per process. */
+  process?: string;
+  state?: "busy" | "ended";
+  /** The focus session the run works (`X-Synap-Session`): the pod records the runner row on it. */
+  sessionId?: string;
+  /** On a run's own calls: the provider always (the subscription), the model once known. */
+  model?: { id: string | undefined };
+  /** How the run's process ended (`runExit`), on its end report. */
+  exit?: string;
+  verdict?: VerdictStatus;
+  /** The processes of the runs still alive, on the poll (`X-Synap-Running`, their heartbeat). */
+  running?: readonly string[];
+}
+
+/**
+ * THE worker's run headers, for its three kinds of call: a run's own MCP config
+ * (`runMcpConfig`, state `busy`), the call that reports a run's end
+ * (`runEndHeaders`, state `ended`) and the worker's poll (only the runs still
+ * alive). The worker's runner stamp rides on every one (the pod's `launched_by`;
+ * `once` for a `--once` worker, which never stamps the key served).
+ */
+export function workerRunHeaders(f: RunHeaderFacts, mode?: "once"): Record<string, string> {
+  const conversation = claudeCodeConversation(f.claudeSessionId);
+  return {
+    ...(conversation ? { [CONVERSATION_HEADER]: conversation } : {}),
+    ...(f.process && f.state ? { [PROCESS_HEADER]: f.process, [RUNNER_STATE_HEADER]: f.state } : {}),
+    ...(f.sessionId ? { [SESSION_HEADER]: f.sessionId } : {}),
+    ...workerRunnerHeader(undefined, mode),
+    ...(f.model ? modelHeaders(f.model.id, WORKER_MODEL_PROVIDER) : {}),
+    ...(f.exit ? { [RUN_EXIT_HEADER]: f.exit } : {}),
+    ...(f.verdict ? { [RUN_VERDICT_HEADER]: f.verdict } : {}),
+    ...runningHeader(f.running ?? []),
+  };
+}
+
+export function runMcpConfig(
+  podUrl: string,
+  apiKey: string,
+  /** The run's Claude session id: names the conversation to the pod, one id across resumes. */
+  claudeSessionId?: string,
+  /** The launch's process identity (`runProcessIdentity`): the pod keeps one runner row per process. */
+  processIdentity?: string,
+  /** The model the run is known to use (a resume: what its first launch said), when known. */
+  model?: string,
+  /**
+   * The focus session the run works (`X-Synap-Session`: the pod records the runner row on it),
+   * and how its worker runs (`once` for a `--once` worker), sent with the worker's runner stamp.
+   */
+  run: { sessionId?: string; mode?: "once" } = {}
+): { mcpServers: Record<string, unknown> } {
+  return {
+    mcpServers: {
+      [RUN_MCP_SERVER]: {
+        type: "http",
+        url: `${podUrl.replace(/\/+$/, "")}/mcp`,
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          ...clientHeader("synap-worker"),
+          // A headless run calls the pod only inside its turn, so while it calls it is busy (a
+          // wait for the person's answer included, as the bridge reports an interactive turn).
+          // Its end is reported by the worker when the process exits (`runEndHeaders`). Its
+          // process is named only with its conversation.
+          ...workerRunHeaders(
+            {
+              claudeSessionId,
+              process: claudeCodeConversation(claudeSessionId) ? processIdentity : undefined,
+              state: "busy",
+              sessionId: run.sessionId,
+              model: { id: model },
+            },
+            run.mode
+          ),
+        },
+      },
+    },
+  };
+}
+
+/**
+ * The headers of the worker's calls once a run's process exited: the run's
+ * process (the worker's own `runProcessIdentity`), state `ended`, so the pod ends
+ * that runner at once rather than when its live window runs out, with how it ended
+ * when known: its exit (`X-Synap-Run-Exit`, `runExit`) and its verdict's status
+ * (`X-Synap-Run-Verdict`). The run's focus session (`X-Synap-Session`) and the
+ * worker's runner stamp ride along, as in the run's own config. Keyed on what the
+ * worker always knows: a run that died before Claude Code named its conversation (a
+ * login failure, a missing binary) is still reported, its conversation sent only
+ * when known. None only for a record with no process (one from before processes).
+ */
+export function runEndHeaders(
+  rec: Pick<RunRecord, "claudeSessionId" | "process" | "model"> & {
+    sessionId?: string;
+    exit?: string;
+    verdict?: { status: VerdictStatus };
+  },
+  mode?: "once"
+): Record<string, string> | undefined {
+  if (!rec.process) return undefined;
+  return workerRunHeaders(
+    {
+      claudeSessionId: rec.claudeSessionId,
+      process: rec.process,
+      state: "ended",
+      sessionId: rec.sessionId,
+      model: { id: rec.model },
+      exit: rec.exit,
+      verdict: rec.verdict?.status,
+    },
+    mode
+  );
+}
+
+/** How a run's process ended, as the pod reads it: its exit code, or the name of the signal that stopped it. */
+export function runExit(rec: Pick<RunRecord, "exitCode" | "exitSignal">): string | undefined {
+  return typeof rec.exitCode === "number" ? String(rec.exitCode) : rec.exitSignal;
+}
+
+export type VerdictStatus = "done" | "blocked" | "failed";
+
+/**
+ * `done — <sentence>` (a `workerVerdict`) → its status and sentence; anything
+ * else is no verdict. The prompt's own template echoed back
+ * (`done | blocked | failed — …`) names no status: it is no verdict either.
+ */
+export function parseVerdict(verdict: string | undefined): { status: VerdictStatus; sentence: string } | undefined {
+  const m = /^(done|blocked|failed)\b\s*(?:[—–:-]+\s*)?(.*)$/i.exec(verdict?.trim() ?? "");
+  if (!m || m[2].startsWith("|")) return undefined;
+  return { status: m[1].toLowerCase() as VerdictStatus, sentence: m[2].trim() };
+}
+
+/**
+ * The verdict the session hears, given how the process ended: `done` only from
+ * a run that exited cleanly; a run that said `done` and then exited non-zero is
+ * `failed`, with what it said kept. `blocked` and `failed` stand as they are.
+ */
+export function verdictForExit(
+  v: { status: VerdictStatus; sentence: string },
+  exitedOk: boolean,
+  exitCode?: number | null
+): { status: VerdictStatus; sentence: string } {
+  if (v.status !== "done" || exitedOk) return v;
+  const how = typeof exitCode === "number" ? `the run exited ${exitCode}` : "the run did not end cleanly";
+  return { status: "failed", sentence: `${how}${v.sentence ? `; it said done — ${v.sentence}` : ""}` };
+}
+
+/** The one room line a verdict becomes. */
+export function verdictRoomLine(v: { status: VerdictStatus; sentence: string }): string {
+  return `Result: ${v.status}${v.sentence ? ` — ${v.sentence}` : ""}`;
+}
+
+/**
+ * What the room hears from a run that FAILED without a verdict (it crashed,
+ * exited non-zero without `WORKER-RESULT:`, sat blocked, vanished, ran out of
+ * usage-limit resumes, or the worker restarted under it): how it ended and the
+ * reason the record keeps, on one line.
+ */
+export function deadRunSentence(rec: Pick<RunRecord, "result" | "exitCode" | "exitSignal">): string {
+  const how =
+    typeof rec.exitCode === "number"
+      ? `the run exited ${rec.exitCode} without a verdict`
+      : rec.exitSignal
+        ? `the run was stopped by ${rec.exitSignal} without a verdict`
+        : "the run ended without a verdict";
+  const why = (rec.result ?? "").replace(/\s+/g, " ").trim();
+  const line = why ? `${how}: ${why}` : how;
+  return line.length > 300 ? `${line.slice(0, 299)}…` : line;
+}
+
+/**
+ * The verdict line of a run that exited cleanly without a `WORKER-RESULT:`
+ * line (a Claude run or a program run): what it printed, as `blocked` for a
+ * person to judge, never a `done` that would claim a deliverable on prose.
+ */
+export function noVerdictLine(program: string, printed: string | undefined, why?: string): string {
+  const tail = (printed ?? "").replace(/\s+/g, " ").trim().slice(-200);
+  return `blocked — ${program} ended without a WORKER-RESULT line${why ? ` (${why})` : ""}; ${tail ? `it printed: ${tail}` : "it printed nothing"}`;
+}
+
+/**
+ * A run's end the pod has not heard yet, saved before the first try so that a
+ * crash or an MCP blip between the local save and the pod write loses nothing:
+ * the next tick (of this worker, or of the next one after a restart) retries it.
+ * It names its own launch, so a later resume of the same session never changes
+ * which runner it ends or which Result post it is.
+ */
+export interface PendingSettle {
+  /** The launch's process identity and conversation: what the pod's runner row is keyed by. */
+  process?: string;
+  claudeSessionId?: string;
+  /** The verdict to record; absent: the pod only hears the runner ended. */
+  verdict?: { status: VerdictStatus; sentence: string };
+  /** How the launch's process ended (`runExit`), sent as `X-Synap-Run-Exit`. */
+  exit?: string;
+  /** The Result post's `idempotencyKey`: a retry returns the post that already landed. */
+  key: string;
+  attempts: number;
+}
+
+/**
+ * The end a run owes the pod, given what it said and how its process ended:
+ * its verdict (`verdictForExit`), or for a run that failed without one a
+ * synthesised `failed` (`deadRunSentence`), so a dead run is never silent.
+ * `undefined` when there is nothing to tell (no verdict, not failed, and no
+ * runner to end).
+ */
+export function pendingSettle(rec: RunRecord, verdictLine: string | undefined, exitedOk: boolean): PendingSettle | undefined {
+  const said = parseVerdict(verdictLine);
+  const verdict = said
+    ? verdictForExit(said, exitedOk, rec.exitCode)
+    : rec.status === "failed"
+      ? { status: "failed" as const, sentence: deadRunSentence(rec) }
+      : undefined;
+  if (!verdict && !runEndHeaders(rec)) return undefined;
+  const exit = runExit(rec);
+  return {
+    process: rec.process,
+    claudeSessionId: rec.claudeSessionId,
+    ...(verdict ? { verdict } : {}),
+    ...(exit ? { exit } : {}),
+    key: `result:${rec.sessionId}:${rec.process ?? rec.launchedAt ?? rec.startedAt}`,
+    attempts: 0,
+  };
+}

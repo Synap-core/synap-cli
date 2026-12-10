@@ -21,19 +21,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
-  DEFAULT_CLAUDE_RUN_TIMEOUT_MS,
-  DEFAULT_RUN_TIMEOUT_MS,
   MAX_LIMIT_RESUMES,
   MAX_SETTLE_ATTEMPTS,
   RUN_HEARTBEAT_MS,
   createWorker,
-  deadRunSentence,
   waitForRuns,
-  noVerdictLine,
   type ExecFn,
-  type RunRecord,
   type WorkerDeps,
 } from "../src/commands/worker.js";
+import { deadRunSentence, noVerdictLine } from "../src/commands/worker-run-report.js";
+import type { RunRecord } from "../src/commands/worker-state.js";
+import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS } from "../src/commands/worker-timeouts.js";
 import type { McpCallClient } from "../src/lib/mcp-call.js";
 
 const VERSION = (JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;

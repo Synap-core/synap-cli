@@ -35,6 +35,7 @@ import os from "node:os";
 import path from "node:path";
 import { clientHeader, wakerRunnerHeader } from "../lib/conversation-headers.js";
 import { savedAgentsById } from "../lib/agents-config.js";
+import { parseInterval, REWAKE_MS } from "./worker-timeouts.js";
 
 /** How often the waker polls (and renews its lease). */
 export const WAKER_INTERVAL_MS = 30_000;
@@ -47,8 +48,6 @@ export const WAKER_MIN_INTERVAL_MS = 5_000;
 export const WAKER_MAX_INTERVAL_MS = 60_000;
 /** Back-off after failed polls never waits longer than this. */
 export const WAKER_MAX_BACKOFF_MS = 10 * 60_000;
-/** While work stays handed to an agent, it is started again after this long (room follow-ups). */
-export const REWAKE_MS = 15 * 60_000;
 /** The launchd label of this computer's waker service. */
 export const WAKER_LABEL = "live.synap.waker";
 
@@ -518,7 +517,7 @@ async function computerOfThisPod(): Promise<{ podUrl: string; computerKey: strin
 }
 
 export async function wakerCommand(opts: { interval?: string; once?: boolean; protocols?: string }): Promise<void> {
-  const { parseInterval, parseProtocols, refusedSessionIds } = await import("./worker.js");
+  const { parseProtocols, refusedSessionIds } = await import("./worker-state.js");
   const takes = parseProtocols(opts.protocols); // a typo stops here, not in every worker
   const intervalMs = parseWakerInterval(opts.interval, parseInterval);
   const { podUrl, computerKey } = await computerOfThisPod();
@@ -542,8 +541,8 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
   for (const sig of ["SIGTERM", "SIGINT"] as const) process.once(sig, () => stop.abort());
   const hostLoop = host ? host(opts.once === true, stop.signal) : Promise.resolve();
   // The screen recorder's clips go with the host runner (the workers no longer start it here).
-  const { startRecorderSenderOnMac } = await import("./worker.js");
-  const stopSender = host && !opts.once ? await startRecorderSenderOnMac((l) => console.log(`[synap-waker] ${l}`)) : () => {};
+  const { startRecorderSenderOnMac } = await import("../lib/recorder/sender-loop.js");
+  const stopSender = host && !opts.once ? startRecorderSenderOnMac((l) => console.log(`[synap-waker] ${l}`)) : () => {};
   try {
     await runWakerLoop({ waker, intervalMs, once: opts.once, signal: stop.signal });
     await hostLoop;
@@ -677,7 +676,7 @@ export async function installWaker(opts: { protocols?: string }, d: WakerInstall
 
 export async function wakerInstallCommand(opts: { protocols?: string }): Promise<void> {
   const ws = await import("./worker-service.js");
-  const { parseProtocols } = await import("./worker.js");
+  const { parseProtocols } = await import("./worker-state.js");
   if (opts.protocols !== undefined) parseProtocols(opts.protocols);
   const d = liveWakerInstallDeps(ws);
   const entryProblem = ws.checkSynapEntry(d.synapPath, "synap waker install");

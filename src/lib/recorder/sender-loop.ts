@@ -131,3 +131,9 @@ export function startRecorderSender(deps: SenderLoopDeps): { stop: () => void; t
     stop: () => (deps.clearInterval ?? ((h: unknown) => clearInterval(h as NodeJS.Timeout)))(handle),
   };
 }
+
+/** The sender beside a host runner, on a Mac only (the recorder is macOS-only); returns its stop. */
+export function startRecorderSenderOnMac(log: (line: string) => void): () => void {
+  if (process.platform !== "darwin") return () => {};
+  return startRecorderSender({ log }).stop;
+}
