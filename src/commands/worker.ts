@@ -330,6 +330,50 @@ export const DESIGN_EXTRA_TOOLS = ["Artifact", "ToolSearch"];
 /** The tools a work-folder run adds: skills (the HyperFrames workflow is one). */
 export const WORK_FOLDER_EXTRA_TOOLS = ["Skill"];
 
+/**
+ * THE argv of a Claude Code run, a print run (`claude -p`, stream-json) or a
+ * design run (`claude --bg`). Every run gets `--strict-mcp-config`: only the
+ * run's own MCP config (`runMcpConfig`) connects, never a project's `.mcp.json`
+ * or the servers in the person's `~/.claude.json` (an unattended run would act
+ * through them, and a new project server stops a `--bg` run on a prompt nobody
+ * answers). Permissions: a tool outside the list is never asked about (print:
+ * `acceptEdits` with the tools listed; bg: `dontAsk`, which denies it).
+ */
+export function claudeRunArgs(p: {
+  mode: "print" | "bg";
+  prompt: string;
+  mcpConfigPath: string;
+  /** The conversation a resume continues; a fresh run names its own (`sessionId`). */
+  resumeId?: string;
+  sessionId: string;
+  skipPermissions?: boolean;
+  allowedTools: string[];
+}): string[] {
+  const conversation = p.resumeId ? ["--resume", p.resumeId] : ["--session-id", p.sessionId];
+  const mcp = ["--strict-mcp-config", "--mcp-config", p.mcpConfigPath];
+  if (p.mode === "bg") {
+    return [
+      "--bg",
+      ...conversation,
+      p.prompt,
+      ...mcp,
+      ...(p.skipPermissions
+        ? ["--dangerously-skip-permissions"]
+        : ["--permission-mode", "dontAsk", "--allowedTools", p.allowedTools.join(",")]),
+    ];
+  }
+  return [
+    "-p",
+    p.prompt,
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    ...mcp,
+    ...conversation,
+    ...(p.skipPermissions ? ["--dangerously-skip-permissions"] : ["--permission-mode", "acceptEdits", "--allowedTools", ...p.allowedTools]),
+  ];
+}
+
 /** The protocol the launched Claude Code follows for one handed session. */
 export function buildWorkerPrompt(p: {
   sessionId: string;
@@ -1323,20 +1367,16 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     if (engine.kind === "program") return launchProgram(item, record, prompt, protocol, runCwd, workDir, treeDir, env, what);
 
     if (design) {
-      // `claude --bg` is the mode that has the Artifact tool. --strict-mcp-config: a
-      // project .mcp.json would stop it on an interactive "new MCP servers" prompt.
-      // dontAsk: a tool outside the list is denied, never a prompt nobody answers.
-      const args = [
-        "--bg",
-        ...(resumeId ? ["--resume", resumeId] : ["--session-id", runSessionId]),
+      // `claude --bg` is the mode that has the Artifact tool.
+      const args = claudeRunArgs({
+        mode: "bg",
         prompt,
-        "--strict-mcp-config",
-        "--mcp-config",
         mcpConfigPath,
-        ...(opts.skipPermissions
-          ? ["--dangerously-skip-permissions"]
-          : ["--permission-mode", "dontAsk", "--allowedTools", [...allowed, ...DESIGN_EXTRA_TOOLS].join(",")]),
-      ];
+        resumeId,
+        sessionId: runSessionId,
+        skipPermissions: opts.skipPermissions,
+        allowedTools: [...allowed, ...DESIGN_EXTRA_TOOLS],
+      });
       if (opts.dryRun) {
         record.status = "done";
         record.result = `dry run: would launch ${claudeBin} --bg in ${cwd}${on}`;
@@ -1363,10 +1403,15 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       return true;
     }
 
-    const args = ["-p", prompt, "--output-format", "stream-json", "--verbose", "--mcp-config", mcpConfigPath];
-    args.push(...(resumeId ? ["--resume", resumeId] : ["--session-id", runSessionId]));
-    if (opts.skipPermissions) args.push("--dangerously-skip-permissions");
-    else args.push("--permission-mode", "acceptEdits", "--allowedTools", ...allowed, ...(workDir ? WORK_FOLDER_EXTRA_TOOLS : []));
+    const args = claudeRunArgs({
+      mode: "print",
+      prompt,
+      mcpConfigPath,
+      resumeId,
+      sessionId: runSessionId,
+      skipPermissions: opts.skipPermissions,
+      allowedTools: [...allowed, ...(workDir ? WORK_FOLDER_EXTRA_TOOLS : [])],
+    });
 
     if (opts.dryRun) {
       record.status = "done";

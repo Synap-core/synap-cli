@@ -121,6 +121,24 @@ describe("the worker picks the protocol per session", () => {
     expect(w.state.runs[RUN]).toMatchObject({ protocol: "work-folder", workDir: folder, status: "done" });
   });
 
+  it("every Claude run, code and work-folder alike, connects only its own MCP config (--strict-mcp-config)", async () => {
+    const code = path.join(tmp, "code");
+    fs.mkdirSync(code);
+    const w = createWorker(
+      { agent: "strict1", claudeBin: fakeClaude, cwd: code, workRoot: path.join(tmp, "synap-work"), maxParallel: "2" },
+      { mcp: stubPod([CODE, RUN]), podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} }
+    );
+    await w.tick();
+    await w.waitForChildren();
+    const runs = fakeRuns();
+    expect(runs).toHaveLength(2);
+    for (const r of runs) {
+      const at = r.argv.indexOf("--strict-mcp-config");
+      expect(at).toBeGreaterThan(-1);
+      expect(r.argv[at + 1]).toBe("--mcp-config");
+    }
+  });
+
   it("an answer in the room resumes a work-folder run IN ITS FOLDER (Claude finds the conversation by its cwd)", async () => {
     const workRoot = path.join(tmp, "synap-work");
     const room: Record<string, unknown[]> = {};
