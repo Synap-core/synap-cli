@@ -34,7 +34,7 @@ import {
   type WakeList,
   type WakerInstallDeps,
 } from "../src/commands/waker.js";
-import { plistPathFor, type ServiceDeps } from "../src/commands/worker-service.js";
+import { parsePlist, plistPathFor, renderPlist, type ServiceDeps } from "../src/commands/worker-service.js";
 import { REWAKE_MS } from "../src/commands/worker-timeouts.js";
 
 const COMPUTER = { id: "m-1", name: "CT112" };
@@ -499,6 +499,23 @@ describe("synap init installs the waker by default (installWakerAfterInit)", () 
     expect(await installWakerAfterInit(d)).toBe("failed");
     expect(mac.calls).toEqual([]);
     expect(lines.join("\n")).toMatch(/The waker was not installed: .*not a computer key.*synap waker install/);
+  });
+
+  it("a waker service already installed with --protocols: init's refresh keeps them (4f2aecf8), on a Mac and on Linux", async () => {
+    const mac = fakeMac();
+    const ctx = (home: string) => ({ home, nodePath: "/usr/local/bin/node", synapPath: GLOBAL_SYNAP, searchPath: "/usr/bin" });
+    fs.mkdirSync(path.dirname(plistPathFor(mac.home, WAKER_LABEL)), { recursive: true });
+    fs.writeFileSync(plistPathFor(mac.home, WAKER_LABEL), renderPlist(buildWakerServiceSpec({ protocols: "work-folder" }, ctx(mac.home))));
+    expect(await installWakerAfterInit(installDeps(mac.service).d)).toBe("installed");
+    expect(parsePlist(fs.readFileSync(plistPathFor(mac.home, WAKER_LABEL), "utf8")).programArguments.slice(2)).toEqual(["waker", "--protocols", "work-folder"]);
+
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "waker-linux-protocols-"));
+    fs.mkdirSync(path.dirname(wakerUnitPath(home)), { recursive: true });
+    fs.writeFileSync(wakerUnitPath(home), renderWakerUnit(buildWakerServiceSpec({ protocols: "code" }, ctx(home))));
+    const run = async () => ({ code: 0, stdout: "yes\n", stderr: "" });
+    const { d } = installDeps({ home, uid: 1000, platform: "linux", launchctl: async () => ({ code: 1, stdout: "", stderr: "" }) }, { run, user: "a" });
+    expect(await installWakerAfterInit(d)).toBe("installed");
+    expect(fs.readFileSync(wakerUnitPath(home), "utf8")).toMatch(/^ExecStart=\S+ \S+ waker --protocols code$/m);
   });
 
   it("on Linux: the systemd user unit", async () => {

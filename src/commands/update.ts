@@ -2,8 +2,9 @@
  * synap update
  *
  * Installs the newest CLI for good (`npm install -g @synap-core/cli@latest`),
- * then has the NEW synap rewrite the waker's service (`synap waker install`
- * is idempotent: a node or synap path that moved, under nvm, is written anew)
+ * then has the NEW synap rewrite the waker's service (`synap waker install`,
+ * with the `--protocols` the service was installed with, is idempotent: a node
+ * or synap path that moved, under nvm, is written anew)
  * and restarts it (launchctl kickstart on a Mac, systemctl --user restart on
  * Linux), so the agents it wakes and the agents a person adds from pod admin
  * run the new version (founder decision 6d3306dd: one install command, then
@@ -32,10 +33,11 @@ export interface UpdateDeps {
   /** systemd's runner on Linux (default the real `systemctl`). */
   run?: RunCommand;
   /**
-   * Runs the NEWLY installed synap with `waker install`, so the service names
-   * the new node and synap paths; answers its exit code (null: not found).
+   * Runs the NEWLY installed synap with these args (`waker install` and the
+   * options the service was installed with), so the service names the new node
+   * and synap paths; answers its exit code (null: not found).
    */
-  refreshWaker: () => Promise<number | null>;
+  refreshWaker: (args: string[]) => Promise<number | null>;
   say?: (line: string) => void;
   warn?: (line: string) => void;
 }
@@ -59,9 +61,10 @@ export async function runUpdate(d: UpdateDeps): Promise<number> {
     return 1;
   }
 
-  const { restartWakerService, wakerServiceFile, WAKER_LABEL, WAKER_UNIT } = await import("./waker.js");
+  const { installedWakerOptions, restartWakerService, wakerInstallArgs, wakerServiceFile, WAKER_LABEL, WAKER_UNIT } = await import("./waker.js");
   if (wakerServiceFile(d.service.home, d.service.platform)) {
-    const refreshed = await d.refreshWaker();
+    // The service keeps what it was installed with (its --protocols): read back from its file.
+    const refreshed = await d.refreshWaker(wakerInstallArgs(await installedWakerOptions(d.service.home, d.service.platform)));
     if (refreshed !== 0) {
       warn(
         `The new synap could not rewrite the waker's service (${refreshed === null ? "it was not found" : `exit ${refreshed}`}): it is restarted as it was installed. If node moved, run \`synap waker install\` once.`
@@ -124,12 +127,12 @@ export async function update(): Promise<void> {
     service: ws.liveDeps(),
     npm: (args) => run("npm", args),
     // The synap npm just installed: `<npm prefix -g>/bin/synap` (Mac, Linux), never this process's own path.
-    refreshWaker: async () => {
+    refreshWaker: async (args) => {
       const prefix = await new Promise<string | null>((resolve) =>
         execFile("npm", ["prefix", "-g"], { timeout: 30_000 }, (err, stdout) => resolve(err ? null : String(stdout).trim() || null))
       );
       const bin = prefix ? path.join(prefix, "bin", "synap") : null;
-      return bin && fs.existsSync(bin) ? run(bin, ["waker", "install"]) : null;
+      return bin && fs.existsSync(bin) ? run(bin, args) : null;
     },
   });
   log.blank();

@@ -568,6 +568,38 @@ export function wakerRunsHostJobs(env: NodeJS.ProcessEnv, at: { home: string; pl
   return service ? `the waker service (${path.basename(service)}) runs this computer's host jobs` : null;
 }
 
+/**
+ * The options the waker's service was installed with, read back from its
+ * service file (the launchd plist's ProgramArguments, the systemd unit's
+ * ExecStart): what a refresh of the service (`synap init`, `synap update`)
+ * carries forward, so it never drops the `--protocols` a person chose.
+ * Empty when no service is installed here, or it was installed without them.
+ */
+export async function installedWakerOptions(home: string, platform: NodeJS.Platform): Promise<{ protocols?: string }> {
+  const file = wakerServiceFile(home, platform);
+  if (!file) return {};
+  const text = fs.readFileSync(file, "utf8");
+  const { parsePlist } = await import("./worker-service.js");
+  const args = platform === "darwin" ? parsePlist(text).programArguments : unitExecStart(text);
+  const at = args.indexOf("--protocols");
+  const inline = args.find((a) => a.startsWith("--protocols="));
+  const protocols = at >= 0 ? args[at + 1] : inline?.slice("--protocols=".length);
+  return protocols ? { protocols } : {};
+}
+
+/** The `waker install` arguments that install the service with these options (what `synap update` runs). */
+export function wakerInstallArgs(opts: { protocols?: string }): string[] {
+  return ["waker", "install", ...(opts.protocols ? ["--protocols", opts.protocols] : [])];
+}
+
+/** The words of a unit's ExecStart, unquoted the way `systemdWord` quotes them. */
+function unitExecStart(unit: string): string[] {
+  const line = /^ExecStart=(.*)$/m.exec(unit)?.[1] ?? "";
+  return [...line.matchAll(/"((?:[^"\\]|\\.)*)"|(\S+)/g)].map((m) =>
+    (m[1] ?? m[2]).replace(/\\(.)/g, "$1").replace(/%%/g, "%").replace(/\$\$/g, "$")
+  );
+}
+
 /** The waker's service file when it is installed here (launchd plist, systemd unit), else null. */
 export function wakerServiceFile(home: string, platform: NodeJS.Platform): string | null {
   const file =
@@ -700,7 +732,8 @@ export async function installWakerAfterInit(d: WakerInstallDeps): Promise<"insta
     return "not-installed";
   }
   try {
-    await installWaker({}, d);
+    // A refresh keeps what the installed service was set up with (its --protocols).
+    await installWaker(await installedWakerOptions(d.service.home, d.service.platform), d);
     return "installed";
   } catch (err) {
     say(`The waker was not installed: ${(err as Error).message}. Try again with \`synap waker install\`.`);
