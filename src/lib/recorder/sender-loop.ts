@@ -24,6 +24,7 @@
 import { spawn as nodeSpawn } from "node:child_process";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
+import { signalGroup } from "../process-group.js";
 import { toolSettingsFile } from "./tool.js";
 
 export interface SenderLoopDeps {
@@ -65,12 +66,8 @@ export function spawnPass(argv: string[], timeoutMs: number): Promise<{ code: nu
     const keep = (c: Buffer) => {
       output = (output + c.toString()).slice(-4000);
     };
-    const group = (sig: NodeJS.Signals) => {
-      try {
-        if (child.pid) process.kill(-child.pid, sig);
-        // empty-ok: the group is already gone (the pass ended between the timer and the kill).
-      } catch {}
-    };
+    // A group already gone (the pass ended between the timer and the kill) is nothing to stop.
+    const group = (sig: NodeJS.Signals) => void signalGroup(child.pid, sig);
     let hard: NodeJS.Timeout | undefined;
     const timer = setTimeout(() => {
       output += `\nkilled after ${Math.round(timeoutMs / 1000)} s`;
