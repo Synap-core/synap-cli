@@ -797,9 +797,8 @@ export async function restartWakerService(d: {
     if (!fs.existsSync(ws.plistPathFor(home, WAKER_LABEL))) return "none";
     if (!(await ws.printService(d.service, WAKER_LABEL))) return "stopped";
     // -k: kill the running one first, so the new version starts now.
-    const target = `gui/${d.service.uid}/${WAKER_LABEL}`;
-    const r = await d.service.launchctl(["kickstart", "-k", target]);
-    if (r.code !== 0) throw new Error(`launchctl kickstart -k ${target}: ${(r.stderr || r.stdout).trim() || `exit ${r.code}`}`);
+    const r = await ws.restartService(d.service, WAKER_LABEL);
+    if (r.code !== 0) throw new Error(`launchctl kickstart -k gui/${d.service.uid}/${WAKER_LABEL}: ${(r.stderr || r.stdout).trim() || `exit ${r.code}`}`);
     return "restarted";
   }
   if (d.service.platform === "linux") {

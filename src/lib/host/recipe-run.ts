@@ -80,7 +80,22 @@ export function mimeOf(name: string): string {
 /** A bare file name: what the pod accepted as an output (`outputNameProblem`), checked again here. */
 const BARE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$/;
 
-export class RecipeFailure extends Error {}
+/**
+ * A recipe that failed: what the finish says about it, carried on its own
+ * fields (the steps so far, the outputs that were sent or not, the read's
+ * confinement or `none`). The caller (`runJob`) finishes the job with them.
+ */
+export class RecipeFailure extends Error {
+  constructor(
+    message: string,
+    readonly steps?: FinishStep[],
+    readonly files?: HostJobFile[],
+    readonly readConfinement?: ReadConfinement
+  ) {
+    super(message);
+    this.name = "RecipeFailure";
+  }
+}
 
 export interface RecipeRunDeps {
   hub: Pick<HostHub, "upload">;
@@ -151,8 +166,8 @@ function pinnedBins(manifest: Record<string, unknown>, os: string, values: Place
 }
 
 /**
- * Run the job's recipe. Throws `RecipeFailure` (or whatever `assertGoing`
- * throws) with the steps so far on `err.steps`; the caller finishes the job.
+ * Run the job's recipe. Throws `RecipeFailure` with the steps so far on its
+ * `steps` (or whatever `assertGoing` throws, with none); the caller finishes the job.
  */
 export async function runRecipe(job: LeasedHostJob, deps: RecipeRunDeps): Promise<RecipeRunResult> {
   const steps: FinishStep[] = [];
@@ -165,10 +180,7 @@ export async function runRecipe(job: LeasedHostJob, deps: RecipeRunDeps): Promis
     let masked = redactSecrets(detail);
     for (const secret of deps.secrets ?? []) if (secret) masked = masked.split(secret).join("[redacted]");
     steps.push({ name, ok: false, detail: masked.slice(0, 1000) });
-    const e = new RecipeFailure(detail);
-    (e as RecipeFailure & { steps: FinishStep[] }).steps = steps;
-    if (readConfinement) (e as RecipeFailure & { readConfinement: ReadConfinement }).readConfinement = readConfinement;
-    throw e;
+    throw new RecipeFailure(detail, steps, undefined, readConfinement);
   };
 
   const found = findRecipe(job.installation.manifest ?? {}, job.spec.recipe);
@@ -364,11 +376,7 @@ export async function runRecipe(job: LeasedHostJob, deps: RecipeRunDeps): Promis
     const sent = files.filter((f) => f.uploadToken).length;
     steps.push({ name: "upload outputs", ok: sent === outputs.length, ...(sent === outputs.length ? {} : { detail: files.filter((f) => f.error).map((f) => `${f.name}: ${f.error}`).join("; ").slice(0, 1000) }) });
     if (outputs.length > 0 && sent === 0) {
-      const e = new RecipeFailure("no output reached the pod");
-      (e as RecipeFailure & { steps: FinishStep[]; files: HostJobFile[] }).steps = steps;
-      (e as RecipeFailure & { files: HostJobFile[] }).files = files;
-      if (readConfinement) (e as RecipeFailure & { readConfinement: ReadConfinement }).readConfinement = readConfinement;
-      throw e;
+      throw new RecipeFailure("no output reached the pod", steps, files, readConfinement);
     }
     // The computer's own secrets are masked by value. Not the credential-shape
     // masking of a step's detail (`redactSecrets`): it rewrites any

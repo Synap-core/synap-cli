@@ -102,7 +102,7 @@ export async function restartWorkerServices(service: ServiceDeps): Promise<{ res
   const ws = await import("./worker-service.js");
   for (const svc of ws.findServices(service.home).filter((s) => s.label.startsWith(ws.LABEL_PREFIX))) {
     if (!(await ws.printService(service, svc.label))) continue;
-    const r = await service.launchctl(["kickstart", "-k", `gui/${service.uid}/${svc.label}`]);
+    const r = await ws.restartService(service, svc.label);
     (r.code === 0 ? out.restarted : out.failed).push(svc.label);
   }
   return out;
