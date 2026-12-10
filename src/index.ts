@@ -791,14 +791,17 @@ program
   .description(
     "Import files, folders, or URLs into the pod (AI capture pipeline, or Superwhisper store-first)"
   )
-  .option("--workspace <id|name>", "Override AI workspace routing")
+  .option(
+    "--workspace <id|name>",
+    "Import into this space (never the saved default: without it, each item is placed by --home-map, its folder or its kinds)"
+  )
   .option("--project <id|name>", "Override AI project routing")
   .option(
     "--home-map <pairs>",
-    "Multi-home path map: pathSubstring=workspaceNameOrId pairs " +
-      '(e.g. "Projects=Builder,Posts=Content OS"). Matched batch paths are ' +
-      "rewritten with the workspace name as the first segment so placement " +
-      "heuristics pin the right home. No product defaults."
+    "Multi-home map: pathSubstring=workspaceNameOrId pairs " +
+      '(e.g. "Projects=Builder,Posts=Content OS"). Each matching batch file ' +
+      "is sent with that space as its own workspace (checked against your " +
+      "key's grant). No product defaults."
   )
   .option("--dry-run", "Preview only — do not write")
   .option("--yes", "Skip confirmation / auto-confirm store-first")
