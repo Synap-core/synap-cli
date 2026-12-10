@@ -17,12 +17,14 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
   MAX_LIMIT_RESUMES,
   MAX_SETTLE_ATTEMPTS,
+  RUN_KILL_GRACE_MS,
   RUN_HEARTBEAT_MS,
   createWorker,
   waitForRuns,
@@ -607,6 +609,63 @@ describe("a run that dies says so in its room (task e337af57)", () => {
     ]);
     expect(posts(pod.calls)[0].args.idempotencyKey).toBe(`result:${A}:${proc}`);
   });
+
+  it.skipIf(process.platform === "win32")(
+    "a previous worker's print run still running (52374925): stopped (SIGTERM, then SIGKILL after the grace), named live while its group runs, reported ended only once it is gone",
+    async () => {
+      const proc = "box:4243:1793600000000";
+      // A run that outlived its SIGKILLed worker: its own process group, and it ignores SIGTERM.
+      const orphan = spawn(process.execPath, ["-e", `process.on("SIGTERM", () => {}); console.log("ready"); setInterval(() => {}, 1000);`], {
+        detached: true,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      const exited = new Promise((r) => orphan.once("exit", r));
+      try {
+        await new Promise((r) => orphan.stdout!.once("data", r));
+        let clock = Date.now();
+        fs.mkdirSync(path.dirname(stateFile("dead2b")), { recursive: true });
+        const running: RunRecord = {
+          sessionId: A,
+          status: "running",
+          startedAt: new Date(clock - 60_000).toISOString(),
+          launchedAt: new Date(clock - 60_000).toISOString(),
+          mode: "print",
+          pid: orphan.pid,
+          claudeSessionId: CLAUDE_SID,
+          process: proc,
+        };
+        fs.writeFileSync(stateFile("dead2b"), JSON.stringify({ runs: { [A]: running } }));
+        const pod = stubPod({ items: [{ id: A, goal: "g" }] });
+        const said: string[] = [];
+        const w = mk("dead2b", pod.mcp, said, { now: () => clock });
+
+        expect(said.join("\n")).toContain(`a previous worker's run is still running (pid ${orphan.pid})`);
+        expect(w.state.runs[A].status).toBe("running");
+        expect(w.backgroundRunning()).toBe(1);
+        await w.tick();
+        // Alive (SIGTERM ignored): still running, named on the poll, nothing said ended, nothing relaunched.
+        expect(w.state.runs[A].status).toBe("running");
+        expect(pod.calls.find((c) => c.tool === "synap_orient")?.headers["X-Synap-Running"]).toBe(proc);
+        expect(posts(pod.calls)).toEqual([]);
+        expect(pod.calls.some((c) => c.headers["X-Synap-Runner-State"] === "ended")).toBe(false);
+        expect(fakeRuns()).toEqual([]);
+
+        clock += RUN_KILL_GRACE_MS;
+        await w.tick();
+        await exited;
+        await w.tick();
+        expect(w.state.runs[A].status).toBe("failed");
+        expect(w.backgroundRunning()).toBe(0);
+        expect(posts(pod.calls).map((c) => c.args.content)).toEqual([
+          "Result: failed — the run ended without a verdict: worker restarted while this run was in flight; its process group was stopped",
+        ]);
+        expect(pod.calls.find((c) => c.headers["X-Synap-Runner-State"] === "ended")?.headers["X-Synap-Process"]).toBe(proc);
+      } finally {
+        orphan.kill("SIGKILL");
+      }
+    },
+    20_000
+  );
 
   it("a run cut off by usage limits too many times: failed, and said in the room", async () => {
     const pod = stubPod({ items: [{ id: A, goal: "g" }] });

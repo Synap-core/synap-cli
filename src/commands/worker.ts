@@ -53,6 +53,7 @@ import { ensureSecretDir, writeSecretFile } from "../lib/atomic-file.js";
 import os from "node:os";
 import path from "node:path";
 import { processIdentity } from "../lib/conversation-headers.js";
+import { OWN_GROUP, groupAlive, signalChild, signalTree } from "../lib/process-group.js";
 import { hubGet, resolveHubConfig } from "../lib/hub-client.js";
 import { unknownAgentMessage } from "../lib/agents-config.js";
 import { resolveAgentUserId } from "../lib/credential-class.js";
@@ -181,20 +182,8 @@ export interface HandedItem {
  * escaped its group still holds them) so the run ends and settles.
  */
 export const RUN_KILL_GRACE_MS = 10_000;
-/** A print run is its own process group (not on Windows): a stop reaches what it started. */
-const RUN_DETACHED = process.platform !== "win32";
-
-/** Signal a print run and, when it leads its own process group, everything it started. */
-function signalRun(child: ChildProcess, sig: NodeJS.Signals): void {
-  if (RUN_DETACHED && child.pid) {
-    // empty-ok: the group is gone or cannot be signalled; the child itself is signalled below
-    try {
-      process.kill(-child.pid, sig);
-      return;
-    } catch {}
-  }
-  child.kill(sig);
-}
+/** Signal a print run and, when it leads its own process group (not on Windows), everything it started. */
+const signalRun = (child: ChildProcess, sig: NodeJS.Signals): void => signalChild(child, sig, OWN_GROUP);
 
 /** How much of a program run's output is kept to read its verdict from. */
 const PROGRAM_OUTPUT_KEEP = 64 * 1024;
@@ -851,11 +840,12 @@ export interface WorkerDeps {
 
 export interface Worker {
   tick(): Promise<{ handed: number; launched: number }>;
-  /** Re-read the background runs' state (design runs). */
+  /** Re-read the background runs' state (design runs), and end a previous worker's print runs once they are gone. */
   watch(): Promise<void>;
   /** The poll that names the runs still alive (`X-Synap-Running`), its reply unread; nothing while none is. */
   heartbeat(): Promise<void>;
   waitForChildren(): Promise<void>;
+  /** Runs this process holds no child of: background (design) runs, and print runs a previous worker left that are being stopped. */
   backgroundRunning(): number;
   stop(): void;
   readonly state: WorkerState;
@@ -916,16 +906,34 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   const state = loadState(agent);
   const upgraded = upgradeLegacyRuns(state, cwd);
   if (upgraded) log(`${upgraded} run${upgraded === 1 ? "" : "s"} recorded under the old task protocol now resume${upgraded === 1 ? "s" : ""} as work-folder runs, in ${cwd}`);
+  /**
+   * Print runs a previous worker of this agent left running (52374925): a print
+   * run is its own process group, and a worker that was killed (SIGKILL, a crash)
+   * leaves that group running. The rule: a group still alive and launched within
+   * its run timeout (an older pid is more likely another program's now) is
+   * STOPPED, never adopted: nobody reads its output any more, so its verdict and
+   * its usage limit can never be read, and its timer died with the old worker. It
+   * gets SIGTERM now and SIGKILL {@link RUN_KILL_GRACE_MS} later (`reapOrphans`),
+   * stays `running` (named live on every poll) while any process of its group
+   * runs, and its end is reported only once the group is gone. Session id → when
+   * it was told to stop.
+   */
+  const orphans = new Map<string, number>();
   for (const r of Object.values(state.runs)) {
-    // A print run dies with this process. A background run outlives it and is
-    // watched again — unless it never got its id (the worker died mid-launch).
-    if (r.status === "running" && (r.mode !== "bg" || !r.bgId)) {
-      r.status = "failed";
-      r.result = "worker restarted while this run was in flight";
-      r.finishedAt = iso();
-      // Its runner never heard it end and its room never heard why: both are owed (the first tick settles them).
-      r.unsettled = pendingSettle(r, undefined, false);
+    // A background run outlives this process and is watched again — unless it never got its id (the worker died mid-launch).
+    if (r.status !== "running" || (r.mode === "bg" && r.bgId)) continue;
+    const launched = Date.parse(r.launchedAt ?? r.startedAt);
+    if (r.mode !== "bg" && now() - launched <= runTimeoutMs + 2 * RUN_KILL_GRACE_MS && groupAlive(r.pid)) {
+      signalTree(r.pid, "SIGTERM");
+      orphans.set(r.sessionId, now());
+      log(`session ${r.sessionId}: a previous worker's run is still running (pid ${r.pid}); it is stopped, and reported once it has ended`);
+      continue;
     }
+    r.status = "failed";
+    r.result = "worker restarted while this run was in flight";
+    r.finishedAt = iso();
+    // Its runner never heard it end and its room never heard why: both are owed (the first tick settles them).
+    r.unsettled = pendingSettle(r, undefined, false);
   }
   // A session refused under other --protocols is read again by a worker that takes it.
   for (const [id, r] of Object.entries(state.refused ?? {})) if (takes.has(r.protocol)) delete state.refused![id];
@@ -955,7 +963,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   const children = new Map<string, ChildProcess>();
   const sweeps = new Set<Promise<void>>();
   const bgRunning = () => Object.values(state.runs).filter((r) => r.status === "running" && r.mode === "bg");
-  const active = () => children.size + bgRunning().length;
+  const active = () => children.size + bgRunning().length + orphans.size;
 
   const who = engine.kind === "program"
     ? `${engineLine(engine)}, runs stopped after ${runTimeoutLabel}`
@@ -1156,7 +1164,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       cwd: runCwd,
       env: stripWakeEnv(baseEnv, engine.wake.envStrip),
       stdio: ["ignore", "pipe", "pipe"],
-      detached: RUN_DETACHED,
+      detached: OWN_GROUP,
     });
     children.set(item.id, child);
     record.pid = child.pid;
@@ -1376,7 +1384,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     }
     fs.mkdirSync(runsDir, { recursive: true, mode: 0o700 });
     const out = fs.createWriteStream(path.join(runsDir, `${item.id}.jsonl`), { flags: "a", mode: 0o600 });
-    const child = spawn(claudeBin, args, { cwd: runCwd, env, stdio: ["ignore", "pipe", "pipe"], detached: RUN_DETACHED });
+    const child = spawn(claudeBin, args, { cwd: runCwd, env, stdio: ["ignore", "pipe", "pipe"], detached: OWN_GROUP });
     children.set(item.id, child);
     record.pid = child.pid;
     save();
@@ -1475,7 +1483,26 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     await settleOwed(rec);
   };
 
+  /** A previous worker's print runs being stopped (`orphans`): SIGKILL after the grace, ended once their group is gone. */
+  const reapOrphans = async () => {
+    for (const [id, since] of [...orphans]) {
+      const rec = state.runs[id];
+      if (rec && groupAlive(rec.pid)) {
+        if (now() - since >= RUN_KILL_GRACE_MS) signalTree(rec.pid, "SIGKILL");
+        continue;
+      }
+      orphans.delete(id);
+      if (!rec) continue;
+      rec.status = "failed";
+      rec.result = "worker restarted while this run was in flight; its process group was stopped";
+      rec.finishedAt = iso();
+      log(`session ${id}: ${rec.result}`);
+      await settle(rec, undefined, false);
+    }
+  };
+
   const watch = async () => {
+    await reapOrphans();
     const running = bgRunning().filter((r) => r.bgId);
     if (!running.length) return;
     const res = await exec(claudeBin, ["agents", "--json", "--all", "--cwd", cwd], {
@@ -1788,7 +1815,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     watch,
     heartbeat,
     state,
-    backgroundRunning: () => bgRunning().length,
+    backgroundRunning: () => bgRunning().length + orphans.size,
     waitForChildren: async () => {
       while (children.size) {
         await Promise.all([...children.values()].map((c) => new Promise((r) => c.once("close", r))));
