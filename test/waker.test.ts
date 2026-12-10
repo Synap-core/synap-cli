@@ -39,7 +39,7 @@ import {
 import { parsePlist, plistPathFor, renderPlist, type ServiceDeps } from "../src/commands/worker-service.js";
 import { REWAKE_MS } from "../src/commands/worker-timeouts.js";
 import { serveHost, type RunnerDeps } from "../src/lib/host/lease.js";
-import { processStartedAt } from "../src/lib/process-group.js";
+import { processCommand, processStartedAt } from "../src/lib/process-group.js";
 
 const COMPUTER = { id: "m-1", name: "CT112" };
 const list = (over: Partial<WakeList> = {}): WakeList => ({
@@ -606,6 +606,11 @@ describe("the waker is the computer's ONE host runner (its lease never waits beh
       expect(wakerRunsHostJobs({}, home)).toBe(`the waker (pid ${waker.pid}) runs this computer's host jobs`);
       // The same pid, started at another time: another program now holds it, not the waker.
       fs.writeFileSync(wakerHostPidFile(home), JSON.stringify({ pid: waker.pid, startedAt: Date.now() - 3_600_000 }));
+      expect(wakerRunsHostJobs({}, home)).toBeNull();
+      // …unless it still runs the command recorded with it: a start the wall clock moved (a clock step), not another program.
+      fs.writeFileSync(wakerHostPidFile(home), JSON.stringify({ pid: waker.pid, startedAt: Date.now() - 3_600_000, command: processCommand(waker.pid!) }));
+      expect(wakerRunsHostJobs({}, home)).toBe(`the waker (pid ${waker.pid}) runs this computer's host jobs`);
+      fs.writeFileSync(wakerHostPidFile(home), JSON.stringify({ pid: waker.pid, startedAt: Date.now() - 3_600_000, command: "not-the-waker" }));
       expect(wakerRunsHostJobs({}, home)).toBeNull();
     } finally {
       waker.kill("SIGKILL");

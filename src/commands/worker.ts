@@ -53,7 +53,7 @@ import { ensureSecretDir, writeSecretFile } from "../lib/atomic-file.js";
 import os from "node:os";
 import path from "node:path";
 import { processIdentity } from "../lib/conversation-headers.js";
-import { OWN_GROUP, groupAlive, sameProcess, signalChild, signalTree, THIS_PROCESS } from "../lib/process-group.js";
+import { OWN_GROUP, groupAlive, processAlive, sameProcess, signalChild, signalTree, takeProcessFile, THIS_PROCESS } from "../lib/process-group.js";
 import { hubGet, resolveHubConfig } from "../lib/hub-client.js";
 import { unknownAgentMessage } from "../lib/agents-config.js";
 import { resolveAgentUserId } from "../lib/credential-class.js";
@@ -98,6 +98,7 @@ import {
   saveState,
   stateDir,
   upgradeLegacyRuns,
+  workerPidFile,
   WORKER_PROTOCOLS,
   type RunRecord,
   type WorkerProtocol,
@@ -976,7 +977,12 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       log(`session ${r.sessionId}: its run belongs to another worker of ${agent} still running (pid ${r.worker.pid}); left to it`);
       continue;
     }
-    if (OWN_GROUP && r.mode !== "bg" && sameProcess(r.pid, Date.parse(r.launchedAt ?? r.startedAt))) {
+    const launched = Date.parse(r.launchedAt ?? r.startedAt);
+    // Its leader still the process it launched, or (Claude ended on its broken pipe) a leader gone while its
+    // group runs on, launched recently enough that the group id is still the run's (an old one may be reused).
+    const runAlive =
+      sameProcess(r.pid, launched) || (!processAlive(r.pid) && groupAlive(r.pid) && now() - launched <= runTimeoutMs + 2 * RUN_KILL_GRACE_MS);
+    if (OWN_GROUP && r.mode !== "bg" && runAlive) {
       signalTree(r.pid, "SIGTERM");
       orphans.set(r.sessionId, now());
       log(`session ${r.sessionId}: a previous worker's run is still running (pid ${r.pid}); it is stopped, and reported once it has ended`);
@@ -1916,6 +1922,31 @@ export async function waitForRuns(
 }
 
 /**
+ * Take this computer's ONE worker of `agent` (`workerPidFile`). Held by another
+ * live worker: a `--once` worker (the waker's) says so and answers undefined,
+ * the work being that worker's; a long-running one (a service) waits for it to
+ * end, said once, then takes it. Answers the release.
+ */
+export async function holdAgentWorker(
+  agent: string,
+  o: { once: boolean; intervalMs: number; say: (line: string) => void; sleep?: (ms: number) => Promise<void> }
+): Promise<(() => void) | undefined> {
+  let said = false;
+  for (;;) {
+    const t = takeProcessFile(workerPidFile(agent));
+    if ("release" in t) return t.release;
+    const who = `another worker of ${agent} runs on this computer (pid ${t.heldBy.pid})`;
+    if (o.once) {
+      o.say(`${who}: it takes ${agent}'s work; this --once worker exits`);
+      return undefined;
+    }
+    if (!said) o.say(`${who}: waiting for it to end, then this worker takes ${agent}'s work`);
+    said = true;
+    await (o.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms))))(o.intervalMs);
+  }
+}
+
+/**
  * No key is saved for `agent`. With `--runtime`, ask for the agent with that
  * job on this computer (`addRoleAgent`: the pod must know jobs, the person
  * approves it on their phone) and return once it is saved; otherwise throw
@@ -1982,6 +2013,10 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   // here; one whose key was copied from another computer does not run.
   await bindAgentToThisComputer(agent, cfg, enrol);
   const intervalMs = parseInterval(opts.interval);
+  // ONE worker of this agent on this computer: its state file is rewritten whole by the worker that holds it.
+  const release = await holdAgentWorker(agent, { once: !!opts.once, intervalMs, say });
+  if (!release) return;
+  process.once("exit", release);
 
   const mcp: McpCallClient = createMcpClient({
     url: `${cfg.podUrl.replace(/\/+$/, "")}/mcp`,

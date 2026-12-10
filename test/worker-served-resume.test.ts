@@ -27,13 +27,15 @@ import {
   RUN_KILL_GRACE_MS,
   RUN_HEARTBEAT_MS,
   createWorker,
+  holdAgentWorker,
   waitForRuns,
   type ExecFn,
   type WorkerDeps,
 } from "../src/commands/worker.js";
 import { deadRunSentence, noVerdictLine } from "../src/commands/worker-run-report.js";
 import type { RunRecord } from "../src/commands/worker-state.js";
-import { processStartedAt } from "../src/lib/process-group.js";
+import { processAlive, processStartedAt } from "../src/lib/process-group.js";
+import { workerPidFile } from "../src/commands/worker-state.js";
 import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS } from "../src/commands/worker-timeouts.js";
 import type { McpCallClient } from "../src/lib/mcp-call.js";
 
@@ -717,6 +719,88 @@ describe("a run that dies says so in its room (task e337af57)", () => {
     },
     20_000
   );
+
+  it.skipIf(process.platform === "win32")(
+    "a previous worker's run whose leader ended (Claude on its broken pipe) while a tool it started runs on in its group: the group is stopped, then reported",
+    async () => {
+      // The leader starts a child in ITS group (not detached), prints the child's pid, and exits.
+      const spawnedAt = Date.now();
+      const leader = spawn(
+        process.execPath,
+        ["-e", `const c = require("child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" }); c.unref(); console.log(c.pid);`],
+        { detached: true, stdio: ["ignore", "pipe", "ignore"] }
+      );
+      const childPid = Number(await new Promise<string>((r) => leader.stdout!.once("data", (b: Buffer) => r(b.toString().trim()))));
+      await new Promise((r) => leader.once("exit", r));
+      try {
+        expect(processAlive(childPid)).toBe(true);
+        fs.mkdirSync(path.dirname(stateFile("dead2c")), { recursive: true });
+        const running: RunRecord = {
+          sessionId: A,
+          status: "running",
+          startedAt: new Date(spawnedAt).toISOString(),
+          launchedAt: new Date(spawnedAt).toISOString(),
+          mode: "print",
+          pid: leader.pid,
+          claudeSessionId: CLAUDE_SID,
+          process: "box:4246:1793600000000",
+        };
+        fs.writeFileSync(stateFile("dead2c"), JSON.stringify({ runs: { [A]: running } }));
+        const pod = stubPod({ items: [] });
+        const said: string[] = [];
+        const w = mk("dead2c", pod.mcp, said);
+        expect(said.join("\n")).toContain(`a previous worker's run is still running (pid ${leader.pid})`);
+        expect(w.state.runs[A].status).toBe("running");
+        // SIGTERM reached the group: the child ends.
+        for (let i = 0; i < 50 && processAlive(childPid); i++) await new Promise((r) => setTimeout(r, 100));
+        expect(processAlive(childPid)).toBe(false);
+        await w.tick();
+        expect(w.state.runs[A].status).toBe("failed");
+        expect(posts(pod.calls).map((c) => c.args.content)).toEqual([
+          "Result: failed — the run ended without a verdict: worker restarted while this run was in flight; its process group was stopped",
+        ]);
+      } finally {
+        try {
+          process.kill(childPid, "SIGKILL");
+        } catch {
+          // already gone
+        }
+      }
+    },
+    20_000
+  );
+
+  it.skipIf(process.platform === "win32")("ONE worker of an agent on this computer: a --once worker exits while another lives; a service waits, then takes it", async () => {
+    const holder = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    try {
+      await new Promise((r) => setTimeout(r, 200));
+      const file = workerPidFile("lock1");
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify({ pid: holder.pid, startedAt: processStartedAt(holder.pid!) ?? Date.now() }));
+      const said: string[] = [];
+      expect(await holdAgentWorker("lock1", { once: true, intervalMs: 10, say: (l) => said.push(l) })).toBeUndefined();
+      expect(said).toEqual([`another worker of lock1 runs on this computer (pid ${holder.pid}): it takes lock1's work; this --once worker exits`]);
+      expect(JSON.parse(fs.readFileSync(file, "utf8")).pid).toBe(holder.pid);
+
+      const waits: string[] = [];
+      const release = await holdAgentWorker("lock1", {
+        once: false,
+        intervalMs: 10,
+        say: (l) => waits.push(l),
+        sleep: async () => {
+          holder.kill("SIGKILL");
+          await new Promise((r) => holder.once("exit", r));
+        },
+      });
+      expect(release).toBeTypeOf("function");
+      expect(waits).toEqual([`another worker of lock1 runs on this computer (pid ${holder.pid}): waiting for it to end, then this worker takes lock1's work`]);
+      expect(JSON.parse(fs.readFileSync(file, "utf8")).pid).toBe(process.pid);
+      release!();
+      expect(fs.existsSync(file)).toBe(false);
+    } finally {
+      holder.kill("SIGKILL");
+    }
+  });
 
   it.skipIf(process.platform === "win32")("a recorded pid now held by another program (it started at another time) is never signalled: the run is reported ended", async () => {
     const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });

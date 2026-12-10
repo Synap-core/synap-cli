@@ -128,6 +128,17 @@ export function stateDir(agent: string): string {
 }
 
 /**
+ * Where the ONE worker of `agent` running on this computer writes itself
+ * (`takeProcessFile`): its state file is rewritten whole from that worker's
+ * memory, so a second worker of the agent (a service, and a `--once` the waker
+ * started) would bring finished runs back as running, lose records and launch
+ * a session twice.
+ */
+export function workerPidFile(agent: string): string {
+  return path.join(stateDir(agent), "worker.pid");
+}
+
+/**
  * Runs recorded by the `feat/worker-non-code-sessions` build (the CRM worker,
  * Oct 2026) carry `protocol: "task"`: a playbook run over pod data, worked in
  * the worker's own `--cwd` with no folder of its own. That is the work-folder

@@ -35,8 +35,7 @@ import os from "node:os";
 import path from "node:path";
 import { clientHeader, wakerRunnerHeader } from "../lib/conversation-headers.js";
 import { savedAgentsById } from "../lib/agents-config.js";
-import { writeSecretFile } from "../lib/atomic-file.js";
-import { processAlive, sameProcess, THIS_PROCESS } from "../lib/process-group.js";
+import { liveHolder, takeProcessFile } from "../lib/process-group.js";
 import { parseInterval, REWAKE_MS } from "./worker-timeouts.js";
 
 /** How often the waker polls (and renews its lease). */
@@ -591,45 +590,8 @@ export function wakerHostPidFile(home: string): string {
  */
 export function wakerRunsHostJobs(env: NodeJS.ProcessEnv, home: string): string | null {
   if (env[WAKER_HOSTS_ENV] === "1") return "the waker that started this worker runs this computer's host jobs";
-  let text: string;
-  try {
-    text = fs.readFileSync(wakerHostPidFile(home), "utf8");
-  } catch {
-    // No pid file: no waker runs a host runner here.
-    return null;
-  }
-  const held = readHostPid(text);
-  if (!held || held.pid === process.pid) return null;
-  const alive = held.startedAt === undefined ? processAlive(held.pid) : sameProcess(held.pid, held.startedAt);
-  return alive ? `the waker (pid ${held.pid}) runs this computer's host jobs` : null;
-}
-
-/** `{pid, startedAt}` from the pid file (a bare pid from an older waker: no start time); undefined when it is neither. */
-function readHostPid(text: string): { pid: number; startedAt?: number } | undefined {
-  const bare = Number(text.trim());
-  if (Number.isInteger(bare) && bare > 0) return { pid: bare };
-  try {
-    const o = JSON.parse(text) as { pid?: unknown; startedAt?: unknown };
-    if (typeof o.pid !== "number" || !Number.isInteger(o.pid) || o.pid <= 0) return undefined;
-    return { pid: o.pid, ...(typeof o.startedAt === "number" ? { startedAt: o.startedAt } : {}) };
-  } catch {
-    // Not JSON, not a pid: no waker's record.
-    return undefined;
-  }
-}
-
-/** Write this process as the waker's running host runner; the release removes the file only while it is still ours. */
-function holdWakerHostPid(home: string): () => void {
-  const file = wakerHostPidFile(home);
-  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  writeSecretFile(file, JSON.stringify(THIS_PROCESS), { mode: 0o600 });
-  return () => {
-    try {
-      if (readHostPid(fs.readFileSync(file, "utf8"))?.pid === process.pid) fs.unlinkSync(file);
-    } catch {
-      // Already gone, or taken over by a later waker.
-    }
-  };
+  const held = liveHolder(wakerHostPidFile(home));
+  return held ? `the waker (pid ${held.pid}) runs this computer's host jobs` : null;
 }
 
 /**
@@ -710,8 +672,11 @@ export async function startWakerHostRunner(
     return undefined;
   }
   return async (once, signal) => {
-    // While it runs, the workers on this computer defer to it (`wakerRunsHostJobs`).
-    const release = holdWakerHostPid(os.homedir());
+    // While it runs, the workers on this computer defer to it (`wakerRunsHostJobs`). A later waker takes the
+    // file over (the one that writes last holds it); each removes it only while it still names itself.
+    const held = takeProcessFile(wakerHostPidFile(os.homedir()));
+    if ("heldBy" in held) say(`another waker (pid ${held.heldBy.pid}) already runs this computer's host jobs; this one runs them too`);
+    const release = "release" in held ? held.release : () => {};
     try {
       await runHostLoop(deps, { idleMs: 30_000, errorWaitMs: 60_000, once, signal }).catch((err: Error) => say(err.message));
     } finally {
