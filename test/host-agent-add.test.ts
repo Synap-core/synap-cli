@@ -15,8 +15,11 @@ import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
 import { describe, expect, it, vi, afterEach } from "vitest";
-import { runAgentAdd, runAgentAddJob, type AgentAddContext, type ServedAgentTemplate } from "../src/lib/host/agent-add.js";
+import { runAgentAdd, runAgentAddJob, saveAddedAgent, type AgentAddContext, type ServedAgentTemplate } from "../src/lib/host/agent-add.js";
+import { addAgent, getAgent } from "../src/lib/agents-config.js";
+import { getSurfaceAgentKey, setSurfaceAgentKey } from "../src/lib/pod.js";
 import { serveHost, runJob, type RunnerDeps } from "../src/lib/host/lease.js";
+import { confineSpecFor, hiddenFilesRecord } from "../src/lib/host/confine.js";
 import type { ContainerRuntime } from "../src/lib/host/compose.js";
 import {
   AGENT_ADD_JOB_KIND,
@@ -209,6 +212,17 @@ describe("agent_add: the collect contract (backend#1764)", () => {
     expect(logs.join("\n")).toContain("leased job");
   });
 
+  it("the MCP config it wrote with the agent's key is recorded as hidden from read jobs (confine.ts)", async () => {
+    const pod = fakePod();
+    const c = computer();
+    const { ctx } = context(pod, c);
+    await onePass(pod, ctx);
+    expect(pod.finishes[0]?.status).toBe("done");
+    const file = path.join(c.home, ".hermes", "config.yaml");
+    expect(JSON.parse(fs.readFileSync(hiddenFilesRecord(c.home), "utf8"))).toEqual([file]);
+    expect(confineSpecFor("/j", c.home).hideFiles).toEqual([fs.realpathSync(file)]);
+  });
+
   it("the program is not on this computer: finished failed with detect.found false, and NO key is minted", async () => {
     const pod = fakePod();
     const { ctx, saved } = context(pod, computer([]));
@@ -310,6 +324,53 @@ describe("agent_add: the collect contract (backend#1764)", () => {
     const { ctx } = context(pod, computer());
     await runAgentAdd(job({ templateSlug: "acme/hermes" }), { ...ctx, hub: createHostHub({ podUrl: POD, apiKey: COMPUTER_KEY }, pod.fetchImpl), log: () => {} });
     expect(order(pod)).toContain("GET /api/hub/agent-templates/acme/hermes");
+  });
+});
+
+describe("agent_add keeps its lease through runJob's heartbeat loop", () => {
+  it("a slow step (the program's installer): the job keeps beating 'running' until it finishes", async () => {
+    // No MCP config in the template: the program's installer runs (here, for 200 ms).
+    const pod = fakePod({ template: { ...HERMES, mcp: null } });
+    const { ctx } = context(pod, computer(), {
+      connectProgram: async () => (await new Promise((r) => setTimeout(r, 200)), { ok: true, detail: "Hermes connected" }),
+    });
+    const deps = {
+      hub: createHostHub({ podUrl: POD, apiKey: COMPUTER_KEY }, pod.fetchImpl),
+      log: () => {},
+      agentAdd: ctx,
+      heartbeatMs: 20,
+    } as unknown as RunnerDeps;
+    const finish = await runJob(job(), deps);
+    expect(finish?.status).toBe("done");
+    const beats = pod.calls.filter((x) => x.path.endsWith("/heartbeat"));
+    expect(beats.length).toBeGreaterThanOrEqual(4);
+    expect(beats.every((b) => b.body?.phase === "running")).toBe(true);
+    // Nothing beats after the finish.
+    const at = pod.calls.length;
+    await new Promise((r) => setTimeout(r, 60));
+    expect(pod.calls.length).toBe(at);
+  });
+});
+
+describe("agent_add saves the agent under a name that is safe and its own", () => {
+  const answer = (over: Partial<HostJobAgentKeyAnswer>): HostJobAgentKeyAnswer => ({ ...KEY_ANSWER, ...over });
+
+  it("a name from the pod that is not an agent name (a path) is refused, nothing saved", async () => {
+    await expect(saveAddedAgent(answer({ role: "../../evil", agentUserId: "agent-x" }), POD)).rejects.toThrow(/cannot name an agent on this computer/);
+    expect(getAgent("../../evil")).toBeNull();
+  });
+
+  it("a name already saved for ANOTHER agent is refused and left as it is; the same agent saved again replaces its own", async () => {
+    addAgent("crm-worker", { podName: "default", apiKey: "old-key", agentUserId: "agent-other", createdAt: "2026-12-01T00:00:00.000Z" });
+    await expect(saveAddedAgent(answer({ role: "crm-worker", agentUserId: "agent-new", apiKey: "new-key" }), POD)).rejects.toThrow(/another agent \(agent-other\)/);
+    expect(getAgent("crm-worker")).toMatchObject({ apiKey: "old-key", agentUserId: "agent-other" });
+
+    expect(await saveAddedAgent(answer({ role: "crm-worker", agentUserId: "agent-other", apiKey: "rotated-key" }), POD)).toBe("crm-worker");
+    expect(getAgent("crm-worker")).toMatchObject({ apiKey: "rotated-key", agentUserId: "agent-other" });
+
+    setSurfaceAgentKey("codex", { hubApiKey: "codex-key", agentUserId: "agent-codex", podUrl: POD });
+    await expect(saveAddedAgent(answer({ role: null, agentType: "codex", agentUserId: "agent-intruder", apiKey: "x" }), POD)).rejects.toThrow(/already saved here as "codex"/);
+    expect(getSurfaceAgentKey("codex", POD)).toMatchObject({ hubApiKey: "codex-key", agentUserId: "agent-codex" });
   });
 });
 

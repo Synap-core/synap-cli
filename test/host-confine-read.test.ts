@@ -35,6 +35,7 @@ import {
   cachedReadConfinement,
   confinedEnv,
   confineSpecFor,
+  hideFromReads,
   PROBE_RETRY_MS,
   probeReadConfinement,
   readSandboxProfile,
@@ -144,6 +145,26 @@ describe("the read-only profiles", () => {
     expect(confineSpecFor("/j", home)).toEqual({ jobDir: "/j", hide: path.join(home, ".synap") });
     fs.mkdirSync(path.join(home, ".synap", "tools", "opt"), { recursive: true });
     expect(confineSpecFor("/j", home)).toEqual({ jobDir: "/j", hide: path.join(home, ".synap"), keep: path.join(home, ".synap", "tools", "opt") });
+  });
+
+  it("the spec also hides the files outside ~/.synap that hold an agent's key: Claude Code's settings and registry, and each MCP config agent_add wrote", () => {
+    const home = path.join(root, "home-keys");
+    fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+    fs.mkdirSync(path.join(home, ".hermes"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".claude", "settings.json"), "{}");
+    fs.writeFileSync(path.join(home, ".claude.json"), "{}");
+    fs.writeFileSync(path.join(home, ".hermes", "config.yaml"), "k: v");
+    hideFromReads(path.join(home, ".hermes", "config.yaml"), home);
+    hideFromReads(path.join(home, ".hermes", "config.yaml"), home);
+    // A recorded file that is gone is nothing to hide.
+    hideFromReads(path.join(home, ".gone", "mcp.json"), home);
+    const s = confineSpecFor("/j", home);
+    expect(s.hideFiles).toEqual([path.join(home, ".claude", "settings.json"), path.join(home, ".claude.json"), path.join(home, ".hermes", "config.yaml")]);
+    expect(sandboxExecArgv(["x"], s)).toEqual(expect.arrayContaining(["-D", `HIDE_FILE_0=${path.join(home, ".claude", "settings.json")}`]));
+    expect(readSandboxProfile(s)).toContain('(deny file-read-data (literal (param "HIDE_FILE_2")))');
+    const opts = bwrapArgv(["x"], s, BWRAP);
+    const at = (flag: string, ...rest: string[]) => opts.findIndex((o, i) => o === flag && rest.every((r, j) => opts[i + 1 + j] === r));
+    expect(at("--ro-bind", "/dev/null", path.join(home, ".hermes", "config.yaml"))).toBeGreaterThan(at("--ro-bind", "/", "/"));
   });
 
   it("a confined step's env is an allowlist (no key, no NODE_OPTIONS), and its temp is the job's own", () => {
@@ -621,6 +642,33 @@ describe.skipIf(real.kind === "none")(`the real ${real.kind} sandbox on this com
       // Control: unconfined, the same step reads it.
       const write = await go(manifest(readsConfig), false, workRoot);
       expect(write.out?.status, JSON.stringify(write.out?.steps)).toBe("done");
+    } finally {
+      process.env.HOME = before;
+    }
+  });
+
+  it("a read job cannot read the agent key files outside ~/.synap (Claude Code's settings, an MCP config agent_add wrote); a write job reads them", async () => {
+    const home = path.join(outside, "home-keys");
+    fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+    fs.mkdirSync(path.join(home, ".hermes"), { recursive: true });
+    fs.mkdirSync(path.join(home, ".synap", "tools", "work"), { recursive: true });
+    const settings = path.join(home, ".claude", "settings.json");
+    const hermes = path.join(home, ".hermes", "config.yaml");
+    fs.writeFileSync(settings, "SEKRET-SETTINGS");
+    fs.writeFileSync(hermes, "SEKRET-MCP");
+    hideFromReads(hermes, home);
+    const before = process.env.HOME;
+    process.env.HOME = home;
+    try {
+      const workRoot = path.join(home, ".synap", "tools", "work");
+      for (const file of [settings, hermes]) {
+        const reads: Step[] = [{ program: "sh", args: ["-c", `cat ${file} > out/r.txt && grep -q SEKRET out/r.txt`] }];
+        const read = await go(manifest(reads), true, workRoot);
+        expect(read.out?.status, `${file}: ${JSON.stringify(read.out?.steps)}`).toBe("failed");
+        expect(JSON.stringify(read.out)).not.toContain("SEKRET");
+        const write = await go(manifest(reads), false, workRoot);
+        expect(write.out?.status, JSON.stringify(write.out?.steps)).toBe("done");
+      }
     } finally {
       process.env.HOME = before;
     }

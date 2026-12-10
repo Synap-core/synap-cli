@@ -23,6 +23,7 @@ import os from "node:os";
 import path from "node:path";
 import { onPath } from "../agent-detect.js";
 import { parseMcpSpec, writeTemplateMcp, type AgentMcpSpec } from "../template-mcp.js";
+import { hideFromReads } from "./confine.js";
 import { maskSecrets } from "./logs.js";
 import { EXCERPT_MAX, redactSecrets, type ProcessResult } from "./tool.js";
 import { runProcess } from "./tool-run.js";
@@ -196,7 +197,12 @@ export function detectTemplateProgram(
  */
 export async function runAgentAdd(
   job: LeasedAgentAddJob,
-  d: AgentAddContext & { hub: Pick<HostHub, "heartbeat" | "finish">; log: (line: string) => void }
+  d: AgentAddContext & {
+    hub: Pick<HostHub, "heartbeat" | "finish">;
+    log: (line: string) => void;
+    /** Aborted by the runner's heartbeat loop (`runJob`) when a person asks to stop or the lease is lost. */
+    signal?: AbortSignal;
+  }
 ): Promise<FinishBody | null> {
   const startedAt = Date.now();
   const steps: FinishStep[] = [];
@@ -243,6 +249,8 @@ export async function runAgentAdd(
     }
     steps.push({ name: `look for ${template.name}`, ok: true, detail: detect.path ?? looked });
 
+    // A stop asked (or the lease lost) while the template was read: no key is minted.
+    if (d.signal?.aborted) return await finish("stopped", { detect }, "a person asked to stop this job");
     let agent: HostJobAgentKeyAnswer;
     try {
       agent = await collectAgentKey(d, job);
@@ -267,6 +275,13 @@ export async function runAgentAdd(
         const { file, change } = writeTemplateMcp(mcp, { home: d.home, serverName, url, apiKey: agent.apiKey });
         output.mcpConfigPath = file;
         steps.push({ name: `write ${template.name}'s MCP config`, ok: true, detail: `${file} (${change})` });
+        // It holds the agent's key: no read job on this computer sees it (confine.ts). A record that
+        // cannot be written is said in its own step.
+        try {
+          hideFromReads(file, d.home);
+        } catch (err) {
+          steps.push({ name: `hide ${template.name}'s MCP config from read jobs`, ok: false, detail: mask((err as Error).message) });
+        }
       } catch (err) {
         return await finish("failed", output, `${template.name}'s MCP config was not written: ${(err as Error).message}. The agent is saved here (synap connect can write it); or add the agent again in pod admin`);
       }
@@ -332,8 +347,8 @@ async function podMcpServer(podUrl: string): Promise<{ serverName: string; url: 
  * the kind in its lease, so the pod never hands it one; should it, the job is
  * finished failed with why rather than left to expire.
  */
-export async function runAgentAddJob(job: LeasedAgentAddJob, deps: Pick<RunnerDeps, "hub" | "log" | "agentAdd">): Promise<FinishBody | null> {
-  if (deps.agentAdd) return runAgentAdd(job, { ...deps.agentAdd, hub: deps.hub, log: deps.log });
+export async function runAgentAddJob(job: LeasedAgentAddJob, deps: Pick<RunnerDeps, "hub" | "log" | "agentAdd" | "signal">): Promise<FinishBody | null> {
+  if (deps.agentAdd) return runAgentAdd(job, { ...deps.agentAdd, hub: deps.hub, log: deps.log, signal: deps.signal });
   const body = fitFinishBody({
     status: "failed" as const,
     steps: [{ name: "add the agent", ok: false, detail: "this computer's host runner does not add agents: the waker does (synap waker install)" }],
@@ -353,11 +368,23 @@ export async function runAgentAddJob(job: LeasedAgentAddJob, deps: Pick<RunnerDe
  * name; a program's plain agent in the surface key store when the program is
  * a surface (claude-code, codex, …), else under its program's name. Each is
  * found by `synap worker --agent <name>` and by the waker (`savedAgentsById`).
+ *
+ * The name comes from the pod's answer, so it is checked like a name a person
+ * types (`AGENT_NAME`: it names files and a service); and a name already saved
+ * here for ANOTHER agent is refused, never overwritten (that agent would lose
+ * its key). The same agent saved again (a new key) replaces its own entry.
  */
 export async function saveAddedAgent(agent: HostJobAgentKeyAnswer, podUrl: string): Promise<string> {
   const pod = await import("../pod.js");
+  const { addAgent, AGENT_NAME, getAgent } = await import("../agents-config.js");
   const same = (u: string) => podBase(u) === podBase(podUrl);
+  const refuseOther = (name: string, held: { agentUserId?: string } | null) => {
+    if (held?.agentUserId && held.agentUserId !== agent.agentUserId) {
+      throw new Error(`another agent (${held.agentUserId}) is already saved here as "${name}": it was left as it is`);
+    }
+  };
   if (!agent.role && (pod.SURFACE_NAMES as readonly string[]).includes(agent.agentType)) {
+    refuseOther(agent.agentType, pod.getSurfaceAgentKey(agent.agentType as import("../pod.js").SurfaceName, podUrl));
     pod.setSurfaceAgentKey(agent.agentType as import("../pod.js").SurfaceName, {
       hubApiKey: agent.apiKey,
       agentUserId: agent.agentUserId,
@@ -366,8 +393,9 @@ export async function saveAddedAgent(agent: HostJobAgentKeyAnswer, podUrl: strin
     });
     return agent.agentType;
   }
-  const { addAgent } = await import("../agents-config.js");
   const name = agent.role ?? agent.agentType;
+  if (!AGENT_NAME.test(name)) throw new Error(`"${name}" cannot name an agent on this computer: letters, digits, dot, dash or underscore only`);
+  refuseOther(name, getAgent(name));
   addAgent(name, {
     podName: pod.listPodProfiles().find((p) => same(p.config.podUrl))?.name ?? "default",
     podUrl,
@@ -419,8 +447,13 @@ export async function connectWithInitWriter(
   const run = await withHeldOutput(() =>
     installForTarget(agent.agentType as import("../targets.js").TargetName, { podUrl, apiKey: computerKey, unattended: true }, { verify: false })
   );
-  const label = TARGETS[agent.agentType as keyof typeof TARGETS]?.label ?? agent.agentType;
-  if (run.value === true) return { ok: true, detail: `${label} connected (synap connect --target ${agent.agentType})` };
+  const info = TARGETS[agent.agentType as keyof typeof TARGETS];
+  const label = info?.label ?? agent.agentType;
+  if (run.value === true) {
+    // The files it wrote hold the agent's key: no read job on this computer sees them (confine.ts).
+    for (const f of [info?.mcpConfigPath?.(), info && "path" in info.keyStore ? info.keyStore.path() : null]) if (f) hideFromReads(f);
+    return { ok: true, detail: `${label} connected (synap connect --target ${agent.agentType})` };
+  }
   const why = run.error instanceof Error ? run.error.message : run.error !== undefined ? String(run.error) : run.held.trim().split("\n").pop() ?? "its installer did not finish";
   return { ok: false, detail: why };
 }

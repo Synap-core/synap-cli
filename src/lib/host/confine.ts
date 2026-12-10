@@ -20,7 +20,10 @@
  *
  * On both, the step's environment is a short allowlist (no keys ride it), and
  * the person's `~/.synap` (keys, config) is hidden, except the tools' own
- * programs (`~/.synap/tools/opt`) and the job's folder.
+ * programs (`~/.synap/tools/opt`) and the job's folder, and so are the files
+ * outside it that hold an agent's key (`hiddenKeyFiles`): Claude Code's
+ * `~/.claude/settings.json` and `~/.claude.json`, and every MCP config
+ * `agent_add` wrote with an agent's key (`hideFromReads`).
  *
  * Nothing else may run a read unconfined: a computer whose sandbox does not
  * PROVE itself (a write outside the folder and a socket both fail) reports
@@ -34,6 +37,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { writeSecretFile } from "../atomic-file.js";
 import type { ProcessResult } from "./tool.js";
 import { runProcess, toolEnv } from "./tool-run.js";
 
@@ -60,6 +64,8 @@ export interface ConfineSpec {
   jobDir: string;
   hide?: string;
   keep?: string;
+  /** Files outside `hide` a read never sees (real paths that exist): `hiddenKeyFiles`. */
+  hideFiles?: string[];
 }
 
 /** Apple's tool, always at this path when present (macOS 10.5+; deprecated but shipped and used by Apple's own tools). */
@@ -78,11 +84,44 @@ function realOrNone(p: string): string | undefined {
   }
 }
 
-/** The spec of a job's folder on this computer: its `~/.synap` hidden, the tools' programs kept. */
+/** Where `agent_add` lists the MCP configs it wrote with an agent's key (inside the hidden `~/.synap`). */
+export function hiddenFilesRecord(home: string): string {
+  return path.join(home, ".synap", "host", "hidden-from-reads.json");
+}
+
+/** Keep `file` (an MCP config just written with an agent's key) out of every read job from now on. */
+export function hideFromReads(file: string, home: string = os.homedir()): void {
+  const record = hiddenFilesRecord(home);
+  const files = readHiddenRecord(record);
+  if (files.includes(file)) return;
+  fs.mkdirSync(path.dirname(record), { recursive: true, mode: 0o700 });
+  writeSecretFile(record, JSON.stringify([...files, file], null, 2), { mode: 0o600 });
+}
+
+/** The record's files; none when it does not exist. An unreadable record THROWS: a read is then refused, never run with a key in sight. */
+function readHiddenRecord(record: string): string[] {
+  if (!fs.existsSync(record)) return [];
+  const list = JSON.parse(fs.readFileSync(record, "utf8")) as unknown;
+  if (!Array.isArray(list) || !list.every((f) => typeof f === "string")) throw new Error(`${record} is not a list of files`);
+  return list;
+}
+
+/**
+ * The files outside `~/.synap` that hold an agent's key, as real paths that
+ * exist: Claude Code's settings (its `env` and MCP headers) and its MCP
+ * registry, and the MCP configs `agent_add` wrote (`hideFromReads`).
+ */
+export function hiddenKeyFiles(home: string): string[] {
+  const named = [path.join(home, ".claude", "settings.json"), path.join(home, ".claude.json"), ...readHiddenRecord(hiddenFilesRecord(home))];
+  return [...new Set(named.map(realOrNone).filter((f): f is string => !!f))];
+}
+
+/** The spec of a job's folder on this computer: its `~/.synap` and the key files hidden, the tools' programs kept. */
 export function confineSpecFor(jobDir: string, home: string = os.homedir()): ConfineSpec {
   const hide = realOrNone(path.join(home, ".synap"));
   const keep = hide ? realOrNone(path.join(home, ".synap", "tools", "opt")) : undefined;
-  return { jobDir, ...(hide ? { hide } : {}), ...(keep ? { keep } : {}) };
+  const hideFiles = hiddenKeyFiles(home).filter((f) => !hide || !f.startsWith(hide + path.sep));
+  return { jobDir, ...(hide ? { hide } : {}), ...(keep ? { keep } : {}), ...(hideFiles.length ? { hideFiles } : {}) };
 }
 
 /**
@@ -92,7 +131,7 @@ export function confineSpecFor(jobDir: string, home: string = os.homedir()): Con
  * an earlier one, so the hidden folder's denial comes after the broad read
  * and the job's folder and the tools' programs come after the denial.
  */
-export function readSandboxProfile(spec: Pick<ConfineSpec, "hide" | "keep">): string {
+export function readSandboxProfile(spec: Pick<ConfineSpec, "hide" | "keep" | "hideFiles">): string {
   return [
     "(version 1)",
     "(deny default)",
@@ -114,6 +153,7 @@ export function readSandboxProfile(spec: Pick<ConfineSpec, "hide" | "keep">): st
           ...(spec.keep ? ['(allow file-read-data (subpath (param "KEEP")))'] : []),
         ]
       : []),
+    ...(spec.hideFiles ?? []).map((_, i) => `(deny file-read-data (literal (param "HIDE_FILE_${i}")))`),
     "",
   ].join("\n");
 }
@@ -126,6 +166,7 @@ export function sandboxExecArgv(argv: readonly string[], spec: ConfineSpec, prog
     `JOB_DIR=${spec.jobDir}`,
     ...(spec.hide ? ["-D", `HIDE=${spec.hide}`] : []),
     ...(spec.hide && spec.keep ? ["-D", `KEEP=${spec.keep}`] : []),
+    ...(spec.hideFiles ?? []).flatMap((f, i) => ["-D", `HIDE_FILE_${i}=${f}`]),
     "-p",
     readSandboxProfile(spec),
     ...argv,
@@ -154,6 +195,8 @@ export function bwrapArgv(argv: readonly string[], spec: ConfineSpec, program: s
     "--tmpfs", "/tmp",
     ...(spec.hide ? ["--tmpfs", spec.hide] : []),
     ...(spec.hide && spec.keep ? ["--ro-bind", spec.keep, spec.keep] : []),
+    // A hidden file reads as empty: /dev/null bound over it.
+    ...(spec.hideFiles ?? []).flatMap((f) => ["--ro-bind", "/dev/null", f]),
     "--bind", spec.jobDir, spec.jobDir,
     "--chdir", spec.jobDir,
     "--",
