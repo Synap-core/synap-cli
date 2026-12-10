@@ -388,6 +388,15 @@ export interface FinishBody extends Partial<ToolCheck> {
   readConfinement?: ReadConfinement;
 }
 
+/**
+ * Why a job's own `stop` signal aborted (`signal.reason`): a person asked to
+ * stop it, the lease was lost, or the runner itself is stopping. An `agent_add`
+ * reads it to finish `stopped`, say nothing, or finish `infra`.
+ */
+export const ABORT_STOPPED = "stopped";
+export const ABORT_LOST = "lease-lost";
+export const ABORT_RUNNER_STOPPED = "runner-stopped";
+
 /** 404 / 409: the pod no longer holds this lease for us. Stop, clean up, never report or finish. */
 export class HostLeaseLostError extends Error {
   constructor(jobId: string, status: number) {

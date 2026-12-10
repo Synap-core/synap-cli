@@ -53,7 +53,7 @@ import { ensureSecretDir, writeSecretFile } from "../lib/atomic-file.js";
 import os from "node:os";
 import path from "node:path";
 import { processIdentity } from "../lib/conversation-headers.js";
-import { OWN_GROUP, groupAlive, signalChild, signalTree } from "../lib/process-group.js";
+import { OWN_GROUP, groupAlive, sameProcess, signalChild, signalTree, THIS_PROCESS } from "../lib/process-group.js";
 import { hubGet, resolveHubConfig } from "../lib/hub-client.js";
 import { unknownAgentMessage } from "../lib/agents-config.js";
 import { resolveAgentUserId } from "../lib/credential-class.js";
@@ -951,23 +951,32 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   const upgraded = upgradeLegacyRuns(state, cwd);
   if (upgraded) log(`${upgraded} run${upgraded === 1 ? "" : "s"} recorded under the old task protocol now resume${upgraded === 1 ? "s" : ""} as work-folder runs, in ${cwd}`);
   /**
-   * Print runs a previous worker of this agent left running (52374925): a print
-   * run is its own process group, and a worker that was killed (SIGKILL, a crash)
-   * leaves that group running. The rule: a group still alive and launched within
-   * its run timeout (an older pid is more likely another program's now) is
-   * STOPPED, never adopted: nobody reads its output any more, so its verdict and
-   * its usage limit can never be read, and its timer died with the old worker. It
-   * gets SIGTERM now and SIGKILL {@link RUN_KILL_GRACE_MS} later (`reapOrphans`),
-   * stays `running` (named live on every poll) while any process of its group
-   * runs, and its end is reported only once the group is gone. Session id → when
-   * it was told to stop.
+   * Runs recorded `running` that this process did not start (52374925):
+   *  - one whose worker (`RunRecord.worker`) is still that live process is a
+   *    PEER's (two workers of one agent: a service and a `--once` the waker
+   *    started): left as it is, never touched;
+   *  - a print run whose worker is gone but whose own process is still the one
+   *    it launched (`sameProcess`: a reused pid is never taken for it) is an
+   *    ORPHAN: a print run is its own process group, which outlives a worker that
+   *    was killed (SIGKILL, a crash). The rule: STOPPED, never adopted: nobody
+   *    reads its output any more, so its verdict and its usage limit can never be
+   *    read, and its timer died with the old worker. It gets SIGTERM now and
+   *    SIGKILL {@link RUN_KILL_GRACE_MS} later (`reapOrphans`), stays `running`
+   *    (named live on every poll) while any process of its group runs, and its end
+   *    is reported only once the group is gone. On Windows, where a run leads no
+   *    group, it is marked failed as before, never signalled;
+   *  - anything else ended with its worker: failed, and said.
+   * `orphans`: session id → when it was told to stop.
    */
   const orphans = new Map<string, number>();
   for (const r of Object.values(state.runs)) {
     // A background run outlives this process and is watched again — unless it never got its id (the worker died mid-launch).
     if (r.status !== "running" || (r.mode === "bg" && r.bgId)) continue;
-    const launched = Date.parse(r.launchedAt ?? r.startedAt);
-    if (r.mode !== "bg" && now() - launched <= runTimeoutMs + 2 * RUN_KILL_GRACE_MS && groupAlive(r.pid)) {
+    if (r.worker && r.worker.pid !== process.pid && sameProcess(r.worker.pid, r.worker.startedAt)) {
+      log(`session ${r.sessionId}: its run belongs to another worker of ${agent} still running (pid ${r.worker.pid}); left to it`);
+      continue;
+    }
+    if (OWN_GROUP && r.mode !== "bg" && sameProcess(r.pid, Date.parse(r.launchedAt ?? r.startedAt))) {
       signalTree(r.pid, "SIGTERM");
       orphans.set(r.sessionId, now());
       log(`session ${r.sessionId}: a previous worker's run is still running (pid ${r.pid}); it is stopped, and reported once it has ended`);
@@ -1332,6 +1341,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       workDir,
       treeDir,
       process: processIdentity,
+      // Which worker holds it: a second worker of this agent leaves it alone while this one lives.
+      worker: THIS_PROCESS,
     };
     const record: RunRecord =
       how.kind !== "fresh" && prior
@@ -2001,15 +2012,18 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   // what the person approved on the pod gets installed, updated, removed and
   // checked here, as THIS computer (its own key), one runner per computer.
   const device = createDeviceReporter({ reporter: "worker", log: (l) => say(`device: ${l}`) });
-  // The waker is the computer's one host runner (it alone adds agents): defer to it while it runs one.
-  const { wakerRunsHostJobs } = await import("./waker.js");
-  const wakerHosts = wakerRunsHostJobs(process.env, os.homedir());
-  if (wakerHosts) say(`host: ${wakerHosts}; this worker runs none`);
-  const host = wakerHosts ? undefined : await startHostRunner(cfg.podUrl, enrol.computerKey, opts, device);
+  // The waker is the computer's one host runner (it alone adds agents): a worker the waker started
+  // (its hosts mark) runs none; any other worker runs one that leases nothing while a waker's runs,
+  // asked again before each pass (a worker started at login before the waker yields once it is up).
+  const { wakerRunsHostJobs, WAKER_HOSTS_ENV } = await import("./waker.js");
+  const wakerHosts = () => wakerRunsHostJobs(process.env, os.homedir());
+  const startedByHostingWaker = process.env[WAKER_HOSTS_ENV] === "1";
+  if (startedByHostingWaker) say(`host: ${wakerHosts()}; this worker runs none`);
+  const host = startedByHostingWaker ? undefined : await startHostRunner(cfg.podUrl, enrol.computerKey, opts, device, wakerHosts);
   // On a timer, not beside each poll: a poll can wait hours (`--interval`, backoff), and
-  // capabilities the pod has not heard about for 30 min are dropped. Only the process that
-  // holds the host runner says it hosts services: the waker reports its own.
-  const stopReporting = device.keepReporting(cfg.podUrl, enrol.computerKey, { hostsServices: !!host });
+  // capabilities the pod has not heard about for 30 min are dropped. Only a process whose host
+  // runner leases says it hosts services: the waker reports its own.
+  const stopReporting = device.keepReporting(cfg.podUrl, enrol.computerKey, () => ({ hostsServices: !!host && !wakerHosts() }));
   // The screen recorder's clips, sent every minute while it is installed here (lib/recorder/sender-loop.ts).
   const { startRecorderSenderOnMac } = await import("../lib/recorder/sender-loop.js");
   const stopSender = host && !opts.once ? startRecorderSenderOnMac((l) => say(l)) : () => {};
@@ -2076,7 +2090,9 @@ async function startHostRunner(
   podUrl: string,
   computerKey: string,
   opts: Pick<WorkerOptions, "hostConfig" | "dryRun">,
-  device: DeviceReporter
+  device: DeviceReporter,
+  /** Another host runner takes this computer's jobs (the waker's): asked before each pass. */
+  yieldTo: () => string | null
 ): Promise<{ stop: AbortController; loop: () => Promise<void>; once: () => Promise<void> } | undefined> {
   if (opts.dryRun) {
     say("host: --dry-run: this computer's host jobs are not leased");
@@ -2092,7 +2108,7 @@ async function startHostRunner(
   }
   const stop = new AbortController();
   const run = (once: boolean) =>
-    runHostLoop(deps, { idleMs: 30_000, errorWaitMs: 60_000, once, signal: stop.signal }).catch((err: Error) => say(`host: ${err.message}`));
+    runHostLoop(deps, { idleMs: 30_000, errorWaitMs: 60_000, once, signal: stop.signal, yieldTo }).catch((err: Error) => say(`host: ${err.message}`));
   return { stop, loop: () => run(false), once: () => run(true) };
 }
 

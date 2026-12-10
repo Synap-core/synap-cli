@@ -64,7 +64,9 @@ export async function runUpdate(d: UpdateDeps): Promise<number> {
   const { installedWakerOptions, restartWakerService, wakerInstallArgs, wakerServiceFile, WAKER_LABEL, WAKER_UNIT } = await import("./waker.js");
   if (wakerServiceFile(d.service.home, d.service.platform)) {
     // The service keeps what it was installed with (its --protocols): read back from its file.
-    const refreshed = await d.refreshWaker(wakerInstallArgs(await installedWakerOptions(d.service.home, d.service.platform)));
+    const installed = await installedWakerOptions(d.service.home, d.service.platform);
+    if (installed.problem) warn(`The waker's ${installed.problem}.`);
+    const refreshed = await d.refreshWaker(wakerInstallArgs(installed.options));
     if (refreshed !== 0) {
       warn(
         `The new synap could not rewrite the waker's service (${refreshed === null ? "it was not found" : `exit ${refreshed}`}): it is restarted as it was installed. If node moved, run \`synap waker install\` once.`

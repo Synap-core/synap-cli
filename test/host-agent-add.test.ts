@@ -22,6 +22,9 @@ import { serveHost, runJob, type RunnerDeps } from "../src/lib/host/lease.js";
 import { confineSpecFor, hiddenFilesRecord } from "../src/lib/host/confine.js";
 import type { ContainerRuntime } from "../src/lib/host/compose.js";
 import {
+  ABORT_LOST,
+  ABORT_RUNNER_STOPPED,
+  ABORT_STOPPED,
   AGENT_ADD_JOB_KIND,
   createHostHub,
   type FinishBody,
@@ -349,6 +352,35 @@ describe("agent_add keeps its lease through runJob's heartbeat loop", () => {
     const at = pod.calls.length;
     await new Promise((r) => setTimeout(r, 60));
     expect(pod.calls.length).toBe(at);
+  });
+});
+
+describe("agent_add aborted by runJob's loop: finished by its cause, no key minted", () => {
+  const run = async (reason: string) => {
+    const pod = fakePod();
+    const { ctx, saved } = context(pod, computer());
+    const out = await runAgentAdd(job(), { ...ctx, hub: createHostHub({ podUrl: POD, apiKey: COMPUTER_KEY }, pod.fetchImpl), log: () => {}, signal: AbortSignal.abort(reason) });
+    expect(order(pod)).not.toContain("POST /api/hub/host-jobs/:id/agent-key");
+    expect(saved).toEqual([]);
+    return { out, pod };
+  };
+
+  it("a person's stop: finished stopped", async () => {
+    const { out, pod } = await run(ABORT_STOPPED);
+    expect(out?.status).toBe("stopped");
+    expect(pod.finishes[0]?.status).toBe("stopped");
+  });
+
+  it("the runner stopping: finished infra", async () => {
+    const { out, pod } = await run(ABORT_RUNNER_STOPPED);
+    expect(out?.status).toBe("infra");
+    expect(JSON.stringify(pod.finishes[0]?.steps)).toContain("the host runner was stopped mid-job");
+  });
+
+  it("the lease lost: nothing more is said to the pod", async () => {
+    const { out, pod } = await run(ABORT_LOST);
+    expect(out).toBeNull();
+    expect(order(pod)).not.toContain("POST /api/hub/host-jobs/:id/finish");
   });
 });
 

@@ -29,6 +29,8 @@ import { EXCERPT_MAX, redactSecrets, type ProcessResult } from "./tool.js";
 import { runProcess } from "./tool-run.js";
 import type { RunnerDeps } from "./lease.js";
 import {
+  ABORT_LOST,
+  ABORT_RUNNER_STOPPED,
   fitFinishBody,
   HostLeaseLostError,
   type AgentAddJobOutput,
@@ -249,8 +251,16 @@ export async function runAgentAdd(
     }
     steps.push({ name: `look for ${template.name}`, ok: true, detail: detect.path ?? looked });
 
-    // A stop asked (or the lease lost) while the template was read: no key is minted.
-    if (d.signal?.aborted) return await finish("stopped", { detect }, "a person asked to stop this job");
+    // A stop asked, the lease lost, or the runner stopping while the template was read: no key is minted.
+    if (d.signal?.aborted) {
+      const why = d.signal.reason;
+      if (why === ABORT_LOST) {
+        say("the lease was lost; not reported");
+        return null;
+      }
+      if (why === ABORT_RUNNER_STOPPED) return await finish("infra", { detect }, "the host runner was stopped mid-job");
+      return await finish("stopped", { detect }, "a person asked to stop this job");
+    }
     let agent: HostJobAgentKeyAnswer;
     try {
       agent = await collectAgentKey(d, job);
@@ -451,7 +461,12 @@ export async function connectWithInitWriter(
   const label = info?.label ?? agent.agentType;
   if (run.value === true) {
     // The files it wrote hold the agent's key: no read job on this computer sees them (confine.ts).
-    for (const f of [info?.mcpConfigPath?.(), info && "path" in info.keyStore ? info.keyStore.path() : null]) if (f) hideFromReads(f);
+    // A record that cannot be written is said in the step, never the connect's failure.
+    try {
+      for (const f of [info?.mcpConfigPath?.(), info && "path" in info.keyStore ? info.keyStore.path() : null]) if (f) hideFromReads(f);
+    } catch (err) {
+      return { ok: true, detail: `${label} connected (synap connect --target ${agent.agentType}); its config is NOT hidden from read jobs: ${(err as Error).message}` };
+    }
     return { ok: true, detail: `${label} connected (synap connect --target ${agent.agentType})` };
   }
   const why = run.error instanceof Error ? run.error.message : run.error !== undefined ? String(run.error) : run.held.trim().split("\n").pop() ?? "its installer did not finish";

@@ -127,6 +127,17 @@ describe("synap update", () => {
     expect(l.order).toEqual([`npm install -g ${CLI_LATEST}`, "new synap: waker install --protocols code,work-folder"]);
   });
 
+  it("an installed service whose --protocols is not one: said, and rewritten without them (never a service that stops at every start)", async () => {
+    const m = mac({ running: true });
+    fs.mkdirSync(path.dirname(plistPathFor(m.service.home, WAKER_LABEL)), { recursive: true });
+    const ctx = { home: m.service.home, nodePath: "/usr/local/bin/node", synapPath: GLOBAL_SYNAP, searchPath: "/usr/bin" };
+    fs.writeFileSync(plistPathFor(m.service.home, WAKER_LABEL), renderPlist(buildWakerServiceSpec({ protocols: "cod" }, ctx)));
+    const u = update(m.service);
+    expect(await u.done).toBe(0);
+    expect(u.order).toEqual([`npm install -g ${CLI_LATEST}`, "new synap: waker install"]);
+    expect(u.said.join("\n")).toMatch(/warn: The waker's options could not be read from its service file \(live\.synap\.waker\.plist: --protocols takes/);
+  });
+
   it("npm fails: nothing is restarted, exit 1", async () => {
     const m = mac({ installed: true, running: true });
     const u = update(m.service, { npmExit: 243 });

@@ -33,6 +33,7 @@ import {
 } from "../src/commands/worker.js";
 import { deadRunSentence, noVerdictLine } from "../src/commands/worker-run-report.js";
 import type { RunRecord } from "../src/commands/worker-state.js";
+import { processStartedAt } from "../src/lib/process-group.js";
 import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS } from "../src/commands/worker-timeouts.js";
 import type { McpCallClient } from "../src/lib/mcp-call.js";
 
@@ -615,6 +616,7 @@ describe("a run that dies says so in its room (task e337af57)", () => {
     async () => {
       const proc = "box:4243:1793600000000";
       // A run that outlived its SIGKILLed worker: its own process group, and it ignores SIGTERM.
+      const spawnedAt = Date.now();
       const orphan = spawn(process.execPath, ["-e", `process.on("SIGTERM", () => {}); console.log("ready"); setInterval(() => {}, 1000);`], {
         detached: true,
         stdio: ["ignore", "pipe", "ignore"],
@@ -624,11 +626,15 @@ describe("a run that dies says so in its room (task e337af57)", () => {
         await new Promise((r) => orphan.stdout!.once("data", r));
         let clock = Date.now();
         fs.mkdirSync(path.dirname(stateFile("dead2b")), { recursive: true });
+        // Its worker is gone (a pid that has exited).
+        const gone = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+        await new Promise((r) => gone.once("exit", r));
         const running: RunRecord = {
           sessionId: A,
           status: "running",
-          startedAt: new Date(clock - 60_000).toISOString(),
-          launchedAt: new Date(clock - 60_000).toISOString(),
+          startedAt: new Date(spawnedAt).toISOString(),
+          launchedAt: new Date(spawnedAt).toISOString(),
+          worker: { pid: gone.pid!, startedAt: spawnedAt },
           mode: "print",
           pid: orphan.pid,
           claudeSessionId: CLAUDE_SID,
@@ -666,6 +672,71 @@ describe("a run that dies says so in its room (task e337af57)", () => {
     },
     20_000
   );
+
+  it.skipIf(process.platform === "win32")(
+    "a second worker of the agent (a --once the waker started) leaves a LIVE worker's run alone: never signalled, never reported ended",
+    async () => {
+      const spawnedAt = Date.now();
+      const peer = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+      const run = spawn(process.execPath, ["-e", `console.log("ready"); setInterval(() => {}, 1000);`], { detached: true, stdio: ["ignore", "pipe", "ignore"] });
+      try {
+        await new Promise((r) => run.stdout!.once("data", r));
+        fs.mkdirSync(path.dirname(stateFile("peer1")), { recursive: true });
+        const running: RunRecord = {
+          sessionId: A,
+          status: "running",
+          startedAt: new Date(spawnedAt).toISOString(),
+          launchedAt: new Date(spawnedAt).toISOString(),
+          mode: "print",
+          pid: run.pid,
+          claudeSessionId: CLAUDE_SID,
+          process: "box:4244:1793600000000",
+          worker: { pid: peer.pid!, startedAt: processStartedAt(peer.pid!) ?? spawnedAt },
+        };
+        fs.writeFileSync(stateFile("peer1"), JSON.stringify({ runs: { [A]: running } }));
+        const pod = stubPod({ items: [{ id: A, goal: "g" }] });
+        const said: string[] = [];
+        const w = createWorker(
+          { agent: "peer1", claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "work"), maxParallel: "3", once: true },
+          { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: (l) => said.push(l) }
+        );
+        expect(said.join("\n")).toContain(`its run belongs to another worker of peer1 still running (pid ${peer.pid})`);
+        await w.tick();
+        expect(w.state.runs[A].status).toBe("running");
+        expect(w.backgroundRunning()).toBe(0);
+        expect(posts(pod.calls)).toEqual([]);
+        expect(pod.calls.some((c) => c.headers["X-Synap-Runner-State"] === "ended")).toBe(false);
+        expect(fakeRuns()).toEqual([]);
+        // The run was never signalled.
+        expect(run.exitCode).toBeNull();
+        expect(run.signalCode).toBeNull();
+      } finally {
+        run.kill("SIGKILL");
+        peer.kill("SIGKILL");
+      }
+    },
+    20_000
+  );
+
+  it.skipIf(process.platform === "win32")("a recorded pid now held by another program (it started at another time) is never signalled: the run is reported ended", async () => {
+    const other = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+    try {
+      await new Promise((r) => setTimeout(r, 200));
+      const hourAgo = new Date(Date.now() - 3_600_000).toISOString();
+      fs.mkdirSync(path.dirname(stateFile("reuse1")), { recursive: true });
+      const running: RunRecord = { sessionId: A, status: "running", startedAt: hourAgo, launchedAt: hourAgo, mode: "print", pid: other.pid, process: "box:4245:1793600000000" };
+      fs.writeFileSync(stateFile("reuse1"), JSON.stringify({ runs: { [A]: running } }));
+      const pod = stubPod({ items: [] });
+      const w = mk("reuse1", pod.mcp);
+      expect(w.state.runs[A].status).toBe("failed");
+      expect(w.backgroundRunning()).toBe(0);
+      await new Promise((r) => setTimeout(r, 200));
+      expect(other.exitCode).toBeNull();
+      expect(other.signalCode).toBeNull();
+    } finally {
+      other.kill("SIGKILL");
+    }
+  });
 
   it("a run cut off by usage limits too many times: failed, and said in the room", async () => {
     const pod = stubPod({ items: [{ id: A, goal: "g" }] });

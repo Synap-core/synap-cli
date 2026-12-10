@@ -54,7 +54,8 @@ import {
   type TranscriptIndex,
 } from "../lib/transcript-index.js";
 import { convCachePath, convLockPath, podCacheFile, podLockFile, writeStatuslineFile } from "../lib/statusline-store.js";
-import { pidAlive, pruneWaits, readWaits } from "../lib/wait-state.js";
+import { pruneWaits, readWaits } from "../lib/wait-state.js";
+import { processAlive } from "../lib/process-group.js";
 import {
   BOLD_BLUE as BB,
   BOLD_GREEN as G,
@@ -691,7 +692,7 @@ function render(): void {
     waits: claudeSessionId ? readWaits(claudeSessionId) : [],
     width: widthOf(cc),
     lastActivityAt: index?.lastEventAt || undefined,
-    alive: pidAlive,
+    alive: processAlive,
   });
   console.log(bridge?.status === "failed" ? `${line} ${D}· ⚑ bridge status ${bridge.why}${X}` : line);
 }

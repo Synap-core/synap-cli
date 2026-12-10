@@ -13,6 +13,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { processAlive } from "./process-group.js";
 
 export type WaitKind = "devbox" | "pr" | "run";
 
@@ -112,7 +113,7 @@ export function pruneWaits(sessionId: string | undefined, now = Date.now()): voi
   for (const w of readWaits(sessionId)) {
     const old = isFinal(w)
       ? now - (w.finishedAt ?? w.probedAt) > PRUNE_AFTER_MS
-      : now - w.probedAt > PRUNE_AFTER_MS && !pidAlive(w.pid);
+      : now - w.probedAt > PRUNE_AFTER_MS && !processAlive(w.pid);
     if (!old) continue;
     try {
       fs.unlinkSync(path.join(dir, `${w.id}.json`));
@@ -122,16 +123,6 @@ export function pruneWaits(sessionId: string | undefined, now = Date.now()): voi
   }
 }
 
-export function pidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    // EPERM: the process exists, it is just not ours to signal.
-    return (e as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
 
 /** How a wait is named on screen: its label, else kind + target without the Synap-core owner. */
 export function waitName(w: Pick<WaitRecord, "kind" | "ref" | "label">): string {

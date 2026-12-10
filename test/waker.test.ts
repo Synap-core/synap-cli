@@ -38,6 +38,8 @@ import {
 } from "../src/commands/waker.js";
 import { parsePlist, plistPathFor, renderPlist, type ServiceDeps } from "../src/commands/worker-service.js";
 import { REWAKE_MS } from "../src/commands/worker-timeouts.js";
+import { serveHost, type RunnerDeps } from "../src/lib/host/lease.js";
+import { processStartedAt } from "../src/lib/process-group.js";
 
 const COMPUTER = { id: "m-1", name: "CT112" };
 const list = (over: Partial<WakeList> = {}): WakeList => ({
@@ -566,13 +568,13 @@ describe("synap update restarts the waker service (restartWakerService)", () => 
 describe("the waker runs the host runner beside its poll, the one that adds agents", () => {
   it.skipIf(process.getuid?.() === 0)("its lease is on the computer's key and names agent_add; while it runs its pid is written, then removed", async () => {
     const leases: Array<{ auth: string; body: Record<string, unknown> }> = [];
-    let pidWhileLeasing: string | undefined;
+    let pidWhileLeasing: number | undefined;
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string, init: RequestInit) => {
         if (String(url).endsWith("/api/hub/host-jobs/lease")) {
           leases.push({ auth: (init.headers as Record<string, string>).Authorization!, body: JSON.parse(String(init.body)) });
-          pidWhileLeasing = fs.readFileSync(wakerHostPidFile(os.homedir()), "utf8");
+          pidWhileLeasing = (JSON.parse(fs.readFileSync(wakerHostPidFile(os.homedir()), "utf8")) as { pid: number }).pid;
         }
         return new Response(JSON.stringify({ job: null }), { status: 200 });
       })
@@ -583,7 +585,7 @@ describe("the waker runs the host runner beside its poll, the one that adds agen
       await run!(true, new AbortController().signal);
       expect(leases).toHaveLength(1);
       expect(leases[0]).toMatchObject({ auth: "Bearer computer-key", body: { jobKinds: ["agent_add"] } });
-      expect(pidWhileLeasing).toBe(String(process.pid));
+      expect(pidWhileLeasing).toBe(process.pid);
       expect(fs.existsSync(wakerHostPidFile(os.homedir()))).toBe(false);
     } finally {
       vi.unstubAllGlobals();
@@ -600,11 +602,52 @@ describe("the waker is the computer's ONE host runner (its lease never waits beh
     const waker = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
     try {
       fs.mkdirSync(path.dirname(wakerHostPidFile(home)), { recursive: true });
-      fs.writeFileSync(wakerHostPidFile(home), String(waker.pid));
+      fs.writeFileSync(wakerHostPidFile(home), JSON.stringify({ pid: waker.pid, startedAt: processStartedAt(waker.pid!) ?? Date.now() }));
       expect(wakerRunsHostJobs({}, home)).toBe(`the waker (pid ${waker.pid}) runs this computer's host jobs`);
+      // The same pid, started at another time: another program now holds it, not the waker.
+      fs.writeFileSync(wakerHostPidFile(home), JSON.stringify({ pid: waker.pid, startedAt: Date.now() - 3_600_000 }));
+      expect(wakerRunsHostJobs({}, home)).toBeNull();
     } finally {
       waker.kill("SIGKILL");
     }
+  });
+
+  it("a worker whose host runner started before the waker's stops leasing once the waker's runner is up, and leases again after it", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "waker-late-"));
+    const logs: string[] = [];
+    let leases = 0;
+    let pass = 0;
+    const stop = new AbortController();
+    const waker = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+    try {
+      await serveHost(
+        { hub: { lease: async () => (leases++, null) }, log: (l: string) => logs.push(l) } as unknown as RunnerDeps,
+        {
+          idleMs: 0,
+          errorWaitMs: 0,
+          leaseWaitSeconds: 0,
+          signal: stop.signal,
+          yieldTo: () => wakerRunsHostJobs({}, home),
+          sleep: async () => {
+            pass++;
+            // After the worker's first lease, the waker comes up (at login, or after `synap update`).
+            if (pass === 1) {
+              fs.mkdirSync(path.dirname(wakerHostPidFile(home)), { recursive: true });
+              fs.writeFileSync(wakerHostPidFile(home), JSON.stringify({ pid: waker.pid, startedAt: processStartedAt(waker.pid!) ?? Date.now() }));
+            }
+            // A few passes later the waker stops.
+            if (pass === 4) fs.rmSync(wakerHostPidFile(home));
+            if (pass === 5) stop.abort();
+          },
+        }
+      );
+    } finally {
+      waker.kill("SIGKILL");
+    }
+    // Leased on pass 1, nothing on passes 2-4 while the waker hosted, again on pass 5.
+    expect(leases).toBe(2);
+    expect(logs).toContain(`the waker (pid ${waker.pid}) runs this computer's host jobs; this runner leases nothing while it does`);
+    expect(logs).toContain("no other host runner runs here now: this runner leases again");
   });
 
   it("a waker service file alone, or the pid of a waker that is gone, is no host runner: the worker runs one (63908b7c)", async () => {
@@ -626,8 +669,22 @@ describe("the waker is the computer's ONE host runner (its lease never waits beh
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "waker-spawn-"));
     const script = path.join(home, "fake-synap.mjs");
     fs.writeFileSync(script, `process.stdout.write("hosts=" + process.env.${WAKER_HOSTS_ENV} + " args=" + process.argv.slice(2).join(" "));\n`);
-    const w = spawnWorker("reviewer", [], { nodePath: process.execPath, synapPath: script, home });
+    const w = spawnWorker("reviewer", [], { nodePath: process.execPath, synapPath: script, home, wakerHosts: true });
     expect(await w.done).toBe(0);
     expect(fs.readFileSync(path.join(home, ".synap", "waker", "reviewer.log"), "utf8")).toBe("hosts=1 args=worker --agent reviewer --once");
+  });
+
+  it("a waker whose host runner did not start never sets the mark, even one it inherited: its workers host", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "waker-spawn-nohost-"));
+    const script = path.join(home, "fake-synap.mjs");
+    fs.writeFileSync(script, `process.stdout.write("hosts=" + process.env.${WAKER_HOSTS_ENV});\n`);
+    vi.stubEnv(WAKER_HOSTS_ENV, "1");
+    try {
+      const w = spawnWorker("reviewer", [], { nodePath: process.execPath, synapPath: script, home, wakerHosts: false });
+      expect(await w.done).toBe(0);
+      expect(fs.readFileSync(path.join(home, ".synap", "waker", "reviewer.log"), "utf8")).toBe("hosts=undefined");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });

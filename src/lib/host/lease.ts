@@ -75,6 +75,9 @@ import { isReadJob, RecipeFailure, runRecipe, type RecipeRunDeps } from "./recip
 import { checkComputerFilesJob, runComputerFiles } from "./computer-files.js";
 import { runAgentAddJob, type AgentAddContext } from "./agent-add.js";
 import {
+  ABORT_LOST,
+  ABORT_RUNNER_STOPPED,
+  ABORT_STOPPED,
   AGENT_ADD_JOB_KIND,
   COMPUTER_FILES_CAPABILITY,
   fitFinishBody,
@@ -227,13 +230,13 @@ export async function runJob(job: LeasedJob, deps: RunnerDeps): Promise<FinishBo
       if (a.stopRequested && !stopped) {
         stopped = true;
         deps.log(`job ${job.id}: Stop requested`);
-        stop.abort();
+        stop.abort(ABORT_STOPPED);
       }
     } catch (err) {
       if (err instanceof HostLeaseLostError) {
         lost = true;
         deps.log(`job ${job.id}: ${err.message}`);
-        stop.abort();
+        stop.abort(ABORT_LOST);
         return;
       }
       // Transient: the next beat retries before the lease runs out; held() decides when it is too late.
@@ -246,7 +249,7 @@ export async function runJob(job: LeasedJob, deps: RunnerDeps): Promise<FinishBo
   // An `agent_add` has no installation: its own short protocol (agent-add.ts), its lease kept
   // by this loop's heartbeat (a stop asked on the pod, or the lease lost, aborts `signal`).
   if (job.kind === AGENT_ADD_JOB_KIND) {
-    const onAbort = () => stop.abort();
+    const onAbort = () => stop.abort(ABORT_RUNNER_STOPPED);
     deps.signal?.addEventListener("abort", onAbort);
     const timer = setInterval(() => void beat(), heartbeatEvery);
     try {
@@ -811,6 +814,12 @@ export interface ServeOptions {
    * holds it (this pass then leases nothing).
    */
   lock?: () => (() => void) | undefined;
+  /**
+   * Another host runner on this computer takes its jobs (the waker's:
+   * `wakerRunsHostJobs`): asked before each pass; while it answers why, this
+   * runner leases nothing (said once, and again when it lets go).
+   */
+  yieldTo?: () => string | null;
 }
 
 /** Lease and work jobs until the signal aborts (or one pass with `once`). */
@@ -941,7 +950,18 @@ export async function serveHost(deps: RunnerDeps, opts: ServeOptions): Promise<v
   const sleep = opts.sleep ?? realSleep;
   const waitSeconds = Math.max(0, Math.floor(opts.leaseWaitSeconds ?? HOST_LEASE_WAIT_SECONDS));
   let closedSaid: string | undefined;
+  let yielded: string | undefined;
   while (!opts.signal?.aborted) {
+    const other = opts.yieldTo?.() ?? null;
+    if (other) {
+      if (yielded === undefined) deps.log(`${other}; this runner leases nothing while it does`);
+      yielded = other;
+      if (opts.once) return;
+      await sleep(opts.idleMs);
+      continue;
+    }
+    if (yielded !== undefined) deps.log("no other host runner runs here now: this runner leases again");
+    yielded = undefined;
     const release = opts.lock ? opts.lock() : () => {};
     if (!release) {
       if (opts.once) return;
