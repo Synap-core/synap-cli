@@ -1715,7 +1715,6 @@ async function processCorpusImport(
     source,
     items: wireItems(mappedItems),
     ...(workspaceId ? { workspaceId } : {}),
-    ...(sourceRootId ? { sourceRootId } : {}),
   };
   // The whole corpus is ONE request: over the door's cap it is a 413 after the
   // upload. Refuse it here, before any byte is sent (the caller reports it).
@@ -1927,7 +1926,6 @@ async function processBatchImport(
     ...(workspaceId ? { workspaceId } : {}),
     ...(projOverride ? { projectId: projOverride } : {}),
     ...(sessionId ? { sessionId } : {}),
-    ...(sourceRootId ? { sourceRootId } : {}),
   };
 
   if (!opts.json) {
