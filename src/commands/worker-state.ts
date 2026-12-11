@@ -39,8 +39,12 @@ export function parseProtocols(list: string | undefined): ReadonlySet<WorkerProt
   return new Set(names as WorkerProtocol[]);
 }
 
-/** `limited`: cut off by a usage limit, waiting to be resumed on another account. */
-export type RunStatus = "running" | "done" | "failed" | "limited";
+/**
+ * `limited`: cut off by a usage limit, waiting to be resumed on another account.
+ * `superseded`: another run took its session over (the poll named it in
+ * `X-Synap-Fenced`): stopped, and never resumed or relaunched.
+ */
+export type RunStatus = "running" | "done" | "failed" | "limited" | "superseded";
 
 export interface RunRecord {
   sessionId: string;
@@ -85,6 +89,8 @@ export interface RunRecord {
   model?: string;
   /** The quiet period (its `quietSince`, "" when the pod gave none) this run was last resumed for. */
   resumedQuietSince?: string;
+  /** When the worker's poll said another run replaced this one (`X-Synap-Fenced`): it is being stopped. */
+  supersededAt?: string;
   /** The latest launch's end, not yet recorded on the pod (`settle`): retried each tick until it lands. */
   unsettled?: PendingSettle;
   /** When the latest end was recorded on the pod. */

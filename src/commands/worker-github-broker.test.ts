@@ -43,7 +43,7 @@ const setup = async (source = createInstallationTokenSource({ appId: "1", privat
   const broker = startTokenBroker(source);
   closers.push(() => broker.close());
   await broker.ready;
-  const env = { SYNAP_GH_SOCK: broker.sock, PATH: `${binDir}:/usr/bin:/bin` };
+  const env = { SYNAP_GH_SOCK: broker.sock, SYNAP_GH_RUN: broker.admit(), PATH: `${binDir}:/usr/bin:/bin` };
   return { binDir, gitHelper, env, broker };
 };
 
@@ -78,6 +78,29 @@ describe("the GitHub helpers a run uses", () => {
     expect(r.code).not.toBe(0);
     expect(r.stdout).not.toContain("gh-as");
     expect(r.stderr).toContain("401");
+  });
+
+  it("a run whose pass was revoked (replaced on its session) gets no token: gh fails without calling the real gh, git gets no password", async () => {
+    const { binDir, gitHelper, env, broker } = await setup();
+    expect((await run(path.join(binDir, "gh"), [], env)).stdout).toContain("gh-as:ghs_1");
+    broker.revoke(env.SYNAP_GH_RUN);
+    const gh = await run(path.join(binDir, "gh"), ["pr", "create"], env);
+    expect(gh.code).not.toBe(0);
+    expect(gh.stdout).not.toContain("gh-as");
+    expect(gh.stderr).toContain("replaced");
+    const get = await run(gitHelper, ["get"], env, "host=github.com\n\n");
+    expect(get.stdout).not.toContain("password=");
+    // Another run's pass still works.
+    expect((await run(path.join(binDir, "gh"), [], { ...env, SYNAP_GH_RUN: broker.admit() })).stdout).toContain("gh-as:ghs_1");
+  });
+
+  it("a pass the broker never admitted (or none) gets no token", async () => {
+    const { binDir, env } = await setup();
+    for (const pass of ["not-a-pass", ""]) {
+      const r = await run(path.join(binDir, "gh"), [], { ...env, SYNAP_GH_RUN: pass });
+      expect(r.code).not.toBe(0);
+      expect(r.stdout).not.toContain("gh-as");
+    }
   });
 
   it("the key is never handed over: neither helper nor answer carries it", async () => {

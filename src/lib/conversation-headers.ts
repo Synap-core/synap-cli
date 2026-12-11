@@ -108,6 +108,22 @@ export const PROCESS_HEADER = "X-Synap-Process";
 export const RUNNER_STATE_HEADER = "X-Synap-Runner-State";
 
 /**
+ * On the reply to the worker's poll: the runs another run REPLACED on their
+ * session (`<process>[,<process>…]`, each an `X-Synap-Process` value the poll
+ * named). The pod refuses their writes from then on; the worker stops them.
+ * From `@synap-core/types` once published (plan d8d386c6).
+ */
+export const FENCED_HEADER = "X-Synap-Fenced";
+
+/** The process keys an `X-Synap-Fenced` value names; none when it is absent or empty. */
+export function fencedProcesses(value: string | null | undefined): string[] {
+  return (value ?? "")
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean);
+}
+
+/**
  * Which MODEL a run uses and which PROVIDER serves it: facts the client
  * reports, never identity (pod decision 5e7c77dc). The pod keeps a provider
  * slug it knows (anthropic, bedrock, vertex, foundry, openai, openrouter, zai,

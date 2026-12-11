@@ -128,7 +128,7 @@ async function runOnce(engine: WorkerEngine, extra: { runTimeout?: string } = {}
       engine,
       ...extra,
     },
-    { mcp: stubPod(posts), podUrl: "https://pod.example", apiKey: "k", selfAgentId: SELF, say: () => {} }
+    { mcp: stubPod(posts), podUrl: "https://pod.example", apiKey: "k", selfAgentId: SELF, claim: async () => ({ kind: "unsupported" as const }), say: () => {} }
   );
   await w.tick();
   await w.waitForChildren();

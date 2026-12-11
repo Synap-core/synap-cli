@@ -52,7 +52,7 @@ import fs from "node:fs";
 import { ensureSecretDir, writeSecretFile } from "../lib/atomic-file.js";
 import os from "node:os";
 import path from "node:path";
-import { processIdentity } from "../lib/conversation-headers.js";
+import { FENCED_HEADER, fencedProcesses, processIdentity } from "../lib/conversation-headers.js";
 import { OWN_GROUP, groupAlive, processAlive, sameProcess, signalChild, signalTree, takeProcessFile, THIS_PROCESS } from "../lib/process-group.js";
 import { hubGet, resolveHubConfig } from "../lib/hub-client.js";
 import { unknownAgentMessage } from "../lib/agents-config.js";
@@ -79,6 +79,7 @@ import {
   type InstallationTokenSource,
 } from "./worker-github-app.js";
 import { findOnPath, startTokenBroker, writeGithubHelpers, type TokenBroker } from "./worker-github-broker.js";
+import { claimRun, heldRoomLine, type RunClaim } from "./worker-claim.js";
 import { ensureTreeFolder, sweepTreeFolder, treeFolderFor, type GitFn } from "./worker-worktrees.js";
 import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS, parseInterval } from "./worker-timeouts.js";
 import {
@@ -892,13 +893,18 @@ export interface WorkerDeps {
    * cap cuts. Hub REST has no reply cap. Default: `hubGet("/orient")`.
    */
   readOrientRest?: () => Promise<string>;
+  /**
+   * The claim a launch makes on its session before it starts (tests stub it).
+   * Default: the pod's claim door (`claimRun`), on the agent's key.
+   */
+  claim?: (sessionId: string, process: string) => Promise<RunClaim>;
 }
 
 export interface Worker {
   tick(): Promise<{ handed: number; launched: number }>;
   /** Re-read the background runs' state (design runs), and end a previous worker's print runs once they are gone. */
   watch(): Promise<void>;
-  /** The poll that names the runs still alive (`X-Synap-Running`), its reply unread; nothing while none is. */
+  /** The poll that names the runs still alive (`X-Synap-Running`); its reply read only for the runs it says were replaced. Nothing while none is alive. */
   heartbeat(): Promise<void>;
   waitForChildren(): Promise<void>;
   /** Runs this process holds no child of: background (design) runs, and print runs a previous worker left that are being stopped. */
@@ -1016,7 +1022,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   const treesRoot = path.join(cwd, ".worker-trees");
   // The runs' GitHub helpers and the broker they ask for tokens (a token lasts 1 h; a run can last longer).
   let broker: TokenBroker | undefined;
-  let githubRun: Omit<GithubRunEnv, "token"> | undefined;
+  let githubRun: Omit<GithubRunEnv, "token" | "pass"> | undefined;
   if (githubToken) {
     const binDir = path.join(stateDir(agent), "bin");
     const ghConfigDir = path.join(stateDir(agent), "gh-config");
@@ -1032,6 +1038,17 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
 
   const children = new Map<string, ChildProcess>();
   const sweeps = new Set<Promise<void>>();
+  /** Each live run's pass at the GitHub broker, by session: revoked when the run ends or is replaced. */
+  const passes = new Map<string, string>();
+  const revokePass = (sessionId: string) => {
+    const pass = passes.get(sessionId);
+    if (pass) broker?.revoke(pass);
+    passes.delete(sessionId);
+  };
+  const claim =
+    deps.claim ??
+    ((sessionId: string, proc: string) =>
+      claimRun({ podUrl: deps.podUrl, apiKey: deps.apiKey, sessionId, process: proc, mode: runnerMode }));
   const bgRunning = () => Object.values(state.runs).filter((r) => r.status === "running" && r.mode === "bg");
   const active = () => children.size + bgRunning().length + orphans.size;
 
@@ -1148,6 +1165,60 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   };
 
   // ── launching ──
+  /**
+   * One line in a session's room, said once (its `idempotencyKey`): a failed
+   * read or post is said in the log, never the tick's.
+   */
+  const postRoomLine = async (sessionId: string, content: string, idempotencyKey: string) => {
+    try {
+      const s = await deps.mcp.call("synap_get_session", { sessionId, detail: "lean" });
+      if (s.isError) throw new Error(`get_session refused: ${s.text.slice(0, 160)}`);
+      const channelId = findKey(JSON.parse(s.text), "channelId");
+      if (typeof channelId !== "string" || !channelId) throw new Error("the session has no room");
+      const p = await deps.mcp.call("synap_post_message", { channelId, kind: "update", content, idempotencyKey });
+      if (p.isError) throw new Error(`post refused: ${p.text.slice(0, 160)}`);
+    } catch (err) {
+      log(`session ${sessionId}: could not say so in its room: ${(err as Error).message}`);
+    }
+  };
+
+  /**
+   * The session is this launch's before anything starts (plan d8d386c6 §1):
+   * claimed, or a pod older than the claim (as before). Another live run that
+   * holds it: nothing starts, said once in the log and in the room, and the
+   * claim is asked again next tick. A claim that could not be made: nothing
+   * starts, asked again next tick.
+   */
+  const claimSession = async (sessionId: string, proc: string): Promise<boolean> => {
+    let c: RunClaim;
+    try {
+      c = await claim(sessionId, proc);
+    } catch (err) {
+      log(`session ${sessionId}: not launched: ${(err as Error).message}; asked again next tick`);
+      return false;
+    }
+    if (c.kind !== "held") return true;
+    const holder = c.heldBy.process ?? "another run";
+    const key = `held:${sessionId}:${holder}`;
+    if (saidOnce.has(key)) return false;
+    sayOnce(key, `session ${sessionId}: not launched: another run works it (${holder}${c.heldBy.computer ? ` on ${c.heldBy.computer}` : ""}); asked again every tick`);
+    await postRoomLine(sessionId, heldRoomLine(os.hostname(), c.heldBy), `worker-held:${agent}:${sessionId}:${holder}`);
+    return false;
+  };
+
+  /**
+   * A run another run replaced (`supersededAt`, from `X-Synap-Fenced`) ends as
+   * `superseded`: only its end is reported, never a verdict, a claim or a room
+   * line (the pod refuses its writes), and it is never resumed. False for any
+   * other run.
+   */
+  const supersededEnd = (rec: RunRecord): boolean => {
+    if (!rec.supersededAt) return false;
+    rec.status = "superseded";
+    rec.result = `replaced: another run took this session over (${rec.supersededAt}); stopped`;
+    return true;
+  };
+
   /**
    * The ONE run timer of a print run (a program run and a `claude -p` run
    * alike, each spawned as its own process group): after `--run-timeout` the
@@ -1278,11 +1349,14 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
             : (verdict ?? (printed.trim() ? printed.trim().slice(-300) : undefined)));
         const exitedOk = code === 0 && !stopped;
         record.status = exitedOk ? "done" : "failed";
+        revokePass(item.id);
+        const superseded = supersededEnd(record);
         if (record.keptTrees) record.result = `${record.result ?? ""} · KEPT (unpushed work): ${record.keptTrees.join("; ")}`.trim();
         save();
         log(`session ${item.id} finished — exit ${code}${record.result ? ` · ${record.result}` : ""}`);
         // A program that ended cleanly without a verdict line still owes the room what it said.
-        await settle(record, verdict ?? (exitedOk ? noVerdictLine(engine.program, printed) : undefined), exitedOk);
+        if (superseded) await settle(record, undefined, false);
+        else await settle(record, verdict ?? (exitedOk ? noVerdictLine(engine.program, printed) : undefined), exitedOk);
       };
       const p = finish()
         .catch((err) => log(`session ${item.id}: finishing failed: ${(err as Error).message}`))
@@ -1327,6 +1401,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     // conversation per run, kept across resumes, instead of a new MCP transport id each launch.
     const runSessionId = resumeId ?? randomUUID();
     const processIdentity = runProcessIdentity(now());
+    if (!opts.dryRun && !(await claimSession(item.id, processIdentity))) return false;
     const mcpConfigPath = writeRunMcpConfig(
       stateDir(agent),
       // A resume runs the model its first launch said; a fresh run's is known once it starts.
@@ -1385,11 +1460,15 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
           ? `resumed (follow-up #${record.resumes})`
           : `resumed after a usage limit (#${record.limitResumes})`;
     const on = account ? ` on account ${account.id}` : "";
+    // Its own pass at the GitHub broker: revoked when it ends, or when another run replaces it.
+    revokePass(item.id);
+    const pass = ghToken && githubRun ? broker?.admit() : undefined;
+    if (pass) passes.set(item.id, pass);
     const env = workerEnv(
       process.env,
       opts.claudeConfigDir,
       account?.token,
-      ghToken && githubRun ? { ...githubRun, token: ghToken } : undefined
+      ghToken && githubRun ? { ...githubRun, token: ghToken, pass } : undefined
     );
 
     if (engine.kind === "program") return launchProgram(item, record, prompt, protocol, runCwd, workDir, treeDir, env, what);
@@ -1417,6 +1496,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       const bgId = parseBgId(`${res.stdout}\n${res.stderr}`);
       appendRunLog(item.id, { type: "synap-worker", event: "bg-launch", bgId: bgId ?? null, accountId: account?.id ?? null, exit: res.code });
       if (res.code !== 0 || !bgId) {
+        revokePass(item.id);
         record.status = "failed";
         record.exitCode = res.code;
         record.finishedAt = iso();
@@ -1523,11 +1603,14 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
           record.result = stopped ?? verdict ?? (why ? (printed ? `${why} · it printed: ${printed}` : why) : printed);
           record.status = exitedOk ? "done" : "failed";
         }
+        revokePass(item.id);
+        const superseded = supersededEnd(record);
         if (record.keptTrees) record.result = `${record.result ?? ""} · KEPT (unpushed work): ${record.keptTrees.join("; ")}`.trim();
         save();
         log(`session ${item.id} finished — exit ${code ?? signal}${record.result ? ` · ${record.result}` : ""}`);
         // A run that ended cleanly without a verdict line still owes the room what it said.
-        await settle(record, limited ? undefined : (verdict ?? (exitedOk ? noVerdictLine("claude", end.text, why) : undefined)), exitedOk);
+        if (superseded) await settle(record, undefined, false);
+        else await settle(record, limited ? undefined : (verdict ?? (exitedOk ? noVerdictLine("claude", end.text, why) : undefined)), exitedOk);
       };
       const p = finish()
         .catch((err) => log(`session ${item.id}: finishing failed: ${(err as Error).message}`))
@@ -1544,6 +1627,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     if (r.code !== 0) log(`could not stop background ${rec.bgId} (exit ${r.code}); stop it with: claude stop ${rec.bgId}`);
   };
   const endBg = async (rec: RunRecord, status: "done" | "failed", result: string | undefined, verdictLine?: string) => {
+    revokePass(rec.sessionId);
     rec.status = status;
     rec.result = result;
     rec.finishedAt = iso();
@@ -1566,9 +1650,11 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       }
       orphans.delete(id);
       if (!rec) continue;
-      rec.status = "failed";
-      rec.result = "worker restarted while this run was in flight; its process group was stopped";
       rec.finishedAt = iso();
+      if (!supersededEnd(rec)) {
+        rec.status = "failed";
+        rec.result = "worker restarted while this run was in flight; its process group was stopped";
+      }
       log(`session ${id}: ${rec.result}`);
       await settle(rec, undefined, false);
     }
@@ -1729,7 +1815,49 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     Object.values(state.runs).flatMap((r) => (r.status === "running" && r.process ? [r.process] : []));
   const pollHeaders = () => workerRunHeaders({ running: liveProcesses() }, runnerMode);
   /**
-   * The poll alone, its reply unread: what keeps the runs still alive live on the pod
+   * The runs the poll's reply says another run replaced (`X-Synap-Fenced`):
+   * each one this process can stop is stopped (a print run: SIGINT to its
+   * process group, SIGTERM then SIGKILL {@link RUN_KILL_GRACE_MS} apart; a
+   * design run: `claude stop`), its GitHub pass revoked at once, and it ends
+   * `superseded` (`supersededEnd`), never resumed. A run of another worker of
+   * this agent is left to that worker's poll.
+   */
+  const stopFenced = async (headers: Headers | undefined) => {
+    const keys = new Set(fencedProcesses(headers?.get(FENCED_HEADER)));
+    if (!keys.size) return;
+    for (const rec of Object.values(state.runs)) {
+      if (rec.status !== "running" || rec.supersededAt || !rec.process || !keys.has(rec.process)) continue;
+      const child = children.get(rec.sessionId);
+      const bg = rec.mode === "bg" && !!rec.bgId;
+      if (!child && !bg && !orphans.has(rec.sessionId)) continue;
+      rec.supersededAt = iso();
+      revokePass(rec.sessionId);
+      save();
+      log(`session ${rec.sessionId}: another run took this session over; this run (${rec.process}) is stopped and never resumed`);
+      if (child) {
+        signalRun(child, "SIGINT");
+        const escalate = (sig: NodeJS.Signals, after: number, next?: () => void) => {
+          const t = setTimeout(() => {
+            if (children.get(rec.sessionId) !== child) return;
+            signalRun(child, sig);
+            next?.();
+          }, after);
+          t.unref();
+        };
+        escalate("SIGTERM", RUN_KILL_GRACE_MS, () => escalate("SIGKILL", RUN_KILL_GRACE_MS));
+      } else if (bg) {
+        rec.finishedAt = iso();
+        supersededEnd(rec);
+        owe(rec, undefined, false);
+        save();
+        await stopBg(rec);
+        await settleOwed(rec);
+      }
+      // An orphan is already being stopped (`reapOrphans`); it ends superseded there.
+    }
+  };
+  /**
+   * The poll alone (its reply read only for `X-Synap-Fenced`): what keeps the runs still alive live on the pod
    * while nothing else polls (`--once` waiting for its runs, `waitForRuns`). Nothing to
    * say while no run is alive; never two at once; a failed one is said, the next one tries again.
    */
@@ -1740,9 +1868,11 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     try {
       const res = await deps.mcp.call("synap_orient", { only: "handedToYou" }, { headers: pollHeaders() });
       if (res.isError) log(`heartbeat refused: ${res.text.slice(0, 160)}`);
+      await stopFenced(res.headers);
     } catch (err) {
       // A reply too long for the cap still reached the pod, headers and all.
-      if (!(err instanceof McpReplyCappedError)) log(`heartbeat failed: ${(err as Error).message}`);
+      if (err instanceof McpReplyCappedError) await stopFenced(err.headers);
+      else log(`heartbeat failed: ${(err as Error).message}`);
     } finally {
       beating = false;
     }
@@ -1755,9 +1885,10 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
    * briefing, over its reply cap) the uncapped Hub door. The MCP call is made
    * either way: its runner stamp is what tells the pod a process serves this agent
    * (`once` for a `--once` worker, which never reads as one that keeps serving), and
-   * it names the runs still alive.
+   * it names the runs still alive. Its reply's headers say which of them were
+   * replaced (`X-Synap-Fenced`).
    */
-  const readHandedOrient = async (): Promise<string> => {
+  const readHandedOrient = async (): Promise<{ text: string; headers?: Headers }> => {
     try {
       const res = await deps.mcp.call(
         "synap_orient",
@@ -1765,11 +1896,11 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         { headers: pollHeaders() }
       );
       if (res.isError) throw new Error(`orient refused: ${res.text.slice(0, 200)}`);
-      return res.text;
+      return { text: res.text, headers: res.headers };
     } catch (err) {
       if (!(err instanceof McpReplyCappedError)) throw err;
       try {
-        return await readOrientRest();
+        return { text: await readOrientRest(), headers: err.headers };
       } catch (rest) {
         throw new Error(`${err.message}; the Hub orient door did not answer either (${(rest as Error).message}) — update the pod (backend#932)`);
       }
@@ -1779,7 +1910,9 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   const tick = async () => {
     measuredThisTick = false;
     // The stamp rides on this poll only: it is what tells the pod a process serves this agent.
-    const res = await readHandedOrient();
+    const { text: res, headers } = await readHandedOrient();
+    // Runs another run replaced: stopped before anything else.
+    await stopFenced(headers);
     // 0. Run ends the pod has not heard yet (a write that failed, a restart mid-write): retried.
     for (const rec of Object.values(state.runs)) if (rec.unsettled) await settleOwed(rec);
     const items = parseHandedToYou(res);
@@ -1846,7 +1979,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         );
         continue;
       }
-      if (!rec || rec.status === "running" || rec.status === "limited" || !rec.claudeSessionId || !rec.finishedAt) continue;
+      // A replaced run is never resumed: its session is another run's now.
+      if (!rec || rec.status === "running" || rec.status === "limited" || rec.status === "superseded" || !rec.claudeSessionId || !rec.finishedAt) continue;
       if (!takesRecorded(rec)) {
         await refuse(item.id, rec.mode === "bg" ? "code" : (rec.protocol ?? "code"), undefined);
         continue;

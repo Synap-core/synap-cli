@@ -144,7 +144,7 @@ describe("the worker's poll reads handedToYou through a door the cap cannot cut"
     const lines: string[] = [];
     const w = createWorker(
       { agent: "cap-test", cwd: "/nonexistent-cap-test", protocols: "work-folder" },
-      { mcp, podUrl: "https://pod", apiKey: "k", selfAgentId: "self", say: (l) => lines.push(l), readOrientRest }
+      { mcp, podUrl: "https://pod", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: (l) => lines.push(l), readOrientRest }
     );
     return { w, lines };
   };
@@ -201,7 +201,7 @@ describe("a handed session is read lean: the full read is over the cap", () => {
     // This worker takes code runs only: a playbook run (work-folder) is refused by name, which proves its shape was read.
     const w = createWorker(
       { agent: "cap-test", cwd: "/nonexistent-cap-test", protocols: "code" },
-      { mcp, podUrl: "https://pod", apiKey: "k", selfAgentId: "self", say: (l) => lines.push(l) }
+      { mcp, podUrl: "https://pod", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: (l) => lines.push(l) }
     );
     await w.tick();
     expect(lines.join("\n")).toMatch(/a work-folder session — this worker takes code runs only/);
@@ -274,7 +274,7 @@ describe("a room is read in pages the cap cannot cut, and one fat room never sta
     const lines: string[] = [];
     const w = createWorker(
       { agent: "cap-room", cwd: "/nonexistent-cap-test", protocols: "work-folder" },
-      { mcp, podUrl: "https://pod", apiKey: "k", selfAgentId: "self", say: (l) => lines.push(l) }
+      { mcp, podUrl: "https://pod", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: (l) => lines.push(l) }
     );
     // Both ran and finished before the room grew: each is due a follow-up read.
     const finished = (sessionId: string) => ({
