@@ -177,6 +177,17 @@ export async function update(): Promise<void> {
   if (code !== 0) process.exit(code);
 }
 
+let updateChain: Promise<unknown> = Promise.resolve();
+/**
+ * `runUpdate`, one at a time in this process: "Update now" (`cli_update`) and
+ * the automatic update never run two `npm install -g` at once.
+ */
+export function runUpdateLocked(d: UpdateDeps): Promise<number> {
+  const next = updateChain.then(() => runUpdate(d));
+  updateChain = next.catch(() => undefined);
+  return next;
+}
+
 /** An automatic update runs at most this often on a computer. */
 export const AUTO_UPDATE_EVERY_MS = 60 * 60_000;
 
@@ -188,15 +199,19 @@ export function autoUpdateFile(home: string): string {
 /**
  * The automatic update (the person's "Update automatically" is on and the pod
  * refused this synap as too old): `synap update`, unless one started less than
- * {@link AUTO_UPDATE_EVERY_MS} ago. Its start is written BEFORE it runs: the
- * update restarts the waker that runs it.
+ * {@link AUTO_UPDATE_EVERY_MS} ago, or while work runs on this computer
+ * (`busy`: the restart would stop it; tried again at the next refusal). Its
+ * start is written BEFORE it runs: the update restarts the waker that runs it.
  */
 export async function runAutoUpdate(d: {
   home: string;
   now?: () => number;
   update: () => Promise<number>;
   say: (line: string) => void;
-}): Promise<"ran" | "not-due"> {
+  /** What runs on this computer now, or null when nothing does. */
+  busy?: () => string | null;
+}): Promise<"ran" | "not-due" | "busy"> {
+  if (d.busy?.()) return "busy";
   const now = (d.now ?? Date.now)();
   const file = autoUpdateFile(d.home);
   let last = 0;

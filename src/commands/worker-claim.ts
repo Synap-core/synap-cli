@@ -14,7 +14,7 @@
  */
 
 import { cliOutdatedOf, type CliOutdated } from "../lib/cli-outdated.js";
-import { clientHeader, workerRunnerHeader } from "../lib/conversation-headers.js";
+import { clientHeader, processIdentity, processKeyOf, workerRunnerHeader } from "../lib/conversation-headers.js";
 
 /** From `@synap-core/types` once published (plan d8d386c6). */
 export const RUN_HELD_CODE = "RUN_HELD";
@@ -74,9 +74,16 @@ export async function claimRun(o: {
   throw new Error(`the pod refused the run claim (${res.status}${typeof body.code === "string" ? ` ${body.code}` : ""}): ${typeof body.error === "string" ? body.error : text.slice(0, 160)}`);
 }
 
-/** The room line of a launch that another live run holds. */
+/**
+ * The room line of a launch that a live run holds. The claim is made on the
+ * agent's own key, so a holder on this same computer is this agent's previous
+ * run, still finishing; anywhere else, a run on that computer.
+ */
 export function heldRoomLine(host: string, heldBy: RunHolder): string {
-  const where = heldBy.computer ? ` on ${heldBy.computer}` : "";
-  const since = heldBy.since ? ` since ${heldBy.since}` : "";
-  return `Not started on ${host}: another run already works this session${where}${since}. It starts here only once that run has ended.`;
+  const holderHost = heldBy.process ? processKeyOf(heldBy.process).split(":")[0] : undefined;
+  // This computer as a process key names it (`processIdentity`: sanitised, then lowercased).
+  if (holderHost && holderHost === processKeyOf(processIdentity(host, 0, 0)).split(":")[0]) {
+    return `Not started yet: this session's previous run on ${host} is still finishing. A new run starts once it has ended.`;
+  }
+  return `Not started on ${host}: a run on ${heldBy.computer ?? "another computer"} works this session. It starts here only once that run has ended.`;
 }

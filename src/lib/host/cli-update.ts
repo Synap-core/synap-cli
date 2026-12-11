@@ -46,7 +46,8 @@ export async function runCliUpdateJob(
     return sent.body;
   };
   try {
-    if (!d.cliUpdate) return await finish("failed", false, "this computer's host runner does not update synap: the waker does (synap waker install)");
+    // Person-facing words (pod admin shows them): no program internals.
+    if (!d.cliUpdate) return await finish("failed", false, "This computer cannot update synap from pod admin. Run `synap update` on it.");
     const beat = await d.hub.heartbeat(job, "running");
     if (beat.stopRequested) return await finish("stopped", false, "a person asked to stop this job");
     const r = await d.cliUpdate.update(async (version) => {

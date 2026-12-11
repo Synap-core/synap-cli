@@ -55,17 +55,17 @@ describe("insideTrustedFolder", () => {
 });
 
 describe("trustedFoldersFrom (SYNAP_TRUSTED_FOLDERS)", () => {
-  it("absent: none given (the worker trusts its --cwd); ~ is home; a relative entry is dropped", () => {
+  it("absent: none added (the worker trusts its own --cwd and work root); ~ is home; a relative entry is dropped", () => {
     expect(trustedFoldersFrom(undefined, "/h")).toEqual({});
     expect(trustedFoldersFrom(JSON.stringify(["~", "~/code", "/srv/x", "rel/dir"]), "/h")).toEqual({ folders: ["/h", "/h/code", "/srv/x"] });
     expect(trustedFoldersFrom("[]", "/h")).toEqual({ folders: [] });
   });
 
-  it("a value that is not a list of folders trusts nothing, and says so", () => {
+  it("a value that is not a list of folders adds nothing, and says so", () => {
     for (const bad of ["not json", '"/a"', "[1]"]) {
       const r = trustedFoldersFrom(bad, "/h");
       expect(r.folders).toEqual([]);
-      expect(r.problem).toMatch(/no folder is trusted/);
+      expect(r.problem).toMatch(/only this worker's own folders are trusted/);
     }
   });
 });
@@ -87,21 +87,28 @@ describe("the worker launches with its trusted folders", () => {
     delete process.env.SYNAP_TEST_ARGS_OUT;
   });
 
-  /** The argv one run of a `work` session got, with these trusted folders (undefined: the default). */
-  const runArgs = async (work: "code" | "work-folder", trustedFolders: string[] | undefined) => {
+  /**
+   * One tick of a worker over session S (`work`), its argv and folder; the
+   * fake claude names its conversation, so a later worker can resume it. The
+   * room holds one follow-up from the person, newer than any run here.
+   */
+  const tick = async (work: "code" | "work-folder", o: { cwd: string; workRoot: string; trustedFolders?: string[] }) => {
     const out = path.join(root, `args-${Math.random().toString(36).slice(2)}`);
     const claude = path.join(root, "fake-claude.sh");
-    fs.writeFileSync(claude, `#!/bin/sh\nprintf '%s\\n' "$PWD" "$@" > "$SYNAP_TEST_ARGS_OUT"\n`, { mode: 0o755 });
+    fs.writeFileSync(claude, `#!/bin/sh\nprintf '%s\\n' "$PWD" "$@" > "$SYNAP_TEST_ARGS_OUT"\necho '{"type":"system","subtype":"init","session_id":"cc-1"}'\n`, { mode: 0o755 });
     // A SYNAP_* name: the run's environment is an allowlist (workerEnv).
     process.env.SYNAP_TEST_ARGS_OUT = out;
     const mcp: McpCallClient = {
-      call: async (tool) =>
-        tool === "synap_orient"
-          ? { isError: false, text: JSON.stringify({ startHere: { handedToYou: { count: 1, items: [{ id: S, goal: "g" }] } } }) }
-          : { isError: false, text: JSON.stringify({ session: { id: S, goal: "g", channelId: "r", work }, outcomes: { status: "ok", outcomes: [] } }) },
+      call: async (tool) => {
+        if (tool === "synap_orient") return { isError: false, text: JSON.stringify({ startHere: { handedToYou: { count: 1, items: [{ id: S, goal: "g" }] } } }) };
+        if (tool === "synap_get_thread_context") {
+          return { isError: false, text: JSON.stringify({ messages: [{ id: "m1", content: "go on", timestamp: new Date(Date.now() + 3_600_000).toISOString(), routedTeammateId: "person" }] }) };
+        }
+        return { isError: false, text: JSON.stringify({ session: { id: S, goal: "g", channelId: "r", work }, outcomes: { status: "ok", outcomes: [] } }) };
+      },
     };
     const w = createWorker(
-      { agent: `trust-${Math.random().toString(36).slice(2)}`, cwd: path.join(root, "code"), claudeBin: claude, workRoot: path.join(root, "work"), ...(trustedFolders ? { trustedFolders } : {}) },
+      { agent: "trust-agent", cwd: o.cwd, claudeBin: claude, workRoot: o.workRoot, ...(o.trustedFolders ? { trustedFolders: o.trustedFolders } : {}) },
       { mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: () => {} }
     );
     await w.tick();
@@ -110,21 +117,34 @@ describe("the worker launches with its trusted folders", () => {
     return { cwd, args };
   };
 
-  it("by default only --cwd is trusted: a code run (its tree under --cwd) loads project settings, a work-folder run (outside it) does not", async () => {
-    fs.mkdirSync(path.join(root, "code"));
-    const code = await runArgs("code", undefined);
-    expect(code.cwd.startsWith(path.join(root, "code") + path.sep)).toBe(true);
+  it("the worker's own --cwd and work root are always trusted: a code run (tree under --cwd) and a work-folder run (under the work root) load project settings", async () => {
+    const roots = { cwd: path.join(root, "code"), workRoot: path.join(root, "work") };
+    fs.mkdirSync(roots.cwd);
+    const code = await tick("code", roots);
+    expect(code.cwd.startsWith(roots.cwd + path.sep)).toBe(true);
     expect(code.args).not.toContain("--setting-sources");
-    const work = await runArgs("work-folder", undefined);
-    expect(work.cwd.startsWith(path.join(root, "work") + path.sep)).toBe(true);
-    expect(work.args.join(" ")).toContain("--setting-sources user");
-    expect(work.args).toContain("--strict-mcp-config");
+    expect(code.args).toContain("--strict-mcp-config");
+    fs.rmSync(path.join(home, ".synap"), { recursive: true, force: true });
+    const work = await tick("work-folder", roots);
+    expect(work.cwd.startsWith(roots.workRoot + path.sep)).toBe(true);
+    expect(work.args).not.toContain("--setting-sources");
   });
 
-  it("the person's list decides: the work root trusted loads it; nothing trusted isolates even a run under --cwd", async () => {
+  it("a resume in a folder outside them (the work root moved since) loads only the person's settings, unless the person trusts that folder", async () => {
+    const before = path.join(root, "old-work");
     fs.mkdirSync(path.join(root, "code"));
-    expect((await runArgs("work-folder", [path.join(root, "work")])).args).not.toContain("--setting-sources");
-    expect((await runArgs("code", [])).args.join(" ")).toContain("--setting-sources user");
+    await tick("work-folder", { cwd: path.join(root, "code"), workRoot: before });
+    // The next worker runs with another work root; the follow-up resumes the run in the folder it ran in.
+    const moved = { cwd: path.join(root, "code"), workRoot: path.join(root, "new-work") };
+    const resumed = await tick("work-folder", moved);
+    expect(resumed.cwd.startsWith(before + path.sep)).toBe(true);
+    expect(resumed.args).toContain("--resume");
+    expect(resumed.args.join(" ")).toContain("--setting-sources user");
+    expect(resumed.args).toContain("--strict-mcp-config");
+    expect(resumed.args).not.toContain("--bare");
+    const trusted = await tick("work-folder", { ...moved, trustedFolders: [before] });
+    expect(trusted.args).toContain("--resume");
+    expect(trusted.args).not.toContain("--setting-sources");
   });
 });
 
@@ -133,7 +153,7 @@ describe("the waker hands the computer's trusted folders to the worker it starts
     const env = workerEnvFromWaker({ PATH: "/bin", [TRUSTED_FOLDERS_ENV]: '["/stale"]' }, false, ["/srv/code", "~/work"]);
     expect(JSON.parse(env[TRUSTED_FOLDERS_ENV]!)).toEqual(["/srv/code", "~/work"]);
     expect(workerEnvFromWaker({ PATH: "/bin", [TRUSTED_FOLDERS_ENV]: '["/stale"]' }, false)[TRUSTED_FOLDERS_ENV]).toBeUndefined();
-    // null = not set on the pod (the worker trusts its --cwd); [] = the person trusts nothing.
+    // null = not set on the pod (the worker trusts its own roots); [] = the person adds nothing.
     expect(workerEnvFromWaker({ PATH: "/bin" }, false, null)[TRUSTED_FOLDERS_ENV]).toBeUndefined();
     expect(workerEnvFromWaker({ PATH: "/bin" }, false, [])[TRUSTED_FOLDERS_ENV]).toBe("[]");
   });

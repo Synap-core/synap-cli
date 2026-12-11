@@ -115,11 +115,20 @@ export const RUNNER_STATE_HEADER = "X-Synap-Runner-State";
  */
 export const FENCED_HEADER = "X-Synap-Fenced";
 
-/** The process keys an `X-Synap-Fenced` value names; none when it is absent or empty. */
+/**
+ * A process key as the pod compares it: the pod lowercases the host
+ * (`parseProcessIdentity`), and the rest is digits, so the whole key lowercased.
+ * `Antoines-MacBook-Pro.local:42:1` and `antoines-macbook-pro.local:42:1` are one process.
+ */
+export function processKeyOf(key: string): string {
+  return key.trim().toLowerCase();
+}
+
+/** The process keys an `X-Synap-Fenced` value names (`processKeyOf`); none when it is absent or empty. */
 export function fencedProcesses(value: string | null | undefined): string[] {
   return (value ?? "")
     .split(",")
-    .map((p) => p.trim())
+    .map(processKeyOf)
     .filter(Boolean);
 }
 

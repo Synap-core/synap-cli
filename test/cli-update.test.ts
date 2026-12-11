@@ -12,8 +12,10 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { CliOutdatedError, cliOutdatedOf } from "../src/lib/cli-outdated.js";
 import { claimRun } from "../src/commands/worker-claim.js";
-import { createWaker, fetchWakeList, runWakerLoop, type WakeList } from "../src/commands/waker.js";
-import { AUTO_UPDATE_EVERY_MS, autoUpdateFile, CLI_LATEST, runAutoUpdate, runUpdate } from "../src/commands/update.js";
+import { createWaker, fetchWakeList, liveCliUpdate, runWakerLoop, UPDATE_WAIT_MAX_MS, type WakeList } from "../src/commands/waker.js";
+import { AUTO_UPDATE_EVERY_MS, autoUpdateFile, CLI_LATEST, runAutoUpdate, runUpdate, runUpdateLocked } from "../src/commands/update.js";
+import { liveRunsHere } from "../src/commands/worker-state.js";
+import { THIS_PROCESS } from "../src/lib/process-group.js";
 import type { ServiceDeps } from "../src/commands/worker-service.js";
 import { runJob, type RunnerDeps } from "../src/lib/host/lease.js";
 import { CLI_UPDATE_JOB_KIND, type LeasedCliUpdateJob } from "../src/lib/host/wire.js";
@@ -50,7 +52,7 @@ describe("the pod's cli_outdated refusal", () => {
 });
 
 describe("the waker refused as too old", () => {
-  const mk = (pod: typeof fetch, autoUpdates: number[]) => {
+  const mk = (pod: typeof fetch, autoUpdates: number[], autoUpdate?: () => Promise<void>) => {
     const said: string[] = [];
     const started: string[] = [];
     const waker = createWaker({
@@ -60,7 +62,7 @@ describe("the waker refused as too old", () => {
       saved: () => new Map([["a-1", "a"]]),
       startWorker: (name) => (started.push(name), { done: Promise.resolve(0) }),
       say: (l) => said.push(l),
-      autoUpdate: async () => void autoUpdates.push(1),
+      autoUpdate: autoUpdate ?? (async () => void autoUpdates.push(1)),
     });
     return { waker, said, started };
   };
@@ -81,8 +83,40 @@ describe("the waker refused as too old", () => {
     const remembered = [] as number[];
     const w = mk(answers([{ status: 200, body: { ...GOOD, computer: { ...GOOD.computer, autoUpdate: true } } }, { status: 426, body: OUTDATED }]), remembered);
     await w.waker.tick();
+    await w.waker.waitForWorkers();
     await expect(w.waker.tick()).rejects.toThrow();
     expect(remembered).toHaveLength(1);
+  });
+
+  it("never while one of its workers runs (the restart would stop it): only once none does", async () => {
+    const ups: number[] = [];
+    let finish: (code: number) => void = () => {};
+    const said: string[] = [];
+    const waker = createWaker({
+      podUrl: "https://pod",
+      computerKey: "k",
+      fetchImpl: answers([
+        { status: 200, body: { ...GOOD, computer: { ...GOOD.computer, autoUpdate: true } } },
+        { status: 426, body: { ...OUTDATED, computer: { autoUpdate: true } } },
+      ]),
+      saved: () => new Map([["a-1", "a"]]),
+      startWorker: () => ({ done: new Promise<number | null>((r) => (finish = r)) }),
+      say: (l) => said.push(l),
+      autoUpdate: async () => void ups.push(1),
+    });
+    await waker.tick(); // starts a's worker, which keeps running
+    await expect(waker.tick()).rejects.toBeInstanceOf(CliOutdatedError);
+    expect(ups).toEqual([]);
+    finish(0);
+    await waker.waitForWorkers();
+    await expect(waker.tick()).rejects.toBeInstanceOf(CliOutdatedError);
+    expect(ups).toEqual([1]);
+  });
+
+  it("runs the update off the poll: a long update never holds the poll (and the lease) back", async () => {
+    const w = mk(answers([{ status: 426, body: { ...OUTDATED, computer: { autoUpdate: true } } }]), [], () => new Promise<void>(() => {}));
+    await expect(w.waker.tick()).rejects.toBeInstanceOf(CliOutdatedError);
+    await expect(w.waker.tick()).rejects.toBeInstanceOf(CliOutdatedError);
   });
 
   it("its loop polls slowly (60 s) and never counts it as a failed poll", async () => {
@@ -123,6 +157,89 @@ describe("runAutoUpdate: at most once an hour, its start written before it runs"
     expect(await runAutoUpdate(d)).toBe("not-due");
     t += 1;
     expect(await runAutoUpdate(d)).toBe("ran");
+  });
+});
+
+describe("an update never stops work running on this computer", () => {
+  const home = () => fs.mkdtempSync(path.join(os.tmpdir(), "live-runs-"));
+  const writeState = (h: string, agent: string, state: unknown) => {
+    fs.mkdirSync(path.join(h, ".synap", "worker", agent), { recursive: true });
+    fs.writeFileSync(path.join(h, ".synap", "worker", agent, "state.json"), typeof state === "string" ? state : JSON.stringify(state));
+  };
+
+  it("liveRunsHere: a run whose worker is still that live process; never one whose worker is gone; an unreadable state is not 'no work'", () => {
+    const h = home();
+    expect(liveRunsHere(h)).toEqual({ runs: [], unreadable: [] });
+    writeState(h, "a", {
+      runs: {
+        s1: { sessionId: "s1", status: "running", startedAt: "", worker: THIS_PROCESS },
+        s2: { sessionId: "s2", status: "running", startedAt: "", worker: { pid: 999_999_9, startedAt: 1 } },
+        s3: { sessionId: "s3", status: "done", startedAt: "", worker: THIS_PROCESS },
+      },
+    });
+    writeState(h, "b", "{not json");
+    expect(liveRunsHere(h)).toEqual({ runs: ["a/s1"], unreadable: ["b"] });
+  });
+
+  it("runAutoUpdate while work runs: not run, and not stamped (tried again at the next refusal)", async () => {
+    const h = home();
+    let ran = 0;
+    const r = await runAutoUpdate({ home: h, say: () => {}, busy: () => "a/s1", update: async () => (ran++, 0) });
+    expect(r).toBe("busy");
+    expect(ran).toBe(0);
+    expect(fs.existsSync(autoUpdateFile(h))).toBe(false);
+  });
+
+  it("Update now waits for the running work to end, then updates", async () => {
+    let live = 2;
+    const slept: number[] = [];
+    const order: string[] = [];
+    const ctx = liveCliUpdate(() => {}, {
+      liveRuns: () => ({ runs: live-- > 0 ? ["a/s1"] : [], unreadable: [] }),
+      sleep: async (ms) => void slept.push(ms),
+      update: async () => (order.push("update"), 0),
+    });
+    expect(await ctx.update(async () => {})).toEqual({ code: 0, warnings: [] });
+    expect(slept).toHaveLength(2);
+    expect(order).toEqual(["update"]);
+  });
+
+  it("Update now with work still running after 30 minutes: not updated, said why, nothing stopped", async () => {
+    let waited = 0;
+    let updated = false;
+    const ctx = liveCliUpdate(() => {}, {
+      liveRuns: () => ({ runs: ["a/s1"], unreadable: [] }),
+      sleep: async (ms) => void (waited += ms),
+      update: async () => ((updated = true), 0),
+    });
+    const r = await ctx.update(async () => {});
+    expect(r.code).toBe(1);
+    expect(r.warnings.join(" ")).toMatch(/work was still running on this computer after 30 minutes/);
+    expect(updated).toBe(false);
+    expect(waited).toBe(UPDATE_WAIT_MAX_MS);
+  });
+});
+
+describe("runUpdateLocked: one update at a time in a process", () => {
+  it("two at once never run npm together", async () => {
+    let inFlight = 0;
+    let most = 0;
+    const d = {
+      synapPath: "/usr/local/lib/node_modules/@synap-core/cli/dist/index.js",
+      service: { home: fs.mkdtempSync(path.join(os.tmpdir(), "lock-")), uid: 501, platform: "darwin" as const, launchctl: async () => ({ code: 113, stdout: "", stderr: "" }) },
+      npm: async () => {
+        inFlight++;
+        most = Math.max(most, inFlight);
+        await new Promise((r) => setTimeout(r, 30));
+        inFlight--;
+        return 0;
+      },
+      refreshWaker: async () => 0,
+      say: () => {},
+      warn: () => {},
+    };
+    expect(await Promise.all([runUpdateLocked(d), runUpdateLocked(d)])).toEqual([0, 0]);
+    expect(most).toBe(1);
   });
 });
 
@@ -222,9 +339,9 @@ describe("the cli_update host job", () => {
     expect(order.at(-1)).toBe("finish failed: npm install -g @synap-core/cli@latest failed (exit 243)");
   });
 
-  it("a runner that does not update synap finishes it failed, naming the waker", async () => {
+  it("a runner that does not update synap finishes it failed, with the command to run by hand", async () => {
     const order: string[] = [];
     await runJob(job, deps(order));
-    expect(order).toEqual(["finish failed: this computer's host runner does not update synap: the waker does (synap waker install)"]);
+    expect(order).toEqual(["finish failed: This computer cannot update synap from pod admin. Run `synap update` on it."]);
   });
 });

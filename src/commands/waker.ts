@@ -38,6 +38,9 @@ import { savedAgentsById } from "../lib/agents-config.js";
 import { liveHolder, takeProcessFile } from "../lib/process-group.js";
 import { cliOutdatedOf, CliOutdatedError, OUTDATED_POLL_MS } from "../lib/cli-outdated.js";
 import { parseInterval, REWAKE_MS } from "./worker-timeouts.js";
+import { TRUSTED_FOLDERS_ENV, WAKER_HOSTS_ENV } from "./waker-env.js";
+
+export { TRUSTED_FOLDERS_ENV, WAKER_HOSTS_ENV };
 
 /** How often the waker polls (and renews its lease). */
 export const WAKER_INTERVAL_MS = 30_000;
@@ -69,7 +72,7 @@ export interface WakeList {
     name: string | null;
     /** The person's "Update automatically" switch for this computer (absent: off). */
     autoUpdate?: boolean;
-    /** The folders whose project settings a run may load (null or absent: not set, the worker's `--cwd`). */
+    /** Folders whose project settings a run may load, beside the worker's own `--cwd` and work root (null or absent: none added). */
     trustedFolders?: string[] | null;
   };
   wakesAgents: boolean;
@@ -200,8 +203,9 @@ export interface WakerDeps {
   onPoll?: (list: WakeList) => void;
   /**
    * Runs `synap update` for a computer whose person switched "Update
-   * automatically" on, when the pod refused this synap as too old. It decides
-   * itself whether one is due (at most once an hour: `runAutoUpdate`).
+   * automatically" on, when the pod refused this synap as too old and none of
+   * the waker's workers runs. Not awaited by the poll. It decides itself
+   * whether one is due (at most once an hour, never while work runs here: `runAutoUpdate`).
    */
   autoUpdate?: () => Promise<void>;
 }
@@ -228,6 +232,8 @@ export function createWaker(deps: WakerDeps): Waker {
   };
   /** "Update automatically", as the last good poll said it (a refusal may say it too). */
   let autoUpdate = false;
+  /** An automatic update is under way. */
+  let updating = false;
   return {
     async tick() {
       let list: WakeList;
@@ -237,7 +243,17 @@ export function createWaker(deps: WakerDeps): Waker {
         if (!(err instanceof CliOutdatedError)) throw err;
         // Too old: nothing is started (the workers would be refused too); said once, while it lasts.
         sayOnce("outdated", err.message);
-        if ((err.outdated.autoUpdate ?? autoUpdate) && deps.autoUpdate) await deps.autoUpdate();
+        // Updated on its own only while none of its workers runs (the restart would stop them), off this
+        // poll so the lease keeps going, one at a time.
+        if ((err.outdated.autoUpdate ?? autoUpdate) && deps.autoUpdate && running.size === 0 && !updating) {
+          updating = true;
+          void deps
+            .autoUpdate()
+            .catch((e: Error) => say(`the automatic update failed: ${e.message}`))
+            .finally(() => {
+              updating = false;
+            });
+        }
         throw err;
       }
       said.delete("outdated");
@@ -363,7 +379,7 @@ export function workerLogName(name: string): string {
  * The real worker start: this synap, `worker --agent <name> --once`, its output in ~/.synap/waker/<name>.log.
  * `wakerHosts`: the waker's own host runner runs, so the worker runs none (`WAKER_HOSTS_ENV`); only then is
  * the mark set, never by a waker whose host runner did not start. `trustedFolders`: the computer's, as the
- * pod said them (`SYNAP_TRUSTED_FOLDERS`); absent, the worker trusts its `--cwd`.
+ * pod said them (`SYNAP_TRUSTED_FOLDERS`); absent, the worker trusts only its own `--cwd` and work root.
  */
 export function spawnWorker(
   name: string,
@@ -401,8 +417,6 @@ export function workerEnvFromWaker(env: NodeJS.ProcessEnv, wakerHosts: boolean, 
   };
 }
 
-/** Where a worker the waker starts reads the computer's trusted folders (`trustedFoldersFrom`, worker.ts). */
-export const TRUSTED_FOLDERS_ENV = "SYNAP_TRUSTED_FOLDERS";
 
 // ─── the service (launchd), the same machinery as `synap worker install` ──────
 
@@ -601,8 +615,18 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
     // Too old for the pod, and its person switched "Update automatically" on: at most once an hour.
     autoUpdate: async () => {
       const { runAutoUpdate } = await import("./update.js");
+      const { liveRunsHere } = await import("./worker-state.js");
       const say = (l: string) => console.log(`[synap-waker] ${new Date().toISOString()} ${l}`);
-      await runAutoUpdate({ home: os.homedir(), say, update: async () => (await liveCliUpdate(say).update(async () => {})).code });
+      await runAutoUpdate({
+        home: os.homedir(),
+        say,
+        // Never while work runs here (the restart would stop it): asked again at the next refusal.
+        busy: () => {
+          const live = liveRunsHere();
+          return live.runs.length || live.unreadable.length ? [...live.runs, ...live.unreadable].join(", ") : null;
+        },
+        update: async () => (await liveCliUpdate(say).update(async () => {})).code,
+      });
     },
   });
   console.log(`[synap-waker] waking this computer's agents for ${podUrl}, every ${intervalMs / 1000}s`);
@@ -619,9 +643,6 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
     stopSender();
   }
 }
-
-/** Set by the waker on every worker it starts: the waker runs this computer's host jobs. */
-export const WAKER_HOSTS_ENV = "SYNAP_WAKER_HOSTS";
 
 /**
  * Where a waker whose host runner is running writes `{pid, startedAt}`
@@ -748,20 +769,50 @@ export async function startWakerHostRunner(
  * update`), its lines in the waker's log. Pod admin's "Update now" (`cli_update`)
  * and the automatic update both run it.
  */
-export function liveCliUpdate(say: (line: string) => void): import("../lib/host/cli-update.js").CliUpdateContext {
+export function liveCliUpdate(
+  say: (line: string) => void,
+  o: {
+    /** The runs working on this computer now (`liveRunsHere`). */
+    liveRuns?: () => { runs: string[]; unreadable: string[] };
+    sleep?: (ms: number) => Promise<void>;
+    /** The update itself (default: `runUpdateLocked` on the live doors). */
+    update?: (onInstalled: (version: string | null) => Promise<void>, warn: (line: string) => void) => Promise<number>;
+  } = {}
+): import("../lib/host/cli-update.js").CliUpdateContext {
   return {
     update: async (onInstalled) => {
-      const { liveUpdateDeps, runUpdate } = await import("./update.js");
       const warnings: string[] = [];
       const warn = (l: string) => {
         warnings.push(l);
         say(l);
       };
-      const code = await runUpdate({ ...(await liveUpdateDeps()), say, warn, onInstalled });
-      return { code, warnings };
+      // The restart stops every run on this computer: the update waits for them to end (lead decision, plan d8d386c6 §2).
+      const liveRuns = o.liveRuns ?? (await import("./worker-state.js")).liveRunsHere;
+      const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+      for (let waited = 0; ; waited += UPDATE_WAIT_POLL_MS) {
+        const live = liveRuns();
+        if (!live.runs.length && !live.unreadable.length) break;
+        if (waited >= UPDATE_WAIT_MAX_MS) {
+          warn("Not updated: work was still running on this computer after 30 minutes. Try again once it has finished.");
+          return { code: 1, warnings };
+        }
+        if (waited === 0) say(`waiting for the work running here to end before updating (${[...live.runs, ...live.unreadable.map((a) => `${a} (its state could not be read)`)].join(", ")})`);
+        await sleep(UPDATE_WAIT_POLL_MS);
+      }
+      const update =
+        o.update ??
+        (async (installed: (version: string | null) => Promise<void>, w: (line: string) => void) => {
+          const { liveUpdateDeps, runUpdateLocked } = await import("./update.js");
+          return runUpdateLocked({ ...(await liveUpdateDeps()), say, warn: w, onInstalled: installed });
+        });
+      return { code: await update(onInstalled, warn), warnings };
     },
   };
 }
+
+/** How long an update waits for the work running on this computer to end, and how often it looks. */
+export const UPDATE_WAIT_MAX_MS = 30 * 60_000;
+export const UPDATE_WAIT_POLL_MS = 30_000;
 
 /** What installing the waker's service needs (`liveWakerInstallDeps`; fakes in tests). */
 export interface WakerInstallDeps {

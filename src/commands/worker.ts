@@ -52,7 +52,7 @@ import fs from "node:fs";
 import { ensureSecretDir, writeSecretFile } from "../lib/atomic-file.js";
 import os from "node:os";
 import path from "node:path";
-import { FENCED_HEADER, fencedProcesses, processIdentity } from "../lib/conversation-headers.js";
+import { FENCED_HEADER, fencedProcesses, processIdentity, processKeyOf } from "../lib/conversation-headers.js";
 import { OWN_GROUP, groupAlive, processAlive, sameProcess, signalChild, signalTree, takeProcessFile, THIS_PROCESS } from "../lib/process-group.js";
 import { hubGet, resolveHubConfig } from "../lib/hub-client.js";
 import { unknownAgentMessage } from "../lib/agents-config.js";
@@ -81,7 +81,7 @@ import {
 import { findOnPath, startTokenBroker, writeGithubHelpers, type TokenBroker } from "./worker-github-broker.js";
 import { claimRun, heldRoomLine, type RunClaim } from "./worker-claim.js";
 import { cliOutdatedLine, OUTDATED_POLL_MS } from "../lib/cli-outdated.js";
-import { TRUSTED_FOLDERS_ENV } from "./waker.js";
+import { TRUSTED_FOLDERS_ENV } from "./waker-env.js";
 import { ensureTreeFolder, sweepTreeFolder, treeFolderFor, type GitFn } from "./worker-worktrees.js";
 import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS, parseInterval } from "./worker-timeouts.js";
 import {
@@ -158,9 +158,10 @@ export interface WorkerOptions {
   /** How long a print run may take before it is stopped (defaults: `worker-timeouts.ts`, per engine kind). */
   runTimeout?: string;
   /**
-   * The folders whose project settings a Claude run may load (default: the
-   * worker's `--cwd`); a run anywhere else loads only the person's own
-   * (`claudeRunArgs`). `workerCommand` reads them from `SYNAP_TRUSTED_FOLDERS`.
+   * Folders whose project settings a Claude run may load, BESIDE the worker's
+   * own roots (`--cwd` and the work root), which are always trusted; a run
+   * anywhere else loads only the person's own (`claudeRunArgs`). `workerCommand`
+   * reads them from `SYNAP_TRUSTED_FOLDERS`.
    */
   trustedFolders?: string[];
   /**
@@ -292,9 +293,11 @@ function launchRetryDue(rec: RunRecord, now: number): boolean {
 }
 
 /**
- * Sessions to launch now: never launched, or due a relaunch (see above). A
- * `resume` item is never one of them: it continues its conversation or waits
- * (see `tick`), so an empty state file never relaunches every quiet session.
+ * Sessions to launch now: never launched, due a relaunch (see above), or
+ * whose run here was replaced (`superseded`): a FRESH run, never its old
+ * conversation, and only if its claim goes through (the pod decides who may
+ * run it). A `resume` item is never one of them: it continues its conversation
+ * or waits (see `tick`), so an empty state file never relaunches every quiet session.
  */
 export function pickNew(
   items: HandedItem[],
@@ -307,7 +310,7 @@ export function pickNew(
     .filter((i) => {
       if (i.resume) return false;
       const rec = state.runs[i.id];
-      return !rec || launchRetryDue(rec, now);
+      return !rec || rec.status === "superseded" || launchRetryDue(rec, now);
     })
     .slice(0, slots);
 }
@@ -341,12 +344,12 @@ export const DESIGN_EXTRA_TOOLS = ["Artifact", "ToolSearch"];
 export const WORK_FOLDER_EXTRA_TOOLS = ["Skill"];
 
 /**
- * The folders whose project settings a run may load (plan d8d386c6 §3), from
+ * The folders the person trusts on this computer (plan d8d386c6 §3), from
  * `SYNAP_TRUSTED_FOLDERS` (a JSON list the waker passes from the computer's
- * `trustedFolders` on the pod). Absent: undefined (the worker then trusts its
- * `--cwd`, as the pod's default). `~` is the home folder; a relative entry is
- * dropped. A value that is not a list of strings trusts NOTHING (never
- * widens): `problem` says so.
+ * `trustedFolders` on the pod). They ADD to the worker's own roots (`--cwd`
+ * and the work root), which are always trusted. Absent: none added. `~` is the
+ * home folder; a relative entry is dropped. A value that is not a list of
+ * strings adds NOTHING (never widens): `problem` says so.
  */
 export function trustedFoldersFrom(
   value: string | undefined,
@@ -360,7 +363,7 @@ export function trustedFoldersFrom(
     list = undefined;
   }
   if (!Array.isArray(list) || !list.every((f) => typeof f === "string")) {
-    return { folders: [], problem: `${TRUSTED_FOLDERS_ENV} is not a list of folders; no folder is trusted` };
+    return { folders: [], problem: `${TRUSTED_FOLDERS_ENV} is not a list of folders; only this worker's own folders are trusted` };
   }
   const folders = (list as string[])
     .map((f) => (f === "~" ? home : f.startsWith("~/") ? path.join(home, f.slice(2)) : f))
@@ -1003,7 +1006,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     engine.kind === "program" ? DEFAULT_RUN_TIMEOUT_MS : DEFAULT_CLAUDE_RUN_TIMEOUT_MS
   );
   const runTimeoutLabel = opts.runTimeout ?? `${runTimeoutMs / 60_000}m`;
-  const trustedFolders = opts.trustedFolders ?? [cwd];
+  // The worker's own roots are always trusted (its runs' trees and work folders); the person's list adds to them.
+  const trustedFolders = [cwd, workRoot, ...(opts.trustedFolders ?? [])];
 
   const mcpServer = RUN_MCP_SERVER;
   /** `once` for a `--once` worker: on its poll, its runs' config and their end report. */
@@ -1116,7 +1120,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   const claim =
     deps.claim ??
     ((sessionId: string, proc: string) =>
-      claimRun({ podUrl: deps.podUrl, apiKey: deps.apiKey, sessionId, process: proc, mode: runnerMode }));
+      claimRun({ podUrl: deps.podUrl, apiKey: deps.apiKey, sessionId, process: proc, mode: runnerMode, fetchImpl: deps.fetchImpl }));
   const bgRunning = () => Object.values(state.runs).filter((r) => r.status === "running" && r.mode === "bg");
   const active = () => children.size + bgRunning().length + orphans.size;
 
@@ -1234,19 +1238,25 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
 
   // ── launching ──
   /**
-   * One line in a session's room, said once (its `idempotencyKey`): a failed
-   * read or post is said in the log, never the tick's.
+   * One line in a session's room, said once (its `idempotencyKey`), in the room
+   * given or the one the session's read names. A failed read or post is said
+   * in the log (false), never the tick's.
    */
-  const postRoomLine = async (sessionId: string, content: string, idempotencyKey: string) => {
+  const postRoomLine = async (sessionId: string, content: string, idempotencyKey: string, room?: string): Promise<boolean> => {
     try {
-      const s = await deps.mcp.call("synap_get_session", { sessionId, detail: "lean" });
-      if (s.isError) throw new Error(`get_session refused: ${s.text.slice(0, 160)}`);
-      const channelId = findKey(JSON.parse(s.text), "channelId");
+      let channelId: unknown = room;
+      if (!channelId) {
+        const s = await deps.mcp.call("synap_get_session", { sessionId, detail: "lean" });
+        if (s.isError) throw new Error(`get_session refused: ${s.text.slice(0, 160)}`);
+        channelId = findKey(JSON.parse(s.text), "channelId");
+      }
       if (typeof channelId !== "string" || !channelId) throw new Error("the session has no room");
       const p = await deps.mcp.call("synap_post_message", { channelId, kind: "update", content, idempotencyKey });
       if (p.isError) throw new Error(`post refused: ${p.text.slice(0, 160)}`);
+      return true;
     } catch (err) {
       log(`session ${sessionId}: could not say so in its room: ${(err as Error).message}`);
+      return false;
     }
   };
 
@@ -1295,13 +1305,16 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   };
 
   /**
-   * The ONE run timer of a print run (a program run and a `claude -p` run
-   * alike, each spawned as its own process group): after `--run-timeout` the
-   * run log says so and the group gets SIGTERM, SIGKILL {@link RUN_KILL_GRACE_MS}
-   * later, and as long again after that, if `close` has still not fired, the
-   * child's output pipes are destroyed so it fires and the run settles (what
-   * `--once` waits on). `stopped()` is the run's result line once it was
-   * stopped, else undefined. `clear()` is called on `close`.
+   * The ONE run timer and stop ladder of a print run (a program run and a
+   * `claude -p` run alike, each spawned as its own process group). The ladder
+   * signals the group with each signal in turn, {@link RUN_KILL_GRACE_MS}
+   * apart, and as long again after the last, if `close` has still not fired,
+   * destroys the child's output pipes so it fires and the run settles (what
+   * `--once` waits on). After `--run-timeout` the run log says so and the
+   * ladder runs SIGTERM, SIGKILL; `replaced()` (another run took the session
+   * over, `stopFenced`) runs SIGINT, SIGTERM, SIGKILL. `stopped()` is the run's
+   * result line once the timeout stopped it, else undefined. `clear()` is
+   * called on `close`.
    */
   const timeRun = (child: ChildProcess, out: fs.WriteStream, program: string) => {
     let stopped: string | undefined;
@@ -1311,25 +1324,34 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       t.unref();
       escalations.push(t);
     };
+    const ladder = (signals: NodeJS.Signals[]) => {
+      const [now, ...next] = signals;
+      if (!now) {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        return;
+      }
+      signalRun(child, now);
+      later(() => ladder(next), RUN_KILL_GRACE_MS);
+    };
     later(() => {
       stopped = `stopped after ${runTimeoutLabel} (--run-timeout): ${program} did not finish`;
       out.write(`synap-worker: stopped after ${runTimeoutLabel} (--run-timeout)\n`);
-      signalRun(child, "SIGTERM");
-      later(() => {
-        signalRun(child, "SIGKILL");
-        later(() => {
-          child.stdout?.destroy();
-          child.stderr?.destroy();
-        }, RUN_KILL_GRACE_MS);
-      }, RUN_KILL_GRACE_MS);
+      ladder(["SIGTERM", "SIGKILL"]);
     }, runTimeoutMs);
     return {
       stopped: () => stopped,
+      replaced: () => {
+        out.write("synap-worker: another run took this session over: stopped\n");
+        ladder(["SIGINT", "SIGTERM", "SIGKILL"]);
+      },
       clear: () => {
         for (const t of escalations) clearTimeout(t);
       },
     };
   };
+  /** Each live print run's stop for a replacement (`timeRun`'s `replaced`), by session. */
+  const replaceStops = new Map<string, () => void>();
 
   /**
    * A run of a PROGRAM engine (`worker-engine.ts`): the template's argv with
@@ -1400,8 +1422,10 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       out.write(`synap-worker: could not start ${engine.programPath}: ${err.message}\n`);
     });
     const timed = timeRun(child, out, engine.program);
+    replaceStops.set(item.id, timed.replaced);
     child.on("close", (code, signal) => {
       timed.clear();
+      replaceStops.delete(item.id);
       out.end();
       const finish = async () => {
         if (treeDir) {
@@ -1537,7 +1561,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     const on = account ? ` on account ${account.id}` : "";
     // Its own pass at the GitHub broker: revoked when it ends, or when another run replaces it.
     revokePass(item.id);
-    const pass = ghToken && githubRun ? broker?.admit() : undefined;
+    // A dry run starts nothing: it gets no pass.
+    const pass = !opts.dryRun && ghToken && githubRun ? broker?.admit() : undefined;
     if (pass) passes.set(item.id, pass);
     const env = workerEnv(
       process.env,
@@ -1651,8 +1676,10 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       out.write(`synap-worker: could not start ${claudeBin}: ${err.message}\n`);
     });
     const timed = timeRun(child, out, "claude");
+    replaceStops.set(item.id, timed.replaced);
     child.on("close", (code, signal) => {
       timed.clear();
+      replaceStops.delete(item.id);
       out.end();
       const finish = async () => {
         // The run's clean worktrees go; one with unpushed or uncommitted work stays and is named.
@@ -1872,18 +1899,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       save();
     };
     if (!channelId) return keep();
-    try {
-      const p = await deps.mcp.call("synap_post_message", {
-        channelId,
-        kind: "update",
-        content: refusedProtocolLine(protocol, takes),
-        idempotencyKey: `worker-refused:${agent}:${sessionId}`,
-      });
-      if (p.isError) log(`session ${sessionId}: could not say so in its room: ${p.text.slice(0, 160)}`);
-      else keep();
-    } catch (err) {
-      log(`session ${sessionId}: could not say so in its room: ${(err as Error).message}`);
-    }
+    if (await postRoomLine(sessionId, refusedProtocolLine(protocol, takes), `worker-refused:${agent}:${sessionId}`, channelId)) keep();
   };
   /** A recorded run's protocol, for a resume: a design run is `code`, a run from before protocols too. */
   const takesRecorded = (rec: RunRecord) => takes.has(rec.mode === "bg" ? "code" : (rec.protocol ?? "code"));
@@ -1894,9 +1910,9 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   const pollHeaders = () => workerRunHeaders({ running: liveProcesses() }, runnerMode);
   /**
    * The runs the poll's reply says another run replaced (`X-Synap-Fenced`):
-   * each one this process can stop is stopped (a print run: SIGINT to its
-   * process group, SIGTERM then SIGKILL {@link RUN_KILL_GRACE_MS} apart; a
-   * design run: `claude stop`), its GitHub pass revoked at once, and it ends
+   * each one this process can stop is stopped (a print run: its run timer's
+   * ladder, SIGINT, SIGTERM, SIGKILL, then its pipes; a design run: `claude
+   * stop`), its GitHub pass revoked at once, and it ends
    * `superseded` (`supersededEnd`), never resumed. A run of another worker of
    * this agent is left to that worker's poll.
    */
@@ -1904,25 +1920,17 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     const keys = new Set(fencedProcesses(headers?.get(FENCED_HEADER)));
     if (!keys.size) return;
     for (const rec of Object.values(state.runs)) {
-      if (rec.status !== "running" || rec.supersededAt || !rec.process || !keys.has(rec.process)) continue;
-      const child = children.get(rec.sessionId);
+      // The pod names each process as it keys it (host lowercased): compared the same way.
+      if (rec.status !== "running" || rec.supersededAt || !rec.process || !keys.has(processKeyOf(rec.process))) continue;
+      const stopPrint = replaceStops.get(rec.sessionId);
       const bg = rec.mode === "bg" && !!rec.bgId;
-      if (!child && !bg && !orphans.has(rec.sessionId)) continue;
+      if (!stopPrint && !bg && !orphans.has(rec.sessionId)) continue;
       rec.supersededAt = iso();
       revokePass(rec.sessionId);
       save();
       log(`session ${rec.sessionId}: another run took this session over; this run (${rec.process}) is stopped and never resumed`);
-      if (child) {
-        signalRun(child, "SIGINT");
-        const escalate = (sig: NodeJS.Signals, after: number, next?: () => void) => {
-          const t = setTimeout(() => {
-            if (children.get(rec.sessionId) !== child) return;
-            signalRun(child, sig);
-            next?.();
-          }, after);
-          t.unref();
-        };
-        escalate("SIGTERM", RUN_KILL_GRACE_MS, () => escalate("SIGKILL", RUN_KILL_GRACE_MS));
+      if (stopPrint) {
+        stopPrint();
       } else if (bg) {
         rec.finishedAt = iso();
         supersededEnd(rec);
@@ -2260,7 +2268,7 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   const pin = checkEnginePin(os.homedir(), agent, engine);
   if (pin.status === "pinned") say(`recorded what runs for ${agent}: ${engineLine(engine)} (~/.synap/worker/${agent}/engine.json)`);
   if (pin.status === "version") say(`${agent}'s template moved from ${pin.from ?? "built in"} to ${pin.to ?? "built in"}; the same command runs`);
-  // The folders this computer's person trusts (the waker passes them from the pod); absent: --cwd.
+  // The folders this computer's person trusts beside the worker's own (the waker passes them from the pod).
   const trusted = trustedFoldersFrom(process.env[TRUSTED_FOLDERS_ENV]);
   if (trusted.problem) say(trusted.problem);
   const worker = createWorker({ ...opts, engine, trustedFolders: trusted.folders }, { mcp, podUrl: cfg.podUrl, apiKey: cfg.apiKey, selfAgentId });

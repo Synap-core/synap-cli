@@ -9,9 +9,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { McpCallClient } from "../lib/mcp-call.js";
-import { claimRun, type RunClaim } from "./worker-claim.js";
-import { createWorker } from "./worker.js";
+import { McpReplyCappedError, type McpCallClient } from "../lib/mcp-call.js";
+import { claimRun, heldRoomLine, type RunClaim } from "./worker-claim.js";
+import { createWorker, type ExecFn, type WorkerDeps } from "./worker.js";
 import { stateDir } from "./worker-state.js";
 
 const S = "aaaaaaaa-0000-4000-8000-000000000001";
@@ -87,7 +87,7 @@ const longClaude = () => {
   fs.writeFileSync(
     bin,
     `#!/bin/sh
-echo started >> "${out}/runs.log"
+case " $* " in *" --resume "*) echo resumed ;; *) echo started ;; esac >> "${out}/runs.log"
 trap 'echo int >> "${out}/signals"; exit 130' INT
 trap 'echo term >> "${out}/signals"; exit 143' TERM
 echo '{"type":"system","subtype":"init","session_id":"cc-1"}'
@@ -108,19 +108,29 @@ interface Call {
 /** A pod: orient hands S; its reply carries `fenced` once set; the room holds `room`. */
 function pod() {
   const calls: Call[] = [];
-  const state = { fenced: undefined as string | undefined, room: [] as Array<Record<string, unknown>> };
+  const state = {
+    fenced: undefined as string | undefined,
+    room: [] as Array<Record<string, unknown>>,
+    /** The orient reply is cut by the reply cap (its headers still arrive). */
+    capped: false,
+    /** The session declares a design outcome (a `--bg` run). */
+    design: false,
+  };
   const mcp: McpCallClient = {
     async call(tool, args = {}, extras = {}) {
       calls.push({ tool, args, headers: extras.headers ?? {} });
       if (tool === "synap_orient") {
+        const headers = new Headers(state.fenced ? { "X-Synap-Fenced": state.fenced } : {});
+        if (state.capped) throw new McpReplyCappedError("synap_orient", 99_999, 16_000, null, headers);
         return {
           isError: false,
           text: JSON.stringify({ startHere: { handedToYou: { count: 1, items: [{ id: S, goal: "g" }] } } }),
-          headers: new Headers(state.fenced ? { "X-Synap-Fenced": state.fenced } : {}),
+          headers,
         };
       }
       if (tool === "synap_get_session") {
-        return { isError: false, text: JSON.stringify({ session: { id: S, goal: "g", channelId: "room-1" }, outcomes: { status: "ok", outcomes: [] } }) };
+        const outcomes = state.design ? [{ key: "design", kind: "design", label: "Design" }] : [];
+        return { isError: false, text: JSON.stringify({ session: { id: S, goal: "g", channelId: "room-1" }, outcomes: { status: "ok", outcomes } }) };
       }
       if (tool === "synap_get_thread_context") return { isError: false, text: JSON.stringify({ messages: state.room }) };
       return { isError: false, text: "{}" };
@@ -145,7 +155,12 @@ const runToken = (env: string) =>
     );
   });
 
-const mk = (p: ReturnType<typeof pod>, claim: (sessionId: string, proc: string) => Promise<RunClaim>, lines: string[] = []) => {
+const mk = (
+  p: ReturnType<typeof pod>,
+  claim: (sessionId: string, proc: string) => Promise<RunClaim>,
+  lines: string[] = [],
+  extra: Partial<WorkerDeps> = {}
+) => {
   const worker = createWorker(
     { agent: AGENT, cwd: root, claudeBin: longClaude(), protocols: "code,work-folder", workRoot: path.join(root, "work") },
     {
@@ -156,6 +171,7 @@ const mk = (p: ReturnType<typeof pod>, claim: (sessionId: string, proc: string) 
       claim,
       githubToken: { get: async () => "ghs_app" },
       say: (l) => lines.push(l),
+      ...extra,
     }
   );
   workers.push(worker);
@@ -195,7 +211,7 @@ describe("the worker claims a run before it launches it", () => {
     expect(fs.existsSync(path.join(out, "runs.log"))).toBe(false);
     const posts = p.calls.filter((c) => c.tool === "synap_post_message");
     expect(posts).toHaveLength(1);
-    expect(posts[0].args.content).toMatch(/another run already works this session on devbox/);
+    expect(posts[0].args.content).toMatch(/a run on devbox works this session/);
     expect(lines.filter((l) => l.includes("not launched: another run works it"))).toHaveLength(1);
   });
 
@@ -228,15 +244,20 @@ describe("the worker claims a run before it launches it", () => {
 });
 
 describe("a run the poll says was replaced (X-Synap-Fenced)", () => {
-  it("gets SIGINT, loses its GitHub pass at once, ends superseded with only its end reported, and is never resumed", async () => {
+  const lines = () => fs.readFileSync(path.join(out, "runs.log"), "utf8").trim().split("\n");
+
+  it("whatever the host's case (the pod lowercases it): SIGINT, its GitHub pass revoked at once, ends superseded with only its end reported; never resumed; a later FRESH run only once its claim goes through", async () => {
     const p = pod();
-    const w = mk(p, async () => ({ kind: "claimed", epoch: 1 }));
+    let answer: RunClaim = { kind: "claimed", epoch: 1 };
+    const w = mk(p, async () => answer);
     await w.tick();
     await until(() => fs.existsSync(path.join(out, "gh-env")));
     const ghEnv = fs.readFileSync(path.join(out, "gh-env"), "utf8");
     expect((await runToken(ghEnv)).stdout).toBe("ghs_app");
 
-    p.state.fenced = `someone-else:1:1, ${w.state.runs[S].process}`;
+    // The record keeps this computer's host as it is; the header carries it in another case.
+    p.state.fenced = `someone-else:1:1, ${w.state.runs[S].process!.toUpperCase()}`;
+    answer = { kind: "held", heldBy: { process: "other-box:9:1", computer: "devbox" } };
     await w.tick();
     // Revoked by the poll itself, before the run has even ended.
     const refused = await runToken(ghEnv);
@@ -245,21 +266,66 @@ describe("a run the poll says was replaced (X-Synap-Fenced)", () => {
     await w.waitForChildren();
 
     expect(fs.readFileSync(path.join(out, "signals"), "utf8")).toMatch(/^int/);
-    const rec = w.state.runs[S];
-    expect(rec.status).toBe("superseded");
-    expect(rec.result).toMatch(/^replaced/);
+    expect(w.state.runs[S].status).toBe("superseded");
+    expect(w.state.runs[S].result).toMatch(/^replaced/);
     // Its end is reported (state ended), but no Result line and no claimed deliverable: the pod refuses its writes.
     const ends = p.calls.filter((c) => c.headers["X-Synap-Runner-State"] === "ended");
     expect(ends.map((c) => c.tool)).toEqual(["synap_get_session"]);
     expect(p.calls.some((c) => c.tool === "synap_post_message" || c.tool === "synap_update_session")).toBe(false);
 
-    // A follow-up in its room after it ended does not resume it.
+    // A follow-up in its room never resumes its conversation; while another run holds the session nothing starts.
     p.state.fenced = undefined;
     p.state.room = [{ id: "m1", content: "please continue", timestamp: new Date(Date.now() + 60_000).toISOString(), routedTeammateId: "person" }];
     await w.tick();
-    expect(fs.readFileSync(path.join(out, "runs.log"), "utf8").trim().split("\n")).toHaveLength(1);
+    expect(lines()).toEqual(["started"]);
+    expect(w.state.runs[S].status).toBe("superseded");
+
+    // Once the claim goes through, a FRESH run starts (a new conversation, never `--resume` of the replaced one).
+    answer = { kind: "claimed", epoch: 3 };
+    await w.tick();
+    await until(() => lines().length === 2);
+    expect(lines()).toEqual(["started", "started"]);
+    expect(w.state.runs[S].status).toBe("running");
+    w.stop();
+    await w.waitForChildren();
+  }, 30_000);
+
+  it("the --once heartbeat reads it too, even from a reply the reply cap cut", async () => {
+    const p = pod();
+    const w = mk(p, async () => ({ kind: "claimed", epoch: 1 }));
+    await w.tick();
+    await until(() => fs.existsSync(path.join(out, "gh-env")));
+    p.state.fenced = w.state.runs[S].process!;
+    p.state.capped = true;
+    await w.heartbeat();
+    await w.waitForChildren();
+    expect(fs.readFileSync(path.join(out, "signals"), "utf8")).toMatch(/^int/);
     expect(w.state.runs[S].status).toBe("superseded");
   }, 20_000);
+
+  it("a design (--bg) run is stopped with `claude stop` and ends superseded, its end reported", async () => {
+    const p = pod();
+    p.state.design = true;
+    const calls: string[][] = [];
+    const exec: ExecFn = async (_bin, args) => {
+      calls.push(args);
+      if (args[0] === "--bg") return { code: 0, stdout: "backgrounded · abcdef12\n", stderr: "" };
+      if (args[0] === "agents") return { code: 0, stdout: JSON.stringify([{ id: "abcdef12", state: "working" }]), stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    let answer: RunClaim = { kind: "claimed", epoch: 1 };
+    const w = mk(p, async () => answer, [], { exec });
+    await w.tick();
+    expect(w.state.runs[S]).toMatchObject({ status: "running", mode: "bg", bgId: "abcdef12" });
+    p.state.fenced = w.state.runs[S].process!;
+    answer = { kind: "held", heldBy: { process: "other-box:9:1", computer: "devbox" } };
+    await w.tick();
+    expect(calls).toContainEqual(["stop", "abcdef12"]);
+    expect(w.state.runs[S].status).toBe("superseded");
+    expect(p.calls.filter((c) => c.headers["X-Synap-Runner-State"] === "ended").map((c) => c.tool)).toEqual(["synap_get_session"]);
+    expect(p.calls.some((c) => c.tool === "synap_post_message" && String(c.args.content).startsWith("Result"))).toBe(false);
+    expect(calls.filter((a) => a[0] === "--bg")).toHaveLength(1);
+  });
 
   it("a fenced key that names no run of this worker changes nothing", async () => {
     const p = pod();
@@ -274,4 +340,13 @@ describe("a run the poll says was replaced (X-Synap-Fenced)", () => {
     w.stop();
     await w.waitForChildren();
   }, 20_000);
+});
+
+describe("heldRoomLine", () => {
+  it("names the holder's computer, never a raw time; this computer's own run reads as still finishing", () => {
+    const other = heldRoomLine("MacBook-Pro.local", { process: "devbox:9:1", computer: "devbox", since: "2026-12-11T10:00:00.000Z" });
+    expect(other).toBe("Not started on MacBook-Pro.local: a run on devbox works this session. It starts here only once that run has ended.");
+    expect(other).not.toMatch(/\d{4}-\d{2}-\d{2}T/);
+    expect(heldRoomLine("MacBook-Pro.local", { process: "macbook-pro.local:42:1", computer: "MacBook Pro" })).toMatch(/previous run on MacBook-Pro\.local is still finishing/);
+  });
 });

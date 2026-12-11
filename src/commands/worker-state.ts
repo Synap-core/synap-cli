@@ -9,6 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { writeSecretFile } from "../lib/atomic-file.js";
+import { processAlive, sameProcess } from "../lib/process-group.js";
 import type { PendingSettle } from "./worker-run-report.js";
 import { REWAKE_MS } from "./worker-timeouts.js";
 
@@ -42,7 +43,8 @@ export function parseProtocols(list: string | undefined): ReadonlySet<WorkerProt
 /**
  * `limited`: cut off by a usage limit, waiting to be resumed on another account.
  * `superseded`: another run took its session over (the poll named it in
- * `X-Synap-Fenced`): stopped, and never resumed or relaunched.
+ * `X-Synap-Fenced`): stopped, its conversation never resumed; a later fresh
+ * run starts only if its own claim goes through (`pickNew`).
  */
 export type RunStatus = "running" | "done" | "failed" | "limited" | "superseded";
 
@@ -177,6 +179,43 @@ export function loadState(agent: string): WorkerState {
 export function refusedSessionIds(agent: string, takes: ReadonlySet<WorkerProtocol>, now: number = Date.now()): Set<string> {
   const refused = loadState(agent).refused ?? {};
   return new Set(Object.keys(refused).filter((id) => !takes.has(refused[id].protocol) && refusalStands(refused[id], now)));
+}
+
+/**
+ * The runs working on this computer now, across every agent's worker
+ * (`~/.synap/worker/<agent>/state.json`): a run recorded `running` whose
+ * worker is still that live process (`sameProcess`; a record from before
+ * workers were recorded: its own pid alive). What restarting synap's services
+ * would stop, so an update waits for it to be empty. A state file that cannot
+ * be read is named in `unreadable`: not "no work".
+ */
+export function liveRunsHere(home: string = os.homedir()): { runs: string[]; unreadable: string[] } {
+  const root = path.join(home, ".synap", "worker");
+  const out = { runs: [] as string[], unreadable: [] as string[] };
+  let agents: string[];
+  try {
+    agents = fs.readdirSync(root);
+  } catch {
+    // No worker ever ran here.
+    return out;
+  }
+  for (const agent of agents) {
+    const file = path.join(root, agent, "state.json");
+    if (!fs.existsSync(file)) continue;
+    let state: WorkerState;
+    try {
+      state = JSON.parse(fs.readFileSync(file, "utf8")) as WorkerState;
+    } catch {
+      out.unreadable.push(agent);
+      continue;
+    }
+    for (const r of Object.values(state.runs ?? {})) {
+      if (r.status !== "running") continue;
+      const live = r.worker ? sameProcess(r.worker.pid, r.worker.startedAt) : processAlive(r.pid);
+      if (live) out.runs.push(`${agent}/${r.sessionId}`);
+    }
+  }
+  return out;
 }
 
 export function saveState(agent: string, state: WorkerState): void {
