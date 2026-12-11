@@ -136,8 +136,8 @@ export async function runnerPass(podUrl: string, computerKey: string, ctx: () =>
           const job = await deps.hub.lease();
           if (!job) return { ran: false, reason: "no job for this computer was waiting: the worker on this computer may have taken it" };
           const finish = await runJob(job, deps);
-          // An agent_add is never the tool asked for (this pass's lease names no such kind anyway).
-          if (job.kind === "agent_add" || !match(job)) continue;
+          // An agent_add or a cli_update is never the tool asked for (this pass's lease names no such kind anyway).
+          if (job.kind === "agent_add" || job.kind === "cli_update" || !match(job)) continue;
           if (!finish) return { ran: false, reason: "the pod took the job back before it finished (the lease was lost)" };
           return { ran: true, finish, message: last };
         }
