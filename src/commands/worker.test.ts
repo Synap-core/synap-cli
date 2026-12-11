@@ -562,6 +562,26 @@ describe("sessionProtocol: which protocol a handed session gets", () => {
     }
   });
 
+  it("the pod's declared work wins, for code and work-folder, over what inference would say", () => {
+    const seen: string[] = [];
+    // A code-declared playbook run with no code deliverable and no repo: inference says work-folder.
+    expect(sessionProtocol(read({ ...produceContent, work: "code" }), (s) => seen.push(s))).toBe("code");
+    // A work-folder-declared session with no playbook: inference says code.
+    expect(sessionProtocol(read({ playbookId: null, work: "work-folder" }), (s) => seen.push(s))).toBe("work-folder");
+    // Declared work-folder beats a repo param and a code deliverable.
+    const codey = { ...produceContent, work: "work-folder", metadata: { params: { repo: "r" } }, expectedOutputs: [{ kind: "pull_request", label: "x" }] };
+    expect(sessionProtocol(read(codey), (s) => seen.push(s))).toBe("work-folder");
+    expect(seen).toEqual(["declared", "declared", "declared"]);
+  });
+
+  it("an absent or unknown work falls back to inference, and says so", () => {
+    const seen: string[] = [];
+    expect(sessionProtocol(read(produceContent), (s) => seen.push(s))).toBe("work-folder");
+    expect(sessionProtocol(read({ playbookId: null }), (s) => seen.push(s))).toBe("code");
+    expect(sessionProtocol(read({ ...produceContent, work: "playbook" }), (s) => seen.push(s))).toBe("work-folder");
+    expect(seen).toEqual(["inferred", "inferred", "inferred"]);
+  });
+
   it("the goal and the instruction are never read for it", () => {
     const codey = { ...produceContent, goal: "open a pull request on the repo", metadata: { prompt: "git worktree, branch, PR" } };
     expect(sessionProtocol(read(codey))).toBe("work-folder");
