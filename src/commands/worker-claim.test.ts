@@ -30,8 +30,10 @@ describe("claimRun: the pod's claim door", () => {
     claimRun({ podUrl: "https://pod.example/", apiKey: "agent-key", sessionId: S, process: "box:1:2", mode: "once", fetchImpl });
 
   it("200 claims, with the launch's process in the body, on the agent's key and the worker's stamp", async () => {
-    const { seen, fetchImpl } = answer(200, { epoch: 3 });
-    expect(await claim(fetchImpl)).toEqual({ kind: "claimed", epoch: 3 });
+    const { seen, fetchImpl } = answer(200, { epoch: 3, claimedAt: "2026-12-11T10:00:00.000Z" });
+    expect(await claim(fetchImpl)).toEqual({ kind: "claimed", epoch: 3, claimedAt: "2026-12-11T10:00:00.000Z" });
+    // An older pod's 200 carries no claimedAt (nor one that is not a time).
+    expect(await claim(answer(200, { epoch: 3, claimedAt: "soon" }).fetchImpl)).toEqual({ kind: "claimed", epoch: 3 });
     expect(seen[0].url).toBe(`https://pod.example/api/hub/focus-sessions/${S}/run-claim`);
     expect(seen[0].init.method).toBe("POST");
     expect(JSON.parse(String(seen[0].init.body))).toEqual({ process: "box:1:2" });
@@ -367,6 +369,21 @@ describe("a run the poll says was replaced (X-Synap-Fenced)", () => {
       expect(lines()).toEqual(["started"]);
     }
   }, 40_000);
+
+  it("an older pod: S missing from a LATER reply (a list cut at its cap hides it) is not a hand-away", async () => {
+    const p = pod();
+    await onceReplaced(p, { listed: { id: S, goal: "g" } });
+    p.state.item = null;
+    p.state.lowerBound = true;
+    const hidden = nextWorker(p);
+    await hidden.w.tick();
+    p.state.item = { id: S, goal: "g" };
+    p.state.lowerBound = false;
+    const shown = nextWorker(p);
+    await shown.w.tick();
+    expect(hidden.c.asked + shown.c.asked).toBe(0);
+    expect(lines()).toEqual(["started"]);
+  }, 30_000);
 
   it("handedAt (pod clock) after the replaced run's claim (pod clock) is a hand-back, even when the laptop heard of its replacement only after it (asleep through X -> Y -> X); before the claim it is not", async () => {
     const p = pod();
