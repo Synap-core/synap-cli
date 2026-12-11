@@ -133,6 +133,9 @@ describe("the waker hands the computer's trusted folders to the worker it starts
     const env = workerEnvFromWaker({ PATH: "/bin", [TRUSTED_FOLDERS_ENV]: '["/stale"]' }, false, ["/srv/code", "~/work"]);
     expect(JSON.parse(env[TRUSTED_FOLDERS_ENV]!)).toEqual(["/srv/code", "~/work"]);
     expect(workerEnvFromWaker({ PATH: "/bin", [TRUSTED_FOLDERS_ENV]: '["/stale"]' }, false)[TRUSTED_FOLDERS_ENV]).toBeUndefined();
+    // null = not set on the pod (the worker trusts its --cwd); [] = the person trusts nothing.
+    expect(workerEnvFromWaker({ PATH: "/bin" }, false, null)[TRUSTED_FOLDERS_ENV]).toBeUndefined();
+    expect(workerEnvFromWaker({ PATH: "/bin" }, false, [])[TRUSTED_FOLDERS_ENV]).toBe("[]");
   });
 
   it("the poll's computer.trustedFolders reach startWorker", async () => {

@@ -69,8 +69,8 @@ export interface WakeList {
     name: string | null;
     /** The person's "Update automatically" switch for this computer (absent: off). */
     autoUpdate?: boolean;
-    /** The folders whose project settings a run may load (absent: the worker's `--cwd`). */
-    trustedFolders?: string[];
+    /** The folders whose project settings a run may load (null or absent: not set, the worker's `--cwd`). */
+    trustedFolders?: string[] | null;
   };
   wakesAgents: boolean;
   leaseMs: number;
@@ -189,7 +189,7 @@ export interface WakerDeps {
    * Starts `synap worker --agent <name> --once`, with the computer's trusted
    * folders when the pod said them; `done` resolves when it exits, `stop` asks it to end.
    */
-  startWorker: (name: string, run?: { trustedFolders?: string[] }) => { done: Promise<number | null>; stop?: () => void };
+  startWorker: (name: string, run?: { trustedFolders?: string[] | null }) => { done: Promise<number | null>; stop?: () => void };
   fetchImpl?: typeof fetch;
   saved?: () => Map<string, string>;
   /** The sessions a saved agent's worker refused by protocol (its state file); THROWS when that cannot be read. */
@@ -368,7 +368,7 @@ export function workerLogName(name: string): string {
 export function spawnWorker(
   name: string,
   extraArgs: string[] = [],
-  ctx: { nodePath?: string; synapPath?: string; home?: string; wakerHosts?: boolean; trustedFolders?: string[] } = {}
+  ctx: { nodePath?: string; synapPath?: string; home?: string; wakerHosts?: boolean; trustedFolders?: string[] | null } = {}
 ): { child: ChildProcess; done: Promise<number | null>; stop: () => void } {
   const home = ctx.home ?? os.homedir();
   const logDir = path.join(home, ".synap", "waker");
@@ -390,7 +390,7 @@ export function spawnWorker(
  * The environment of a worker the waker starts: the mark that the waker hosts, only when it does, and the
  * computer's trusted folders, only when the pod said them (never one inherited from the waker's own environment).
  */
-export function workerEnvFromWaker(env: NodeJS.ProcessEnv, wakerHosts: boolean, trustedFolders?: string[]): NodeJS.ProcessEnv {
+export function workerEnvFromWaker(env: NodeJS.ProcessEnv, wakerHosts: boolean, trustedFolders?: string[] | null): NodeJS.ProcessEnv {
   const out = { ...env };
   delete out[WAKER_HOSTS_ENV];
   delete out[TRUSTED_FOLDERS_ENV];
