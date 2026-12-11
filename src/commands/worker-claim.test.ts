@@ -91,7 +91,7 @@ case " $* " in *" --resume "*) echo resumed ;; *) echo started ;; esac >> "${out
 trap 'echo int >> "${out}/signals"; exit 130' INT
 trap 'echo term >> "${out}/signals"; exit 143' TERM
 echo '{"type":"system","subtype":"init","session_id":"cc-1"}'
-printf '%s|%s' "$SYNAP_GH_SOCK" "$SYNAP_GH_RUN" > "${out}/gh-env"
+printf '%s|%s' "$SYNAP_GH_SOCK" "$SYNAP_GH_RUN" > "${out}/gh-env.tmp" && mv "${out}/gh-env.tmp" "${out}/gh-env"
 i=0; while [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done
 `,
     { mode: 0o755 }
