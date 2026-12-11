@@ -2013,6 +2013,10 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     const gone = Object.keys(state.refused ?? {}).filter((id) => !handed.has(id));
     for (const id of gone) delete state.refused![id];
     if (gone.length) save();
+    // A replaced session no longer handed to this agent: noted, so its coming back is a hand-back (step 2b).
+    const left = Object.values(state.runs).filter((r) => r.status === "superseded" && !r.leftAt && !handed.has(r.sessionId));
+    for (const r of left) r.leftAt = iso();
+    if (left.length) save();
 
     // 1. Runs a usage limit cut off: resumed first, on an account with room.
     for (const rec of Object.values(state.runs)) {
@@ -2059,14 +2063,16 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     // 2b. Sessions whose run here was replaced (`superseded`): the session is the run's that took
     //     over (a room message is ITS to answer: it resumes with its context, and may have finished the
     //     work). This worker starts a FRESH run (never its old conversation) only when the session is
-    //     handed back to this agent after it last looked (a resume item quiet since then). Otherwise no
-    //     claim, and the room hears once why nothing starts here.
+    //     handed back to this agent: handed to it again after a tick it was not (`leftAt`), or gone stale
+    //     after it last looked (a `resume` item quiet since then). Otherwise no claim, and the room hears
+    //     once why nothing starts here. A session handed to this agent all along is never "back".
     for (const item of items) {
       if (free() <= 0) break;
       const rec = state.runs[item.id];
       if (rec?.status !== "superseded") continue;
       const since = rec.signalSince ?? rec.supersededAt ?? rec.finishedAt ?? rec.startedAt;
-      const handedBack = item.resume === true && !!item.quietSince && Date.parse(item.quietSince) > Date.parse(since);
+      const wentStale = item.resume === true && !!item.quietSince && Date.parse(item.quietSince) > Date.parse(since);
+      const handedBack = !!rec.leftAt || wentStale;
       if (!handedBack) {
         if (!rec.supersededSaid) {
           rec.supersededSaid = true;
@@ -2084,12 +2090,13 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       if (shape === undefined) continue;
       const account = await pick(shape.design);
       if (account === null) continue;
-      // The hand-back it acted on: a claim another run holds now waits for a newer one.
-      const signal = item.quietSince!;
       heldNow.delete(item.id);
       const started = await launch(item, { kind: "fresh" }, shape.design, shape.protocol, account);
+      // Another run holds it: this hand-back is used up; only a newer one (another absence, a later stale) tries again.
       if (!started && heldNow.has(item.id) && state.runs[item.id]?.status === "superseded") {
-        state.runs[item.id].signalSince = signal;
+        const r = state.runs[item.id];
+        delete r.leftAt;
+        r.signalSince = iso();
         save();
       }
       if (started) launched++;

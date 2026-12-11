@@ -807,7 +807,14 @@ export function liveCliUpdate(
       // The restart stops every run on this computer: the update waits for them to end (lead decision, plan d8d386c6 §2),
       // looking every 30 s (and whether it was asked to stop), at most 30 min.
       const liveRuns = o.liveRuns ?? liveRunsOnThisComputer;
-      const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+      // A stop ends the wait at once, not at the next look.
+      const sleep =
+        o.sleep ??
+        ((ms: number) =>
+          new Promise<void>((r) => {
+            const t = setTimeout(r, ms);
+            run.signal?.addEventListener("abort", () => (clearTimeout(t), r()), { once: true });
+          }));
       for (let waited = 0; ; waited += UPDATE_WAIT_POLL_MS) {
         if (run.signal?.aborted) return { code: 1, warnings };
         const live = liveRuns();

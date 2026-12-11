@@ -116,7 +116,7 @@ function pod() {
     /** The session declares a design outcome (a `--bg` run). */
     design: false,
     /** What orient hands this agent (a hand-back is `{resume: true, quietSince}`). */
-    item: { id: S, goal: "g" } as Record<string, unknown>,
+    item: { id: S, goal: "g" } as Record<string, unknown> | null,
   };
   const mcp: McpCallClient = {
     async call(tool, args = {}, extras = {}) {
@@ -126,7 +126,7 @@ function pod() {
         if (state.capped) throw new McpReplyCappedError("synap_orient", 99_999, 16_000, null, headers);
         return {
           isError: false,
-          text: JSON.stringify({ startHere: { handedToYou: { count: 1, items: [state.item] } } }),
+          text: JSON.stringify({ startHere: { handedToYou: { count: state.item ? 1 : 0, items: state.item ? [state.item] : [] } } }),
           headers,
         };
       }
@@ -274,11 +274,10 @@ describe("a run the poll says was replaced (X-Synap-Fenced)", () => {
     expect(p.calls.some((c) => c.tool === "synap_post_message" || c.tool === "synap_update_session")).toBe(false);
   }, 20_000);
 
-  it("a replaced session is the replacing run's: no claim, no run on its finishing or on a room message (the room told once); only a hand-back starts a FRESH run, a held one used up", async () => {
-    const p = pod();
-    let answer: RunClaim = { kind: "claimed", epoch: 1 };
-    let asked = 0;
-    const w = mk(p, async () => (asked++, answer));
+  /** A worker whose run on S was replaced (superseded, its end settled), and its claim answers. */
+  const replaced = async (p: ReturnType<typeof pod>) => {
+    const c = { answer: { kind: "claimed", epoch: 1 } as RunClaim, asked: 0 };
+    const w = mk(p, async () => (c.asked++, c.answer));
     await w.tick();
     await until(() => fs.existsSync(path.join(out, "gh-env")));
     p.state.fenced = w.state.runs[S].process!;
@@ -286,34 +285,56 @@ describe("a run the poll says was replaced (X-Synap-Fenced)", () => {
     await w.waitForChildren();
     expect(w.state.runs[S].status).toBe("superseded");
     p.state.fenced = undefined;
+    return { w, c };
+  };
 
-    // The run that took over ended elsewhere, the session stays handed, and the person writes in the room:
-    // that message is the other run's to answer. Nothing here: no claim, no run.
-    const claims = asked;
-    const t0 = Date.now();
-    p.state.room = [{ id: "m1", content: "please continue", timestamp: new Date(t0 + 60_000).toISOString(), routedTeammateId: "person" }];
+  it("a replaced session handed to this agent all along is the replacing run's: no claim, no run on its finishing or on a room message (the room told once)", async () => {
+    const p = pod();
+    const { w, c } = await replaced(p);
+    const claims = c.asked;
+    p.state.room = [{ id: "m1", content: "please continue", timestamp: new Date(Date.now() + 60_000).toISOString(), routedTeammateId: "person" }];
     await w.tick();
     await w.tick();
-    expect(asked).toBe(claims);
+    expect(c.asked).toBe(claims);
     expect(lines()).toEqual(["started"]);
-    const told = p.calls.filter((c) => c.tool === "synap_post_message" && c.args.content === SUPERSEDED_ROOM_LINE);
-    expect(told).toHaveLength(1);
+    expect(p.calls.filter((c) => c.tool === "synap_post_message" && c.args.content === SUPERSEDED_ROOM_LINE)).toHaveLength(1);
+  }, 30_000);
 
-    // Handed back to this agent: one claim; another run holds it: nothing starts, and that hand-back is used up.
-    answer = { kind: "held", heldBy: { process: "other-box:9:1", computer: "devbox" } };
-    p.state.item = { id: S, goal: "g", resume: true, quietSince: new Date(t0 + 120_000).toISOString() };
+  it("handed away then back (a plain item gone one tick, then present): a FRESH run, gated by the claim; a hand-back the claim refused is used up", async () => {
+    const p = pod();
+    const { w, c } = await replaced(p);
+    const claims = c.asked;
+    // Handed to another agent: gone from this agent's list for a tick.
+    p.state.item = null;
+    await w.tick();
+    expect(w.state.runs[S].leftAt).toBeDefined();
+    // Handed back while another run still holds it: one claim, nothing starts, and that hand-back is used up.
+    p.state.item = { id: S, goal: "g" };
+    c.answer = { kind: "held", heldBy: { process: "other-box:9:1", computer: "devbox" } };
     await w.tick();
     await w.tick();
-    expect(asked).toBe(claims + 1);
+    expect(c.asked).toBe(claims + 1);
     expect(lines()).toEqual(["started"]);
-
-    // Handed back again, the session free: a FRESH run (a new conversation, never `--resume` of the replaced one).
-    answer = { kind: "claimed", epoch: 3 };
-    p.state.item = { id: S, goal: "g", resume: true, quietSince: new Date(t0 + 180_000).toISOString() };
+    // Away and back again, the session free: a FRESH run (a new conversation, never `--resume`).
+    p.state.item = null;
+    await w.tick();
+    p.state.item = { id: S, goal: "g" };
+    c.answer = { kind: "claimed", epoch: 3 };
     await w.tick();
     await until(() => lines().length === 2);
     expect(lines()).toEqual(["started", "started"]);
     expect(w.state.runs[S].status).toBe("running");
+    w.stop();
+    await w.waitForChildren();
+  }, 30_000);
+
+  it("gone stale after it last looked (a `resume` item quiet since then) is a hand-back too", async () => {
+    const p = pod();
+    const { w } = await replaced(p);
+    p.state.item = { id: S, goal: "g", resume: true, quietSince: new Date(Date.now() + 60_000).toISOString() };
+    await w.tick();
+    await until(() => lines().length === 2);
+    expect(lines()).toEqual(["started", "started"]);
     w.stop();
     await w.waitForChildren();
   }, 30_000);

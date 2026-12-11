@@ -94,8 +94,10 @@ export interface RunRecord {
   resumedQuietSince?: string;
   /** When the worker's poll said another run replaced this one (`X-Synap-Fenced`): it is being stopped. */
   supersededAt?: string;
-  /** A superseded run: the newest hand-back (its `quietSince`) a fresh run was already tried for. */
+  /** A superseded run: when a hand-back was last used up (a claim another run held); a stale hand-back must be newer. */
   signalSince?: string;
+  /** A superseded run: when a tick first saw its session no longer handed to this agent; handed again, it is a hand-back. */
+  leftAt?: string;
   /** A superseded run: its room was told once why it does not start again here. */
   supersededSaid?: boolean;
   /** The latest launch's end, not yet recorded on the pod (`settle`): retried each tick until it lands. */
