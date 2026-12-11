@@ -102,7 +102,8 @@ describe("a capped reply is a named error, never data", () => {
 
   it("a reply within the cap, and a tool error, come back as they are", async () => {
     const { mcp } = fakePod((tool) => (tool === "small" ? '{"truncated":false}' : "x"));
-    expect(await mcp.call("small", {})).toEqual({ isError: false, text: '{"truncated":false}' });
+    // The reply's headers ride along (`headers`); the result itself is as the pod sent it.
+    expect(await mcp.call("small", {})).toMatchObject({ isError: false, text: '{"truncated":false}' });
   });
 });
 

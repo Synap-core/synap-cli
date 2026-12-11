@@ -23,6 +23,7 @@ import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { log, banner } from "../utils/logger.js";
+import { writeSecretFile } from "../lib/atomic-file.js";
 import type { RunCommand } from "./waker.js";
 import type { ServiceDeps } from "./worker-service.js";
 
@@ -207,7 +208,7 @@ export async function runAutoUpdate(d: {
   }
   if (now - last < AUTO_UPDATE_EVERY_MS) return "not-due";
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  fs.writeFileSync(file, JSON.stringify({ at: now }), { mode: 0o600 });
+  writeSecretFile(file, JSON.stringify({ at: now }));
   d.say("updating synap on its own (\"Update automatically\" is on for this computer)");
   const code = await d.update();
   if (code !== 0) d.say(`the automatic update did not finish (exit ${code}); it is tried again in an hour, or run \`synap update\``);

@@ -129,7 +129,7 @@ export function writeGithubHelpers(binDir: string, o: { realGh?: string; nodeBin
     `#!${node}
 const net = require("node:net");
 const c = net.connect(process.env.SYNAP_GH_SOCK || "");
-c.write((process.env.SYNAP_GH_RUN || "") + "\n");
+c.write((process.env.SYNAP_GH_RUN || "") + "\\n");
 let buf = "";
 c.on("data", (d) => (buf += d));
 c.on("error", (e) => { console.error("synap-gh-token: " + e.message); process.exit(1); });
