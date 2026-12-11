@@ -1,8 +1,5 @@
 import { describe, it, expect } from "vitest";
-import {
-  parseHomeMap,
-  applyHomeMapToPath,
-} from "../src/commands/import.js";
+import { parseHomeMap, homeForPath } from "../src/commands/import.js";
 
 describe("parseHomeMap", () => {
   it("parses comma-separated pathSubstring=workspace pairs", () => {
@@ -27,39 +24,29 @@ describe("parseHomeMap", () => {
   });
 });
 
-describe("applyHomeMapToPath", () => {
+describe("homeForPath", () => {
+  // Paths are never rewritten any more: a match gives the file its own space
+  // (the import item's workspaceId), see test/import-item-homes.test.ts.
   const map = [
-    { pathSubstring: "Projects", workspaceName: "Builder" },
-    { pathSubstring: "Posts", workspaceName: "Content OS" },
+    { pathSubstring: "Projects", workspaceId: "ws-builder", workspaceName: "Builder" },
+    { pathSubstring: "Posts", workspaceId: "ws-content", workspaceName: "Content OS" },
   ];
 
-  it("prefixes matched paths with workspace name (case-insensitive substring)", () => {
-    expect(applyHomeMapToPath("5. Projects/foo.md", map)).toBe(
-      "Builder/5. Projects/foo.md"
-    );
-    expect(applyHomeMapToPath("posts/draft.md", map)).toBe(
-      "Content OS/posts/draft.md"
-    );
+  it("matches a path containing the substring (case-insensitive)", () => {
+    expect(homeForPath("5. Projects/foo.md", map)?.workspaceId).toBe("ws-builder");
+    expect(homeForPath("posts/draft.md", map)?.workspaceId).toBe("ws-content");
   });
 
-  it("does not double-prefix when path already starts with workspace name", () => {
-    expect(applyHomeMapToPath("Builder/5. Projects/foo.md", map)).toBe(
-      "Builder/5. Projects/foo.md"
-    );
-  });
-
-  it("leaves unmatched paths unchanged", () => {
-    expect(applyHomeMapToPath("misc/note.md", map)).toBe("misc/note.md");
+  it("leaves unmatched paths without a home", () => {
+    expect(homeForPath("misc/note.md", map)).toBeUndefined();
   });
 
   it("uses first matching pair", () => {
     const overlapping = [
-      { pathSubstring: "Project", workspaceName: "Short" },
-      { pathSubstring: "Projects", workspaceName: "Builder" },
+      { pathSubstring: "Project", workspaceId: "ws-short", workspaceName: "Short" },
+      { pathSubstring: "Projects", workspaceId: "ws-builder", workspaceName: "Builder" },
     ];
     // "Projects" contains "Project" — first match wins.
-    expect(applyHomeMapToPath("Projects/x.md", overlapping)).toBe(
-      "Short/Projects/x.md"
-    );
+    expect(homeForPath("Projects/x.md", overlapping)?.workspaceId).toBe("ws-short");
   });
 });

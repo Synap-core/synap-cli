@@ -1812,7 +1812,7 @@
           {
             "flags": "--workspace <id|name>",
             "long": "--workspace",
-            "description": "Override AI workspace routing",
+            "description": "Import into this space (a folder or batch import never falls back to the saved default space; a single file or URL still does)",
             "takesValue": "required"
           },
           {
@@ -1824,7 +1824,7 @@
           {
             "flags": "--home-map <pairs>",
             "long": "--home-map",
-            "description": "Multi-home path map: pathSubstring=workspaceNameOrId pairs (e.g. \"Projects=Builder,Posts=Content OS\"). Matched batch paths are rewritten with the workspace name as the first segment so placement heuristics pin the right home. No product defaults.",
+            "description": "Multi-home map: pathSubstring=workspaceNameOrId pairs (e.g. \"Projects=Builder,Posts=Content OS\"). Each matching batch file is sent with that space as its own workspace (checked against your key's grant). No product defaults.",
             "takesValue": "required"
           },
           {

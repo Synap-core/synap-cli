@@ -35,17 +35,19 @@
  * Directory walks cap at DIR_FILE_CAP (sync analyze max); truncate is warned,
  * never silent. After expansion, batch-eligible text is also capped at
  * GLOBAL_BATCH_CAP (same ceiling) across all inputs — not only per-directory.
- * Workspace/project from --workspace / --project (or cfg);
- * session from --session (active session id).
+ * Workspace: --workspace. The batch and corpus doors never fall back to the
+ * saved default space (an import names a space only when the person chose
+ * one for it); the per-file capture door still does (it has no per-item
+ * routing). Project from --project (or cfg); session from --session.
  *
- * Optional --home-map rewrites batch item paths so the backend path heuristic
- * (workspace **name** as a path segment) pins multi-home destinations. Example:
+ * Optional --home-map gives each matching batch item its own space (the
+ * import item's `workspaceId`, which the pod checks against the key's grant).
+ * Example:
  *   --home-map "Projects=Builder,Posts=Content OS"
- * rewrites `5. Projects/foo.md` → `Builder/5. Projects/foo.md`. No product
- * defaults — user-supplied pairs only. It applies to the corpus door too: the
- * background job forwards `items` verbatim into the SAME
- * `ImportOrchestrator.analyzeLarge` the sync door reaches, so the path
- * heuristic is identical on both.
+ * sends `5. Projects/foo.md` with Builder's id. No product defaults —
+ * user-supplied pairs only. It applies to the corpus door too (the job
+ * forwards `items` verbatim). An item with no space, from a key limited to
+ * spaces, is refused by the pod by its path: printed as "needs a home".
  *
  * No Company OS coupling — pure personal intake doors.
  */
@@ -63,6 +65,7 @@ import {
   hubPost,
   resolveActiveSessionId,
   type HubConfig,
+  HubError,
   renderHubError,
 } from "../lib/hub-client.js";
 import { unwrapList } from "../lib/unwrapList.js";
@@ -249,6 +252,8 @@ type BatchTextItem = {
   path: string;
   content: string;
   label: string;
+  /** The space --home-map gives this item (sent as the item's own workspaceId). */
+  workspaceId?: string;
 };
 
 /** Wire shape from POST /import/analyze (Wave 1 REST → ImportOrchestrator). */
@@ -525,11 +530,15 @@ function toBatchTextItem(item: ImportItem & { kind: "file" }): BatchTextItem {
 // Structure/execute wire shapes + the degraded/execute interpreters are shared
 // with `synap capture` in lib/capture-structure.ts (ONE mirror, no drift).
 
-// ─── --home-map (client prepass for multi-home path heuristic) ────────────────
+// ─── --home-map (a space per item) ────────────────────────────────────────────
 
 type HomeMapPair = { pathSubstring: string; workspace: string };
-/** Resolved map: path substring → workspace **name** (for path prefix rewrite). */
-type ResolvedHomeMapEntry = { pathSubstring: string; workspaceName: string };
+/** Resolved map: path substring → the workspace's id (and name, for messages). */
+type ResolvedHomeMapEntry = {
+  pathSubstring: string;
+  workspaceId: string;
+  workspaceName: string;
+};
 
 /**
  * Parse `--home-map "Projects=Builder,Posts=Content OS"` into pairs.
@@ -567,83 +576,102 @@ export function parseHomeMap(raw: string): HomeMapPair[] {
 }
 
 /**
- * Resolve home-map values to workspace **names** (id → name when UUID given).
- * Backend path heuristic matches segment equality against workspace names.
+ * Resolve home-map values (names or ids) to the person's workspaces. Pure:
+ * `workspaces` is the `/workspaces` list. Throws naming what is available.
  */
-async function resolveHomeMap(
+export function resolveHomeMapPairs(
   pairs: HomeMapPair[],
-  cfg: HubConfig
-): Promise<ResolvedHomeMapEntry[]> {
-  const res = (await hubGet("/workspaces", {}, cfg)) as Record<string, unknown>;
-  const list = unwrapList<Record<string, unknown>>(res, ["workspaces"]);
-  const names = list.map((w) => String(w.name ?? w.id)).join(", ");
-
+  workspaces: Array<Record<string, unknown>>
+): ResolvedHomeMapEntry[] {
+  const names = workspaces.map((w) => String(w.name ?? w.id)).join(", ");
   return pairs.map(({ pathSubstring, workspace }) => {
-    if (UUID_RE.test(workspace)) {
-      const match = list.find((w) => String(w.id) === workspace);
-      if (!match) {
-        throw new Error(
-          `Home-map workspace id '${workspace}' not found.${names ? ` Available: ${names}` : ""}`
+    const match = UUID_RE.test(workspace)
+      ? workspaces.find((w) => String(w.id) === workspace)
+      : workspaces.find(
+          (w) => String(w.name ?? "").toLowerCase() === workspace.toLowerCase()
         );
-      }
-      const workspaceName = String(match.name ?? "").trim();
-      if (!workspaceName) {
-        throw new Error(`Home-map workspace '${workspace}' has no name — cannot rewrite paths.`);
-      }
-      return { pathSubstring, workspaceName };
-    }
-    const match = list.find(
-      (w) => String(w.name ?? "").toLowerCase() === workspace.toLowerCase()
-    );
     if (!match) {
       throw new Error(
         `Home-map workspace '${workspace}' not found.${names ? ` Available: ${names}` : ""}`
       );
     }
-    return { pathSubstring, workspaceName: String(match.name) };
+    return {
+      pathSubstring,
+      workspaceId: String(match.id),
+      workspaceName: String(match.name ?? match.id),
+    };
   });
 }
 
-/**
- * If `path` contains any map pathSubstring (case-insensitive), prefix with the
- * resolved workspace name so deep-structure segment match pins that home.
- * First matching pair wins. Skips rewrite when the path already starts with the
- * workspace name segment.
- */
-export function applyHomeMapToPath(
-  path: string,
-  map: ResolvedHomeMapEntry[]
-): string {
-  if (map.length === 0 || !path) return path;
-  const lower = path.toLowerCase();
-  for (const { pathSubstring, workspaceName } of map) {
-    if (!pathSubstring) continue;
-    if (!lower.includes(pathSubstring.toLowerCase())) continue;
-    const prefix = workspaceName + "/";
-    // Already rewritten or vault already uses workspace name as root.
-    if (
-      path === workspaceName ||
-      path.startsWith(prefix) ||
-      path.toLowerCase().startsWith(prefix.toLowerCase())
-    ) {
-      return path;
-    }
-    return `${workspaceName}/${path}`;
-  }
-  return path;
+async function resolveHomeMap(
+  pairs: HomeMapPair[],
+  cfg: HubConfig
+): Promise<ResolvedHomeMapEntry[]> {
+  const res = (await hubGet("/workspaces", {}, cfg)) as Record<string, unknown>;
+  return resolveHomeMapPairs(pairs, unwrapList<Record<string, unknown>>(res, ["workspaces"]));
 }
 
-/** Apply home-map path rewrite to batch text items (labels stay original). */
-function applyHomeMapToBatchItems(
+/**
+ * The home-map entry for `path`: the first pair whose pathSubstring the path
+ * contains (case-insensitive), else undefined.
+ */
+export function homeForPath(
+  path: string,
+  map: ResolvedHomeMapEntry[]
+): ResolvedHomeMapEntry | undefined {
+  if (map.length === 0 || !path) return undefined;
+  const lower = path.toLowerCase();
+  return map.find(
+    ({ pathSubstring }) => pathSubstring && lower.includes(pathSubstring.toLowerCase())
+  );
+}
+
+/** Give each batch item its home-map space (paths are never rewritten). */
+export function applyHomeMapToBatchItems(
   items: BatchTextItem[],
   map: ResolvedHomeMapEntry[]
 ): BatchTextItem[] {
   if (map.length === 0) return items;
   return items.map((i) => {
-    const next = applyHomeMapToPath(i.path, map);
-    if (next === i.path) return i;
-    return { ...i, path: next };
+    const home = homeForPath(i.path, map);
+    return home ? { ...i, workspaceId: home.workspaceId } : i;
   });
+}
+
+/** The import items as the pod's import doors take them. */
+function wireItems(
+  items: BatchTextItem[]
+): Array<{ path: string; content: string; workspaceId?: string }> {
+  return items.map((i) => ({
+    path: i.path,
+    content: i.content,
+    ...(i.workspaceId ? { workspaceId: i.workspaceId } : {}),
+  }));
+}
+
+/**
+ * The pod's "needs a home" refusal (a key limited to spaces, an item with no
+ * space) as lines a person can act on: the items, one per line, read from the
+ * refusal's structured list (`needsAHome` in the 403 body, never split out of
+ * the sentence: a file name may hold a comma), then the three ways to give
+ * each a home. Null for any other error.
+ */
+export function needsAHomeLines(e: unknown): string[] | null {
+  const body = e instanceof HubError ? e.body : undefined;
+  const list =
+    body && typeof body === "object" && Array.isArray((body as { needsAHome?: unknown }).needsAHome)
+      ? ((body as { needsAHome: unknown[] }).needsAHome.map(String) as string[])
+      : null;
+  if (!list) return null;
+  const rawCount = Number((body as { needsAHomeCount?: unknown }).needsAHomeCount);
+  const count = Number.isFinite(rawCount) && rawCount >= list.length ? rawCount : list.length;
+  const more = count - list.length;
+  return [
+    `${count} item${count === 1 ? " has" : "s have"} no space this key may write, so nothing was imported:`,
+    ...list.map((p) => `  - ${p}`),
+    ...(more > 0 ? [`  … and ${more} more`] : []),
+    `Give each a home: --workspace <space>, --home-map "Folder=Space", or an item workspaceId.`,
+  ];
 }
 
 // ─── workspace / project name → id resolution ─────────────────────────────────
@@ -1010,7 +1038,10 @@ async function processItem(
   sessionId: string | undefined,
   rl: readline.Interface | undefined
 ): Promise<ItemOutcome> {
-  // 1. Structure — workspace hint = override ?? active (the AI may still re-route).
+  // 1. Structure — workspace hint = pin (the file's --home-map space, else
+  // --workspace) ?? the saved default space (the AI may still re-route). This
+  // door has no per-item routing and fences a space-limited key on the space
+  // it is sent, so the per-file path keeps the saved default as before.
   const structureBody: Record<string, unknown> = {
     userId,
     ...(wsOverride ?? cfg.workspaceId ? { workspaceId: wsOverride ?? cfg.workspaceId } : {}),
@@ -1083,11 +1114,11 @@ async function processItem(
   }
 
   // 3. Execute — route to the resolved workspace/project.
-  //    An explicit --workspace override is a deliberate pin: send it as-is, no
-  //    AI routing hints. Otherwise stop pre-resolving the target client-side —
-  //    forward the ambient workspace + the AI's routing signal and let the
-  //    backend decide (auto = AI target wins over ambient when confidence is
-  //    high enough AND the user is a member).
+  //    An explicit pin (the file's --home-map space, else --workspace) is sent
+  //    as-is, no AI routing hints. Otherwise stop pre-resolving the target
+  //    client-side — forward the ambient (saved default) workspace + the AI's
+  //    routing signal and let the backend decide (auto = AI target wins over
+  //    ambient when confidence is high enough AND the user is a member).
   //    The AI's advice goes through the ONE structure → execute mapper
   //    (`captureExecuteRoutingHints`, mirrored in capture-structure.ts) as
   //    ADVISORY hints. Project: only an explicit --project is a `projectId`
@@ -1629,7 +1660,7 @@ async function processCorpusImport(
   const enqueueBody = {
     userId,
     source,
-    items: mappedItems.map((i) => ({ path: i.path, content: i.content })),
+    items: wireItems(mappedItems),
     ...(workspaceId ? { workspaceId } : {}),
   };
   // The whole corpus is ONE request: over the door's cap it is a 413 after the
@@ -1795,13 +1826,9 @@ async function processBatchImport(
   rl: readline.Interface | undefined,
   homeMap: ResolvedHomeMapEntry[] = []
 ): Promise<ItemOutcome> {
-  // Path rewrite for multi-home: backend matches workspace **names** in path
-  // segments. --home-map prefixes matched paths with the resolved name.
+  // --home-map: each matching item carries its own space (`workspaceId`).
   const mappedItems = applyHomeMapToBatchItems(batchItems, homeMap);
-  const homeMapRewrites =
-    homeMap.length > 0
-      ? mappedItems.filter((m, i) => m.path !== batchItems[i]?.path).length
-      : 0;
+  const homeMapPlaced = mappedItems.filter((m) => m.workspaceId).length;
 
   const source = sourceForBatchItems(mappedItems);
   const label = `batch:${source} (${mappedItems.length} files)`;
@@ -1816,10 +1843,9 @@ async function processBatchImport(
   // request timeout — hand the SAME mapped items (home-map already applied, caps
   // already enforced, source already resolved) to the background door instead.
   if (chooseBatchDoor({ fileCount: mappedItems.length, dryRun: opts.dryRun }) === "enqueue-corpus") {
-    if (!opts.json && homeMapRewrites > 0) {
+    if (!opts.json && homeMapPlaced > 0) {
       log.dim(
-        `  home-map: rewrote ${homeMapRewrites} path${homeMapRewrites !== 1 ? "s" : ""} ` +
-          `(workspace name as first segment for multi-home placement)`
+        `  home-map: ${homeMapPlaced} file${homeMapPlaced !== 1 ? "s" : ""} sent with their space`
       );
     }
     return processCorpusImport(
@@ -1837,7 +1863,7 @@ async function processBatchImport(
   const analyzeBody: Record<string, unknown> = {
     userId,
     source,
-    items: mappedItems.map((i) => ({ path: i.path, content: i.content })),
+    items: wireItems(mappedItems),
     aiStructure: true,
     // --dry-run must not file a durable import.graph proposal (inbox spam).
     // Interactive / --yes still create a real proposal for HITL apply.
@@ -1851,10 +1877,9 @@ async function processBatchImport(
     log.info(
       `Analyzing ${mappedItems.length} text file${mappedItems.length !== 1 ? "s" : ""} via /import/analyze (source=${source})…`
     );
-    if (homeMapRewrites > 0) {
+    if (homeMapPlaced > 0) {
       log.dim(
-        `  home-map: rewrote ${homeMapRewrites} path${homeMapRewrites !== 1 ? "s" : ""} ` +
-          `(workspace name as first segment for multi-home placement)`
+        `  home-map: ${homeMapPlaced} file${homeMapPlaced !== 1 ? "s" : ""} sent with their space`
       );
     }
   }
@@ -2329,7 +2354,13 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
         } catch (e) {
           const error =
             payloadTooLargeMessage(e, `the batch of ${batchCandidates.length} files`) ?? (e as Error).message;
-          if (!opts.json) log.error(`  batch import: ${error}`);
+          const homeless = needsAHomeLines(e);
+          if (!opts.json) {
+            if (homeless) {
+              log.error(`  batch import: ${homeless[0]}`);
+              for (const line of homeless.slice(1)) log.dim(`  ${line}`);
+            } else log.error(`  batch import: ${error}`);
+          }
           outcomes.push({
             label: `batch (${batchCandidates.length} files)`,
             status: "failed",
@@ -2341,7 +2372,18 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
       for (const item of captureItems) {
         try {
           outcomes.push(
-            await processItem(item, opts, cfg, userId, wsOverride, projOverride, sessionId, rl)
+            await processItem(
+              item,
+              opts,
+              cfg,
+              userId,
+              // A file's --home-map space is its pin, else --workspace.
+              (item.kind === "file" ? homeForPath(item.path, homeMap)?.workspaceId : undefined) ??
+                wsOverride,
+              projOverride,
+              sessionId,
+              rl
+            )
           );
         } catch (e) {
           // Never abort the whole run on one bad item — collect + continue.
