@@ -161,6 +161,8 @@ export interface GithubRunEnv {
   token: string;
   /** The worker's token broker socket (worker-github-broker.ts). */
   sock: string;
+  /** This run's pass at the broker (`TokenBroker.admit`): the broker hands tokens only to a pass it still admits. */
+  pass?: string;
   /** Holds the `gh` wrapper and the git credential helper; first on the run's PATH. */
   binDir: string;
   gitHelper: string;
@@ -178,6 +180,7 @@ export function githubRunEnv(g: GithubRunEnv, basePath: string | undefined): Nod
   return {
     PATH: [g.binDir, basePath].filter(Boolean).join(path.delimiter),
     SYNAP_GH_SOCK: g.sock,
+    ...(g.pass ? { SYNAP_GH_RUN: g.pass } : {}),
     GH_CONFIG_DIR: g.ghConfigDir,
     GH_TOKEN: g.token,
     GITHUB_TOKEN: g.token,

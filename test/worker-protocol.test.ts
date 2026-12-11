@@ -91,7 +91,7 @@ describe("the worker picks the protocol per session", () => {
     fs.mkdirSync(code);
     const w = createWorker(
       { agent: "proto1", claudeBin: fakeClaude, cwd: code, workRoot, maxParallel: "2" },
-      { mcp: stubPod([CODE, RUN]), podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} }
+      { mcp: stubPod([CODE, RUN]), podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: () => {} }
     );
     await w.tick();
     await w.waitForChildren();
@@ -126,7 +126,7 @@ describe("the worker picks the protocol per session", () => {
     fs.mkdirSync(code);
     const w = createWorker(
       { agent: "strict1", claudeBin: fakeClaude, cwd: code, workRoot: path.join(tmp, "synap-work"), maxParallel: "2" },
-      { mcp: stubPod([CODE, RUN]), podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} }
+      { mcp: stubPod([CODE, RUN]), podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: () => {} }
     );
     await w.tick();
     await w.waitForChildren();
@@ -144,7 +144,7 @@ describe("the worker picks the protocol per session", () => {
     const room: Record<string, unknown[]> = {};
     const w = createWorker(
       { agent: "proto2", claudeBin: fakeClaude, cwd: tmp, workRoot },
-      { mcp: stubPod([RUN], room), podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} }
+      { mcp: stubPod([RUN], room), podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: () => {} }
     );
     await w.tick();
     await w.waitForChildren();
@@ -175,7 +175,7 @@ describe("the worker picks the protocol per session", () => {
     };
     const w = createWorker(
       { agent: "proto3", claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "synap-work") },
-      { mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: (l) => said.push(l) }
+      { mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: (l) => said.push(l) }
     );
     await w.tick();
     await w.waitForChildren();
@@ -234,7 +234,7 @@ describe("--protocols: a computer takes only the runs it is for", () => {
     const pod = recordingPod([CODE, DESIGN, RUN]);
     const w = createWorker(
       { agent: "proto-wf", claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "synap-work"), maxParallel: "3", protocols: "work-folder" },
-      { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: (l) => said.push(l) }
+      { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: (l) => said.push(l) }
     );
     await w.tick();
     await w.waitForChildren();
@@ -262,7 +262,7 @@ describe("--protocols: a computer takes only the runs it is for", () => {
 
   it("a refusal is kept: the next worker process (a --once worker the waker starts) neither reads nor refuses it again; one that takes it runs it", async () => {
     const opts = { agent: "proto-keep", claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "synap-work"), protocols: "work-folder" };
-    const deps = (mcp: McpCallClient) => ({ mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} });
+    const deps = (mcp: McpCallClient) => ({ mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: () => {} });
     const first = recordingPod([CODE]);
     const w1 = createWorker(opts, deps(first.mcp));
     await w1.tick();
@@ -302,7 +302,7 @@ describe("--protocols: a computer takes only the runs it is for", () => {
     const pod = recordingPod([CODE, DESIGN]);
     const w = createWorker(
       { agent: agentName, claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "synap-work"), maxParallel: "2", protocols: "work-folder" },
-      { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} }
+      { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: () => {} }
     );
     await w.tick();
     await w.waitForChildren();
@@ -315,7 +315,7 @@ describe("--protocols: a computer takes only the runs it is for", () => {
 
   it("a refusal whose room post failed is not kept (the next process tells the room); one no longer handed is forgotten", async () => {
     const opts = { agent: "proto-blip", claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "synap-work"), protocols: "work-folder" };
-    const deps = (mcp: McpCallClient) => ({ mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} });
+    const deps = (mcp: McpCallClient) => ({ mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: () => {} });
     const blip = recordingPod([CODE]);
     const refusing: McpCallClient = {
       call: async (tool, args, extras) =>
@@ -341,7 +341,7 @@ describe("--protocols: a computer takes only the runs it is for", () => {
     const room: Record<string, unknown[]> = {};
     const before = createWorker(
       { agent: "proto-resume", claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "synap-work") },
-      { mcp: recordingPod([CODE], room).mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} }
+      { mcp: recordingPod([CODE], room).mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: () => {} }
     );
     await before.tick();
     await before.waitForChildren();
@@ -351,7 +351,7 @@ describe("--protocols: a computer takes only the runs it is for", () => {
     room["room-code"] = [{ id: "m1", content: "Go on", timestamp: new Date(Date.now() + 60_000).toISOString(), authorType: "human" }];
     const after = createWorker(
       { agent: "proto-resume", claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "synap-work"), protocols: "work-folder" },
-      { mcp: recordingPod([CODE], room).mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} }
+      { mcp: recordingPod([CODE], room).mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: () => {} }
     );
     await after.tick();
     await after.waitForChildren();
@@ -363,7 +363,7 @@ describe("--protocols: a computer takes only the runs it is for", () => {
     const pod = recordingPod([CODE, RUN]);
     const w = createWorker(
       { agent: "proto-all", claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "synap-work"), maxParallel: "2" },
-      { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} }
+      { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: () => {} }
     );
     await w.tick();
     await w.waitForChildren();

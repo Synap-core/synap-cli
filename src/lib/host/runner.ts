@@ -16,6 +16,7 @@ import { thisComputerReadConfinement, type ConfinementProbe } from "./confine.js
 import { readHostConfig } from "./config.js";
 import { serveHost, statfsFreeMb, takeHostLock, type RunnerDeps, type ServeOptions } from "./lease.js";
 import type { RunContext } from "./tool-run.js";
+import type { CliUpdateContext } from "./cli-update.js";
 import { createDeviceReporter, type DeviceManifest, type DeviceReporter } from "../device-manifest.js";
 import { createHostHub } from "./wire.js";
 
@@ -33,6 +34,8 @@ export interface HostRunnerOptions {
    * agent is added once per computer, by the process that also wakes it.
    */
   addsAgents?: boolean;
+  /** How this runner updates synap (`cli_update`): the waker's runner only, which the update restarts. */
+  cliUpdate?: CliUpdateContext;
   log: (line: string) => void;
   toolContext?: () => RunContext;
   /** The process's device reporter, whose manifest rides each lease (its probe cache is shared with the process's own reports). */
@@ -67,6 +70,7 @@ export function createHostRunner(o: HostRunnerOptions): RunnerDeps {
     secrets: [o.computerKey],
     ...(o.toolContext ? { toolContext: o.toolContext } : {}),
     ...(o.addsAgents ? { agentAdd: liveAgentAddContext(o.podUrl, o.computerKey) } : {}),
+    ...(o.cliUpdate ? { cliUpdate: o.cliUpdate } : {}),
   };
 }
 

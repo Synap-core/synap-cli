@@ -159,7 +159,7 @@ function stubPod(
 const mk = (agent: string, mcp: McpCallClient, lines: string[] = [], extra: Partial<WorkerDeps> = {}) =>
   createWorker(
     { agent, claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "work"), maxParallel: "3" },
-    { mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: (l) => lines.push(l), ...extra }
+    { mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: (l) => lines.push(l), ...extra }
   );
 
 beforeEach(() => {
@@ -541,7 +541,7 @@ describe("a run that dies says so in its room (task e337af57)", () => {
     const pod = stubPod({ items: [{ id: A, goal: "g" }] });
     const w = createWorker(
       { agent: "dead6", claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "work"), runTimeout: "300ms" },
-      { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} }
+      { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: () => {} }
     );
     await w.tick();
     // What `synap worker --once` waits on before it exits: it returns once the run is stopped.
@@ -565,7 +565,7 @@ describe("a run that dies says so in its room (task e337af57)", () => {
     const pod = stubPod({ items: [{ id: A, goal: "g" }] }, [{ key: "cut", kind: "file", owner: "agent", met: false }]);
     const w = createWorker(
       { agent: "dead7", claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "work"), runTimeout: "300ms" },
-      { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} }
+      { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: () => {} }
     );
     await w.tick();
     await w.waitForChildren();
@@ -583,7 +583,7 @@ describe("a run that dies says so in its room (task e337af57)", () => {
     const set: string[] = [];
     createWorker(
       { agent: "dead9", claudeBin: fakeClaude, cwd: tmp, runTimeout: "2h" },
-      { mcp: stubPod({ items: [] }).mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: (l) => set.push(l) }
+      { mcp: stubPod({ items: [] }).mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: (l) => set.push(l) }
     );
     expect(set.join("\n")).toContain("runs stopped after 2h");
   });
@@ -700,7 +700,7 @@ describe("a run that dies says so in its room (task e337af57)", () => {
         const said: string[] = [];
         const w = createWorker(
           { agent: "peer1", claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "work"), maxParallel: "3", once: true },
-          { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: (l) => said.push(l) }
+          { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: (l) => said.push(l) }
         );
         expect(said.join("\n")).toContain(`its run belongs to another worker of peer1 still running (pid ${peer.pid})`);
         await w.tick();
@@ -892,7 +892,7 @@ describe("the run's runner row, as the pod keeps it (wave contract W2 items 1-4)
     const pod = stubPod({ items: [{ id: A, goal: "g" }] });
     const w = createWorker(
       { agent: "runrow2", claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "work"), runTimeout: "1500ms" },
-      { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} }
+      { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: () => {} }
     );
     await w.tick(); // launches the run
     await w.tick(); // the run is alive: this poll names it
@@ -906,7 +906,7 @@ describe("the run's runner row, as the pod keeps it (wave contract W2 items 1-4)
     const once = stubPod({ items: [] });
     await createWorker(
       { agent: "runrow3", claudeBin: fakeClaude, cwd: tmp, once: true },
-      { mcp: once.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} }
+      { mcp: once.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: () => {} }
     ).tick();
     expect(once.calls[0].headers).toMatchObject({ "X-Synap-Runner": `synap-worker/${VERSION}`, "X-Synap-Runner-Mode": "once" });
     const serving = stubPod({ items: [] });
@@ -1029,7 +1029,7 @@ describe("a --once worker keeps its runs live while it waits for them (review of
     const pod = stubPod({ items: [{ id: A, goal: "g" }] });
     const w = createWorker(
       { agent: "beat1", claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "work"), runTimeout: "1500ms", once: true },
-      { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} }
+      { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: () => {} }
     );
     await w.tick(); // its one poll: launches the run
     const polls = () => pod.calls.filter((c) => c.tool === "synap_orient");
@@ -1056,7 +1056,7 @@ describe("a --once worker keeps its runs live while it waits for them (review of
     const pod = stubPod({ items: [{ id: A, goal: "g" }] });
     const w = createWorker(
       { agent: "beat2", claudeBin: fakeClaude, cwd: tmp, workRoot: path.join(tmp, "work"), once: true },
-      { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", say: () => {} }
+      { mcp: pod.mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: () => {} }
     );
     await w.tick();
     await w.waitForChildren();

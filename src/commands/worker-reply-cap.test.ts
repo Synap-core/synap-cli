@@ -102,7 +102,8 @@ describe("a capped reply is a named error, never data", () => {
 
   it("a reply within the cap, and a tool error, come back as they are", async () => {
     const { mcp } = fakePod((tool) => (tool === "small" ? '{"truncated":false}' : "x"));
-    expect(await mcp.call("small", {})).toEqual({ isError: false, text: '{"truncated":false}' });
+    // The reply's headers ride along (`headers`); the result itself is as the pod sent it.
+    expect(await mcp.call("small", {})).toMatchObject({ isError: false, text: '{"truncated":false}' });
   });
 });
 
@@ -144,7 +145,7 @@ describe("the worker's poll reads handedToYou through a door the cap cannot cut"
     const lines: string[] = [];
     const w = createWorker(
       { agent: "cap-test", cwd: "/nonexistent-cap-test", protocols: "work-folder" },
-      { mcp, podUrl: "https://pod", apiKey: "k", selfAgentId: "self", say: (l) => lines.push(l), readOrientRest }
+      { mcp, podUrl: "https://pod", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: (l) => lines.push(l), readOrientRest }
     );
     return { w, lines };
   };
@@ -201,7 +202,7 @@ describe("a handed session is read lean: the full read is over the cap", () => {
     // This worker takes code runs only: a playbook run (work-folder) is refused by name, which proves its shape was read.
     const w = createWorker(
       { agent: "cap-test", cwd: "/nonexistent-cap-test", protocols: "code" },
-      { mcp, podUrl: "https://pod", apiKey: "k", selfAgentId: "self", say: (l) => lines.push(l) }
+      { mcp, podUrl: "https://pod", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: (l) => lines.push(l) }
     );
     await w.tick();
     expect(lines.join("\n")).toMatch(/a work-folder session — this worker takes code runs only/);
@@ -274,7 +275,7 @@ describe("a room is read in pages the cap cannot cut, and one fat room never sta
     const lines: string[] = [];
     const w = createWorker(
       { agent: "cap-room", cwd: "/nonexistent-cap-test", protocols: "work-folder" },
-      { mcp, podUrl: "https://pod", apiKey: "k", selfAgentId: "self", say: (l) => lines.push(l) }
+      { mcp, podUrl: "https://pod", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: (l) => lines.push(l) }
     );
     // Both ran and finished before the room grew: each is due a follow-up read.
     const finished = (sessionId: string) => ({

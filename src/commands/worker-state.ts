@@ -9,6 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { writeSecretFile } from "../lib/atomic-file.js";
+import { sameProcess } from "../lib/process-group.js";
 import type { PendingSettle } from "./worker-run-report.js";
 import { REWAKE_MS } from "./worker-timeouts.js";
 
@@ -39,8 +40,14 @@ export function parseProtocols(list: string | undefined): ReadonlySet<WorkerProt
   return new Set(names as WorkerProtocol[]);
 }
 
-/** `limited`: cut off by a usage limit, waiting to be resumed on another account. */
-export type RunStatus = "running" | "done" | "failed" | "limited";
+/**
+ * `limited`: cut off by a usage limit, waiting to be resumed on another account.
+ * `superseded`: another run took its session over (the poll named it in
+ * `X-Synap-Fenced`): stopped, its conversation never resumed; a fresh run
+ * starts here only when the session is handed back and a claim goes through
+ * (`tick`, step 2b); a room message is the replacing run's.
+ */
+export type RunStatus = "running" | "done" | "failed" | "limited" | "superseded";
 
 export interface RunRecord {
   sessionId: string;
@@ -85,6 +92,22 @@ export interface RunRecord {
   model?: string;
   /** The quiet period (its `quietSince`, "" when the pod gave none) this run was last resumed for. */
   resumedQuietSince?: string;
+  /**
+   * When the pod granted the latest launch its session (its run claim's `claimedAt`, the pod's clock), or
+   * the launch less 5 s when the pod said none: a hand-back is a `handedAt` after it.
+   */
+  claimedAt?: string;
+  /** When the worker's poll said another run replaced this one (`X-Synap-Fenced`), on the pod's clock (the reply's Date). */
+  supersededAt?: string;
+  /** A superseded run: the hand-back last used up by a claim another run held (its `handedAt`, else this computer's time); a hand-back must be newer. */
+  signalSince?: string;
+  /**
+   * A superseded run whose session the very reply that replaced it no longer listed for this agent (an older
+   * pod, with no `handedAt`): listed again later, it is a hand-back.
+   */
+  leftAt?: string;
+  /** A superseded run: its room was told once why it does not start again here. */
+  supersededSaid?: boolean;
   /** The latest launch's end, not yet recorded on the pod (`settle`): retried each tick until it lands. */
   unsettled?: PendingSettle;
   /** When the latest end was recorded on the pod. */
@@ -171,6 +194,42 @@ export function loadState(agent: string): WorkerState {
 export function refusedSessionIds(agent: string, takes: ReadonlySet<WorkerProtocol>, now: number = Date.now()): Set<string> {
   const refused = loadState(agent).refused ?? {};
   return new Set(Object.keys(refused).filter((id) => !takes.has(refused[id].protocol) && refusalStands(refused[id], now)));
+}
+
+/**
+ * The runs working on this computer now, across the workers of the agents
+ * still saved here (`agents`; a folder left by a removed agent is not read):
+ * a run recorded `running` whose worker is still that live process, or (a
+ * record from before workers were recorded) whose own process is still the one
+ * it launched; both by `sameProcess`, so a reused pid is never taken for it.
+ * What restarting synap's services would stop, so an update waits for it to be
+ * empty. A state file that cannot be read is named in `unreadable`: not "no work".
+ */
+export function liveRunsHere(
+  agents: Iterable<string>,
+  home: string = os.homedir()
+): { runs: string[]; unreadable: string[] } {
+  const root = path.join(home, ".synap", "worker");
+  const out = { runs: [] as string[], unreadable: [] as string[] };
+  for (const agent of agents) {
+    const file = path.join(root, agent, "state.json");
+    if (!fs.existsSync(file)) continue;
+    let state: WorkerState;
+    try {
+      state = JSON.parse(fs.readFileSync(file, "utf8")) as WorkerState;
+    } catch {
+      out.unreadable.push(agent);
+      continue;
+    }
+    for (const r of Object.values(state.runs ?? {})) {
+      if (r.status !== "running") continue;
+      const live = r.worker
+        ? sameProcess(r.worker.pid, r.worker.startedAt)
+        : sameProcess(r.pid, Date.parse(r.launchedAt ?? r.startedAt));
+      if (live) out.runs.push(`${agent}/${r.sessionId}`);
+    }
+  }
+  return out;
 }
 
 export function saveState(agent: string, state: WorkerState): void {

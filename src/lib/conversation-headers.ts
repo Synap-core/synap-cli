@@ -108,6 +108,31 @@ export const PROCESS_HEADER = "X-Synap-Process";
 export const RUNNER_STATE_HEADER = "X-Synap-Runner-State";
 
 /**
+ * On the reply to the worker's poll: the runs another run REPLACED on their
+ * session (`<process>[,<process>…]`, each an `X-Synap-Process` value the poll
+ * named). The pod refuses their writes from then on; the worker stops them.
+ * From `@synap-core/types` once published (plan d8d386c6).
+ */
+export const FENCED_HEADER = "X-Synap-Fenced";
+
+/**
+ * A process key as the pod compares it: the pod lowercases the host
+ * (`parseProcessIdentity`), and the rest is digits, so the whole key lowercased.
+ * `Antoines-MacBook-Pro.local:42:1` and `antoines-macbook-pro.local:42:1` are one process.
+ */
+export function processKeyOf(key: string): string {
+  return key.trim().toLowerCase();
+}
+
+/** The process keys an `X-Synap-Fenced` value names (`processKeyOf`); none when it is absent or empty. */
+export function fencedProcesses(value: string | null | undefined): string[] {
+  return (value ?? "")
+    .split(",")
+    .map(processKeyOf)
+    .filter(Boolean);
+}
+
+/**
  * Which MODEL a run uses and which PROVIDER serves it: facts the client
  * reports, never identity (pod decision 5e7c77dc). The pod keeps a provider
  * slug it knows (anthropic, bedrock, vertex, foundry, openai, openrouter, zai,

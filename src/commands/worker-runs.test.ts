@@ -91,7 +91,7 @@ const mk = (ids: string[], deps: { githubToken?: { get(): Promise<string> } } = 
       },
       podUrl: "http://pod.test",
       apiKey: "k",
-      selfAgentId: "self",
+      selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }),
       say: (l) => lines.push(l),
       ...deps,
     }

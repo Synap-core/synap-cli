@@ -34,9 +34,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { clientHeader, wakerRunnerHeader } from "../lib/conversation-headers.js";
-import { savedAgentsById } from "../lib/agents-config.js";
+import { listAgents, savedAgentsById } from "../lib/agents-config.js";
 import { liveHolder, takeProcessFile } from "../lib/process-group.js";
+import { cliOutdatedOf, CliOutdatedError, OUTDATED_POLL_MS } from "../lib/cli-outdated.js";
 import { parseInterval, REWAKE_MS } from "./worker-timeouts.js";
+import { TRUSTED_FOLDERS_ENV, WAKER_HOSTS_ENV } from "./waker-env.js";
+import { liveRunsHere } from "./worker-state.js";
+
+export { TRUSTED_FOLDERS_ENV, WAKER_HOSTS_ENV };
 
 /** How often the waker polls (and renews its lease). */
 export const WAKER_INTERVAL_MS = 30_000;
@@ -63,7 +68,14 @@ export interface WakeAgent {
 }
 
 export interface WakeList {
-  computer: { id: string; name: string | null };
+  computer: {
+    id: string;
+    name: string | null;
+    /** The person's "Update automatically" switch for this computer (absent: off). */
+    autoUpdate?: boolean;
+    /** Folders whose project settings a run may load, beside the worker's own `--cwd` and work root (null or absent: none added). */
+    trustedFolders?: string[] | null;
+  };
   wakesAgents: boolean;
   leaseMs: number;
   agents: WakeAgent[];
@@ -88,6 +100,9 @@ export async function fetchWakeList(
   } catch {
     throw new Error(`the pod answered ${res.status} with a body that is not JSON: ${text.slice(0, 160)}`);
   }
+  // Too old for the pod: its own error, so the waker stops starting work and says `synap update` (plan d8d386c6 §2).
+  const outdated = cliOutdatedOf(res.status, body);
+  if (outdated) throw new CliOutdatedError(outdated);
   if (!res.ok) {
     const b = body as { error?: string; code?: string };
     if (res.status === 404) {
@@ -174,8 +189,11 @@ export function parseWakerInterval(
 export interface WakerDeps {
   podUrl: string;
   computerKey: string;
-  /** Starts `synap worker --agent <name> --once`; `done` resolves when it exits, `stop` asks it to end. */
-  startWorker: (name: string) => { done: Promise<number | null>; stop?: () => void };
+  /**
+   * Starts `synap worker --agent <name> --once`, with the computer's trusted
+   * folders when the pod said them; `done` resolves when it exits, `stop` asks it to end.
+   */
+  startWorker: (name: string, run?: { trustedFolders?: string[] | null }) => { done: Promise<number | null>; stop?: () => void };
   fetchImpl?: typeof fetch;
   saved?: () => Map<string, string>;
   /** The sessions a saved agent's worker refused by protocol (its state file); THROWS when that cannot be read. */
@@ -184,6 +202,13 @@ export interface WakerDeps {
   say?: (line: string) => void;
   /** Called after each good poll with what the pod said ("Wakes agents"); the device report rides here. Never awaited. */
   onPoll?: (list: WakeList) => void;
+  /**
+   * Runs `synap update` for a computer whose person switched "Update
+   * automatically" on, when the pod refused this synap as too old and none of
+   * the waker's workers runs. Not awaited by the poll. It decides itself
+   * whether one is due (at most once an hour, never while work runs here: `runAutoUpdate`).
+   */
+  autoUpdate?: () => Promise<void>;
 }
 
 export interface Waker {
@@ -206,9 +231,34 @@ export function createWaker(deps: WakerDeps): Waker {
     said.add(key);
     say(line);
   };
+  /** "Update automatically", as the last good poll said it (a refusal may say it too). */
+  let autoUpdate = false;
+  /** An automatic update is under way. */
+  let updating = false;
   return {
     async tick() {
-      const list = await fetchWakeList(deps.podUrl, deps.computerKey, deps.fetchImpl);
+      let list: WakeList;
+      try {
+        list = await fetchWakeList(deps.podUrl, deps.computerKey, deps.fetchImpl);
+      } catch (err) {
+        if (!(err instanceof CliOutdatedError)) throw err;
+        // Too old: nothing is started (the workers would be refused too); said once, while it lasts.
+        sayOnce("outdated", err.message);
+        // Updated on its own only while none of its workers runs (the restart would stop them), off this
+        // poll so the lease keeps going, one at a time.
+        if ((err.outdated.autoUpdate ?? autoUpdate) && deps.autoUpdate && running.size === 0 && !updating) {
+          updating = true;
+          void deps
+            .autoUpdate()
+            .catch((e: Error) => say(`the automatic update failed: ${e.message}`))
+            .finally(() => {
+              updating = false;
+            });
+        }
+        throw err;
+      }
+      said.delete("outdated");
+      autoUpdate = list.computer.autoUpdate === true;
       try {
         deps.onPoll?.(list);
       // empty-ok: a device report never fails a poll
@@ -244,7 +294,7 @@ export function createWaker(deps: WakerDeps): Waker {
         // A session a runner was working is not recorded: once nobody runs it, it wakes the agent at once.
         woken.set(s.agentUserId, { sessions: handed.sessions.filter((x) => x.running !== true).map((x) => x.id), at: now() });
         say(`starting ${s.name} (${s.reason})`);
-        const { done, stop } = deps.startWorker(s.name);
+        const { done, stop } = deps.startWorker(s.name, { trustedFolders: list.computer.trustedFolders });
         const p = done
           .then((code) => {
             say(`${s.name}'s worker exited${code === null ? "" : ` ${code}`}`);
@@ -287,16 +337,22 @@ export async function runWakerLoop(opts: {
   const sleep = opts.sleep ?? abortableSleep;
   let failures = 0;
   while (!opts.signal.aborted) {
+    let outdated = false;
     try {
       await opts.waker.tick();
       failures = 0;
     } catch (err) {
-      failures++;
-      log(`poll failed (${failures} in a row): ${(err as Error).message}`);
+      // Too old for the pod: not a failed poll (the waker said it once); poll slowly until it is updated.
+      outdated = err instanceof CliOutdatedError;
+      if (!outdated) {
+        failures++;
+        log(`poll failed (${failures} in a row): ${(err as Error).message}`);
+      }
       if (opts.once) throw err;
     }
     if (opts.once) return opts.waker.waitForWorkers();
-    await sleep(Math.min(opts.intervalMs * Math.max(1, failures), WAKER_MAX_BACKOFF_MS), opts.signal);
+    const wait = outdated ? Math.max(opts.intervalMs, OUTDATED_POLL_MS) : opts.intervalMs * Math.max(1, failures);
+    await sleep(Math.min(wait, WAKER_MAX_BACKOFF_MS), opts.signal);
   }
   log("stopping: asking the workers it started to end");
   await opts.waker.stopWorkers();
@@ -323,12 +379,13 @@ export function workerLogName(name: string): string {
 /**
  * The real worker start: this synap, `worker --agent <name> --once`, its output in ~/.synap/waker/<name>.log.
  * `wakerHosts`: the waker's own host runner runs, so the worker runs none (`WAKER_HOSTS_ENV`); only then is
- * the mark set, never by a waker whose host runner did not start.
+ * the mark set, never by a waker whose host runner did not start. `trustedFolders`: the computer's, as the
+ * pod said them (`SYNAP_TRUSTED_FOLDERS`); absent, the worker trusts only its own `--cwd` and work root.
  */
 export function spawnWorker(
   name: string,
   extraArgs: string[] = [],
-  ctx: { nodePath?: string; synapPath?: string; home?: string; wakerHosts?: boolean } = {}
+  ctx: { nodePath?: string; synapPath?: string; home?: string; wakerHosts?: boolean; trustedFolders?: string[] | null } = {}
 ): { child: ChildProcess; done: Promise<number | null>; stop: () => void } {
   const home = ctx.home ?? os.homedir();
   const logDir = path.join(home, ".synap", "waker");
@@ -337,7 +394,7 @@ export function spawnWorker(
   const child = spawn(
     ctx.nodePath ?? process.execPath,
     [ctx.synapPath ?? path.resolve(process.argv[1] ?? ""), "worker", "--agent", name, "--once", ...extraArgs],
-    { stdio: ["ignore", out, out], env: workerEnvFromWaker(process.env, ctx.wakerHosts === true) }
+    { stdio: ["ignore", out, out], env: workerEnvFromWaker(process.env, ctx.wakerHosts === true, ctx.trustedFolders) }
   );
   const done = new Promise<number | null>((resolve) => {
     child.on("error", () => resolve(null));
@@ -346,12 +403,21 @@ export function spawnWorker(
   return { child, done, stop: () => void child.kill("SIGTERM") };
 }
 
-/** The environment of a worker the waker starts: the mark that the waker hosts, only when it does. */
-function workerEnvFromWaker(env: NodeJS.ProcessEnv, wakerHosts: boolean): NodeJS.ProcessEnv {
+/**
+ * The environment of a worker the waker starts: the mark that the waker hosts, only when it does, and the
+ * computer's trusted folders, only when the pod said them (never one inherited from the waker's own environment).
+ */
+export function workerEnvFromWaker(env: NodeJS.ProcessEnv, wakerHosts: boolean, trustedFolders?: string[] | null): NodeJS.ProcessEnv {
   const out = { ...env };
   delete out[WAKER_HOSTS_ENV];
-  return wakerHosts ? { ...out, [WAKER_HOSTS_ENV]: "1" } : out;
+  delete out[TRUSTED_FOLDERS_ENV];
+  return {
+    ...out,
+    ...(wakerHosts ? { [WAKER_HOSTS_ENV]: "1" } : {}),
+    ...(trustedFolders ? { [TRUSTED_FOLDERS_ENV]: JSON.stringify(trustedFolders) } : {}),
+  };
 }
+
 
 // ─── the service (launchd), the same machinery as `synap worker install` ──────
 
@@ -539,14 +605,33 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
   // THE host runner of this computer: the workers it starts, and any worker while it runs, run
   // none (`wakerRunsHostJobs`), so its lease never waits behind theirs.
   const host = await startWakerHostRunner(podUrl, computerKey, device);
+  /** Why the automatic update waits, as last said (said again only when it changes). */
+  let autoBusySaid: string | null = null;
   const waker = createWaker({
     podUrl,
     computerKey,
-    startWorker: (name) => spawnWorker(name, extra, { wakerHosts: !!host }),
+    startWorker: (name, run) => spawnWorker(name, extra, { wakerHosts: !!host, trustedFolders: run?.trustedFolders }),
     // Its workers take the same --protocols: a session they refused wakes nothing.
     refused: (name) => refusedSessionIds(name, takes),
     // The poll (every 5-60 s) is the waker's timer: the report goes when due or when "Wakes agents" changed.
     onPoll: (list) => void device.report(podUrl, computerKey, { wakesAgents: list.wakesAgents, hostsServices: !!host }),
+    // Too old for the pod, and its person switched "Update automatically" on: at most once an hour.
+    autoUpdate: async () => {
+      const { runAutoUpdate } = await import("./update.js");
+      const say = (l: string) => console.log(`[synap-waker] ${new Date().toISOString()} ${l}`);
+      await runAutoUpdate({
+        home: os.homedir(),
+        say,
+        // Never while work runs here (the restart would stop it): asked again at the next refusal, said when it changes.
+        busy: () => {
+          const why = liveRunsLine(liveRunsOnThisComputer());
+          if (why !== autoBusySaid) say(why ? `not updating on its own yet: ${why}` : "nothing runs here any more: the automatic update can go");
+          autoBusySaid = why;
+          return why;
+        },
+        update: async () => (await liveCliUpdate(say).update(async () => {})).code,
+      });
+    },
   });
   console.log(`[synap-waker] waking this computer's agents for ${podUrl}, every ${intervalMs / 1000}s`);
   const stop = new AbortController();
@@ -562,9 +647,6 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
     stopSender();
   }
 }
-
-/** Set by the waker on every worker it starts: the waker runs this computer's host jobs. */
-export const WAKER_HOSTS_ENV = "SYNAP_WAKER_HOSTS";
 
 /**
  * Where a waker whose host runner is running writes `{pid, startedAt}`
@@ -653,7 +735,8 @@ export function wakerServiceFile(home: string, platform: NodeJS.Platform): strin
 
 /**
  * The host runner beside the waker's poll, on the computer's key, the one
- * that adds agents (`addsAgents`). Its failures are said, never the poll's:
+ * that adds agents (`addsAgents`) and updates synap (`cliUpdate`: the update
+ * restarts the waker). Its failures are said, never the poll's:
  * a computer that does not install from the pod still wakes its agents.
  * Undefined when it cannot start (a broken host config).
  */
@@ -666,7 +749,7 @@ export async function startWakerHostRunner(
   const { createHostRunner, runHostLoop } = await import("../lib/host/runner.js");
   let deps: import("../lib/host/lease.js").RunnerDeps;
   try {
-    deps = createHostRunner({ podUrl, computerKey, log: say, device, addsAgents: true });
+    deps = createHostRunner({ podUrl, computerKey, log: say, device, addsAgents: true, cliUpdate: liveCliUpdate(say) });
   } catch (err) {
     say(`this computer's host jobs do not run: ${(err as Error).message}`);
     return undefined;
@@ -684,6 +767,89 @@ export async function startWakerHostRunner(
     }
   };
 }
+
+/**
+ * How the waker updates synap: the one update path (`runUpdate`, `synap
+ * update`), its lines in the waker's log. Pod admin's "Update now" (`cli_update`)
+ * and the automatic update both run it.
+ */
+/** The agents saved on this computer: the only ones whose runs an update waits for. */
+function savedAgentNames(): string[] {
+  return [...new Set([...listAgents().map((a) => a.name), ...savedAgentsById().values()])];
+}
+
+/** What runs on this computer, as one line, or null when nothing does (and every agent's state could be read). */
+export function liveRunsLine(live: { runs: string[]; unreadable: string[] }): string | null {
+  const parts = [
+    ...(live.runs.length ? [`work is running (${live.runs.join(", ")})`] : []),
+    ...live.unreadable.map((a) => `the state of agent ${a} cannot be read (~/.synap/worker/${a}/state.json), so whether it works cannot be told`),
+  ];
+  return parts.length ? parts.join("; ") : null;
+}
+
+export function liveCliUpdate(
+  say: (line: string) => void,
+  o: {
+    /** The runs working on this computer now (`liveRunsHere` over the saved agents). */
+    liveRuns?: () => { runs: string[]; unreadable: string[] };
+    sleep?: (ms: number) => Promise<void>;
+    /** The update itself (default: `runUpdateLocked` on the live doors). */
+    update?: (onInstalled: (version: string | null) => Promise<void>, warn: (line: string) => void) => Promise<number>;
+  } = {}
+): import("../lib/host/cli-update.js").CliUpdateContext {
+  return {
+    update: async (onInstalled, run = {}) => {
+      const warnings: string[] = [];
+      const warn = (l: string) => {
+        warnings.push(l);
+        say(l);
+      };
+      // The restart stops every run on this computer: the update waits for them to end (lead decision, plan d8d386c6 §2),
+      // looking every 30 s (and whether it was asked to stop), at most 30 min.
+      const liveRuns = o.liveRuns ?? liveRunsOnThisComputer;
+      // A stop ends the wait at once, not at the next look.
+      const sleep =
+        o.sleep ??
+        ((ms: number) =>
+          new Promise<void>((r) => {
+            const t = setTimeout(r, ms);
+            run.signal?.addEventListener("abort", () => (clearTimeout(t), r()), { once: true });
+          }));
+      for (let waited = 0; ; waited += UPDATE_WAIT_POLL_MS) {
+        if (run.signal?.aborted) return { code: 1, warnings };
+        const live = liveRuns();
+        const why = liveRunsLine(live);
+        if (!why) break;
+        if (waited >= UPDATE_WAIT_MAX_MS) {
+          warn(
+            live.runs.length
+              ? "Not updated: work was still running on this computer after 30 minutes. Try again once it has finished."
+              : `Not updated: ${why}.`
+          );
+          return { code: 1, warnings };
+        }
+        if (waited === 0) say(`waiting before updating: ${why}`);
+        await sleep(UPDATE_WAIT_POLL_MS);
+      }
+      const update =
+        o.update ??
+        (async (installed: (version: string | null) => Promise<void>, w: (line: string) => void) => {
+          const { liveUpdateDeps, runUpdateLocked } = await import("./update.js");
+          return runUpdateLocked({ ...(await liveUpdateDeps()), say, warn: w, onInstalled: installed });
+        });
+      return { code: await update(onInstalled, warn), warnings };
+    },
+  };
+}
+
+/** `liveRunsHere` over the agents saved on this computer. */
+function liveRunsOnThisComputer(): { runs: string[]; unreadable: string[] } {
+  return liveRunsHere(savedAgentNames());
+}
+
+/** How long an update waits for the work running on this computer to end, and how often it looks. */
+export const UPDATE_WAIT_MAX_MS = 30 * 60_000;
+export const UPDATE_WAIT_POLL_MS = 30_000;
 
 /** What installing the waker's service needs (`liveWakerInstallDeps`; fakes in tests). */
 export interface WakerInstallDeps {

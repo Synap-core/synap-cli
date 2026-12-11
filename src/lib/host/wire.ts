@@ -86,6 +86,30 @@ export interface HostJobAgentKeyAnswer {
   expiresAt: string | null;
 }
 
+/**
+ * `cli_update` (plan d8d386c6 §2): update synap on this computer, clicked in pod
+ * admin ("Update now"). Like `agent_add` it has no installation and is handed
+ * only to a runner whose lease names it in `jobKinds`: the waker's, which the
+ * update restarts. Its finish (`done`, "installed <v>, restarting") is sent
+ * BEFORE the restart; the pod confirms it by the next poll's version.
+ * From `@synap-core/types/host-jobs` once published (plan d8d386c6).
+ */
+export const CLI_UPDATE_JOB_KIND = "cli_update";
+
+/** A leased `cli_update`: no installation, an empty spec. */
+export interface LeasedCliUpdateJob {
+  id: string;
+  kind: typeof CLI_UPDATE_JOB_KIND;
+  leaseId: string;
+  leaseExpiresAt: string;
+  heartbeatIntervalSeconds: number;
+  attempt: number;
+  queuedAt: string;
+  installation: null;
+  spec: Record<string, unknown>;
+  parameters: Record<string, unknown>;
+}
+
 /** What an `agent_add` finish sends in `output`. Mirrors `AgentAddJobOutput`. */
 export interface AgentAddJobOutput {
   detect: { found: boolean; version?: string | null; path?: string | null };
@@ -206,8 +230,8 @@ export interface LeasedHostJob {
   inputs?: Record<string, HostJobInputFile[]>;
 }
 
-/** What a lease answers in `job`: an installation's job, or an `agent_add` (told apart by `kind`). */
-export type LeasedJob = LeasedHostJob | LeasedAgentAddJob;
+/** What a lease answers in `job`: an installation's job, an `agent_add` or a `cli_update` (told apart by `kind`). */
+export type LeasedJob = LeasedHostJob | LeasedAgentAddJob | LeasedCliUpdateJob;
 
 /** What a heartbeat and a finish name: the job and the lease held on it. */
 export type HeldJob = Pick<LeasedHostJob, "id" | "leaseId">;

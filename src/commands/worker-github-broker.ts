@@ -17,6 +17,7 @@
  * never read).
  */
 
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -28,20 +29,48 @@ export interface TokenBroker {
   /** The unix socket a run's helpers connect to (SYNAP_GH_SOCK). */
   sock: string;
   ready: Promise<void>;
+  /** A new run's pass (its SYNAP_GH_RUN): the run's helpers send it first, and only a pass still admitted gets a token. */
+  admit(): string;
+  /** No token for this pass any more: its run was replaced on its session (`X-Synap-Fenced`), or it ended. */
+  revoke(pass: string): void;
   close(): void;
 }
 
-/** One request = one connection: the answer is `OK <token>\n` or `ERR <message>\n`. */
+/** How long a helper has to send its pass before the broker hangs up. */
+const PASS_WAIT_MS = 5_000;
+
+/**
+ * One request = one connection: the helper sends its run's pass and a newline,
+ * the answer is `OK <token>\n` or `ERR <message>\n`. A pass the broker never
+ * admitted, or revoked, gets no token: a run that was replaced cannot push after
+ * the poll that named it.
+ */
 export function startTokenBroker(source: InstallationTokenSource): TokenBroker {
   // Under the tmp dir, not the state dir: a unix socket path is limited to ~104 bytes.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "synap-gh-"));
   fs.chmodSync(dir, 0o700);
   const sock = path.join(dir, "s");
+  const admitted = new Set<string>();
   const server = net.createServer((conn) => {
-    source.get().then(
-      (t) => conn.end(`OK ${t}\n`),
-      (err) => conn.end(`ERR ${(err as Error).message.replace(/\s+/g, " ")}\n`)
-    );
+    let buf = "";
+    let asked = false;
+    conn.setTimeout(PASS_WAIT_MS, () => conn.destroy());
+    conn.on("data", (d) => {
+      if (asked) return;
+      buf += d.toString("utf8");
+      const nl = buf.indexOf("\n");
+      if (nl < 0 && buf.length < 256) return;
+      asked = true;
+      const pass = (nl < 0 ? buf : buf.slice(0, nl)).trim();
+      if (!admitted.has(pass)) {
+        conn.end("ERR this run may no longer use GitHub: another run replaced it on its session, or it has ended\n");
+        return;
+      }
+      source.get().then(
+        (t) => conn.end(`OK ${t}\n`),
+        (err) => conn.end(`ERR ${(err as Error).message.replace(/\s+/g, " ")}\n`)
+      );
+    });
     conn.on("error", () => conn.destroy());
   });
   server.unref(); // never what keeps the worker process alive
@@ -55,6 +84,12 @@ export function startTokenBroker(source: InstallationTokenSource): TokenBroker {
   return {
     sock,
     ready,
+    admit: () => {
+      const pass = randomUUID();
+      admitted.add(pass);
+      return pass;
+    },
+    revoke: (pass) => void admitted.delete(pass),
     close: () => {
       server.close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -94,6 +129,7 @@ export function writeGithubHelpers(binDir: string, o: { realGh?: string; nodeBin
     `#!${node}
 const net = require("node:net");
 const c = net.connect(process.env.SYNAP_GH_SOCK || "");
+c.write((process.env.SYNAP_GH_RUN || "") + "\\n");
 let buf = "";
 c.on("data", (d) => (buf += d));
 c.on("error", (e) => { console.error("synap-gh-token: " + e.message); process.exit(1); });

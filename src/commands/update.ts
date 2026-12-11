@@ -12,12 +12,18 @@
  * Mac are restarted too. It says what happens when no waker service is
  * installed. From npx's cache or from source it installs nothing: it says the
  * one global install instead.
+ *
+ * The same update runs without a terminal (plan d8d386c6 §2): from pod admin's
+ * "Update now" (the waker's host job `cli_update`, lib/host/cli-update.ts),
+ * and on its own when the pod refuses this synap as too old and the person
+ * switched "Update automatically" on (`runAutoUpdate`, at most once an hour).
  */
 
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { log, banner } from "../utils/logger.js";
+import { writeSecretFile } from "../lib/atomic-file.js";
 import type { RunCommand } from "./waker.js";
 import type { ServiceDeps } from "./worker-service.js";
 
@@ -40,6 +46,14 @@ export interface UpdateDeps {
   refreshWaker: (args: string[]) => Promise<number | null>;
   say?: (line: string) => void;
   warn?: (line: string) => void;
+  /** The version npm just installed, or null when it cannot be read. */
+  installedVersion?: () => Promise<string | null>;
+  /**
+   * Called once the new synap is installed, BEFORE the waker's service is
+   * rewritten and restarted (the restart ends the waker, and a host job it runs
+   * with it): what the `cli_update` job reports its result from.
+   */
+  onInstalled?: (version: string | null) => Promise<void>;
 }
 
 /** The update, without the process around it. Answers the exit code. */
@@ -60,6 +74,7 @@ export async function runUpdate(d: UpdateDeps): Promise<number> {
     warn(`npm ${args.join(" ")} failed (${code === null ? "it did not start" : `exit ${code}`}): nothing was restarted.`);
     return 1;
   }
+  if (d.onInstalled) await d.onInstalled(d.installedVersion ? await d.installedVersion() : null);
 
   const { installedWakerOptions, restartWakerService, wakerInstallArgs, wakerServiceFile, WAKER_LABEL, WAKER_UNIT } = await import("./waker.js");
   if (wakerServiceFile(d.service.home, d.service.platform)) {
@@ -120,23 +135,98 @@ function run(cmd: string, args: string[]): Promise<number | null> {
   });
 }
 
-export async function update(): Promise<void> {
-  banner();
-  log.heading("Update");
+/** npm's global prefix (`npm prefix -g`), or null. */
+function npmGlobalPrefix(): Promise<string | null> {
+  return new Promise((resolve) =>
+    execFile("npm", ["prefix", "-g"], { timeout: 30_000 }, (err, stdout) => resolve(err ? null : String(stdout).trim() || null))
+  );
+}
+
+/** The update's real doors on this computer: npm, the services, the newly installed synap. */
+export async function liveUpdateDeps(): Promise<UpdateDeps> {
   const ws = await import("./worker-service.js");
-  const code = await runUpdate({
+  return {
     synapPath: path.resolve(process.argv[1] ?? ""),
     service: ws.liveDeps(),
     npm: (args) => run("npm", args),
     // The synap npm just installed: `<npm prefix -g>/bin/synap` (Mac, Linux), never this process's own path.
     refreshWaker: async (args) => {
-      const prefix = await new Promise<string | null>((resolve) =>
-        execFile("npm", ["prefix", "-g"], { timeout: 30_000 }, (err, stdout) => resolve(err ? null : String(stdout).trim() || null))
-      );
+      const prefix = await npmGlobalPrefix();
       const bin = prefix ? path.join(prefix, "bin", "synap") : null;
       return bin && fs.existsSync(bin) ? run(bin, args) : null;
     },
-  });
+    installedVersion: async () => {
+      const prefix = await npmGlobalPrefix();
+      if (!prefix) return null;
+      try {
+        const pkg = JSON.parse(fs.readFileSync(path.join(prefix, "lib", "node_modules", "@synap-core", "cli", "package.json"), "utf8")) as { version?: unknown };
+        return typeof pkg.version === "string" ? pkg.version : null;
+      } catch {
+        // Not where npm puts it on Mac and Linux: the version is unknown, not an error.
+        return null;
+      }
+    },
+  };
+}
+
+export async function update(): Promise<void> {
+  banner();
+  log.heading("Update");
+  const code = await runUpdate(await liveUpdateDeps());
   log.blank();
   if (code !== 0) process.exit(code);
+}
+
+let updateChain: Promise<unknown> = Promise.resolve();
+/**
+ * `runUpdate`, one at a time in this process: "Update now" (`cli_update`) and
+ * the automatic update never run two `npm install -g` at once.
+ */
+export function runUpdateLocked(d: UpdateDeps): Promise<number> {
+  const next = updateChain.then(() => runUpdate(d));
+  // empty-ok: only the queue's link; the caller awaits `next` and gets its failure itself.
+  updateChain = next.catch(() => undefined);
+  return next;
+}
+
+/** An automatic update runs at most this often on a computer. */
+export const AUTO_UPDATE_EVERY_MS = 60 * 60_000;
+
+/** Where the last automatic update's start is kept: a waker restarted by that update must not run another at once. */
+export function autoUpdateFile(home: string): string {
+  return path.join(home, ".synap", "waker", "auto-update.json");
+}
+
+/**
+ * The automatic update (the person's "Update automatically" is on and the pod
+ * refused this synap as too old): `synap update`, unless one started less than
+ * {@link AUTO_UPDATE_EVERY_MS} ago, or while work runs on this computer
+ * (`busy`: the restart would stop it; tried again at the next refusal). Its
+ * start is written BEFORE it runs: the update restarts the waker that runs it.
+ */
+export async function runAutoUpdate(d: {
+  home: string;
+  now?: () => number;
+  update: () => Promise<number>;
+  say: (line: string) => void;
+  /** What runs on this computer now, or null when nothing does. */
+  busy?: () => string | null;
+}): Promise<"ran" | "not-due" | "busy"> {
+  if (d.busy?.()) return "busy";
+  const now = (d.now ?? Date.now)();
+  const file = autoUpdateFile(d.home);
+  let last = 0;
+  try {
+    const at = (JSON.parse(fs.readFileSync(file, "utf8")) as { at?: unknown }).at;
+    if (typeof at === "number") last = at;
+  } catch {
+    // No earlier automatic update here.
+  }
+  if (now - last < AUTO_UPDATE_EVERY_MS) return "not-due";
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  writeSecretFile(file, JSON.stringify({ at: now }));
+  d.say("updating synap on its own (\"Update automatically\" is on for this computer)");
+  const code = await d.update();
+  if (code !== 0) d.say(`the automatic update did not finish (exit ${code}); it is tried again in an hour, or run \`synap update\``);
+  return "ran";
 }
