@@ -11,7 +11,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { McpReplyCappedError, type McpCallClient } from "../lib/mcp-call.js";
 import { claimRun, heldRoomLine, SUPERSEDED_ROOM_LINE, type RunClaim } from "./worker-claim.js";
-import { createWorker, type ExecFn, type WorkerDeps } from "./worker.js";
+import { createWorker, type ExecFn, type WorkerDeps, type WorkerOptions } from "./worker.js";
 import { stateDir } from "./worker-state.js";
 
 const S = "aaaaaaaa-0000-4000-8000-000000000001";
@@ -115,6 +115,8 @@ function pod() {
     capped: false,
     /** The session declares a design outcome (a `--bg` run). */
     design: false,
+    /** The handed list is cut at its cap (`countIsLowerBound`). */
+    lowerBound: false,
     /** The pod's clock on its replies (the `Date` header), when set. */
     podDate: undefined as string | undefined,
     /** What orient hands this agent (a hand-back is `{resume: true, quietSince}`). */
@@ -131,7 +133,11 @@ function pod() {
         if (state.capped) throw new McpReplyCappedError("synap_orient", 99_999, 16_000, null, headers);
         return {
           isError: false,
-          text: JSON.stringify({ startHere: { handedToYou: { count: state.item ? 1 : 0, items: state.item ? [state.item] : [] } } }),
+          text: JSON.stringify({
+            startHere: {
+              handedToYou: { count: state.item ? 1 : 0, countIsLowerBound: state.lowerBound, items: state.item ? [state.item] : [] },
+            },
+          }),
           headers,
         };
       }
@@ -166,10 +172,11 @@ const mk = (
   p: ReturnType<typeof pod>,
   claim: (sessionId: string, proc: string) => Promise<RunClaim>,
   lines: string[] = [],
-  extra: Partial<WorkerDeps> = {}
+  extra: Partial<WorkerDeps> = {},
+  wopts: Partial<WorkerOptions> = {}
 ) => {
   const worker = createWorker(
-    { agent: AGENT, cwd: root, claudeBin: longClaude(), protocols: "code,work-folder", workRoot: path.join(root, "work") },
+    { agent: AGENT, cwd: root, claudeBin: longClaude(), protocols: "code,work-folder", workRoot: path.join(root, "work"), ...wopts },
     {
       mcp: p.mcp,
       podUrl: "https://pod.example",
@@ -305,71 +312,93 @@ describe("a run the poll says was replaced (X-Synap-Fenced)", () => {
     expect(p.calls.filter((c) => c.tool === "synap_post_message" && c.args.content === SUPERSEDED_ROOM_LINE)).toHaveLength(1);
   }, 30_000);
 
-  it("handed away then back (a plain item gone one tick, then present): a FRESH run, gated by the claim; a hand-back the claim refused is used up", async () => {
+  /**
+   * As the waker runs it: a `--once` worker claims S (the pod granting it at `claimedAt`), its HEARTBEAT
+   * hears the fence from a reply whose list is `listed` (cut at its cap with `capped`), and the process ends.
+   */
+  const onceReplaced = async (p: ReturnType<typeof pod>, o: { claimedAt?: string; listed: Record<string, unknown> | null; capped?: boolean }) => {
+    const w1 = mk(p, async () => ({ kind: "claimed", epoch: 1, ...(o.claimedAt ? { claimedAt: o.claimedAt } : {}) }), [], {}, { once: true });
+    await w1.tick();
+    await until(() => fs.existsSync(path.join(out, "gh-env")));
+    p.state.fenced = w1.state.runs[S].process!;
+    p.state.item = o.listed;
+    p.state.lowerBound = o.capped ?? false;
+    await w1.heartbeat();
+    await w1.waitForChildren();
+    expect(w1.state.runs[S].status).toBe("superseded");
+    p.state.fenced = undefined;
+    p.state.lowerBound = false;
+    return w1;
+  };
+  /** The waker's NEXT `--once` worker (a new instance, the state file its memory), its claims counted. */
+  const nextWorker = (p: ReturnType<typeof pod>) => {
+    const c = { asked: 0 };
+    const w = mk(p, async () => (c.asked++, { kind: "claimed" as const, epoch: 2 }), [], {}, { once: true });
+    return { w, c };
+  };
+
+  it("an older pod (no handedAt): S missing from the very reply that fenced it is a hand-away; the next --once worker that finds S handed starts a FRESH run", async () => {
     const p = pod();
-    const { w, c } = await replaced(p);
-    const claims = c.asked;
-    // Handed to another agent: gone from this agent's list for a tick.
-    p.state.item = null;
-    await w.tick();
-    expect(w.state.runs[S].leftAt).toBeDefined();
-    // Handed back while another run still holds it: one claim, nothing starts, and that hand-back is used up.
+    const w1 = await onceReplaced(p, { listed: null });
+    expect(w1.state.runs[S].leftAt).toBeDefined();
     p.state.item = { id: S, goal: "g" };
-    c.answer = { kind: "held", heldBy: { process: "other-box:9:1", computer: "devbox" } };
-    await w.tick();
-    await w.tick();
-    expect(c.asked).toBe(claims + 1);
-    expect(lines()).toEqual(["started"]);
-    // Away and back again, the session free: a FRESH run (a new conversation, never `--resume`).
-    p.state.item = null;
-    await w.tick();
-    p.state.item = { id: S, goal: "g" };
-    c.answer = { kind: "claimed", epoch: 3 };
+    const { w, c } = nextWorker(p);
     await w.tick();
     await until(() => lines().length === 2);
+    expect(c.asked).toBe(1);
     expect(lines()).toEqual(["started", "started"]);
-    expect(w.state.runs[S].status).toBe("running");
     w.stop();
     await w.waitForChildren();
   }, 30_000);
 
-  it("the pod says when this agent was put back on the roster (handedAt, pod clock): newer than when it was replaced (pod clock too) is a hand-back, even with this computer's clock an hour ahead", async () => {
-    const p = pod();
-    // The pod's clock runs an hour behind this computer's.
-    const podNow = Date.now() - 3_600_000;
-    p.state.podDate = new Date(podNow).toUTCString();
-    const { w, c } = await replaced(p);
-    const replacedAt = w.state.runs[S].supersededAt!;
-    expect(Date.parse(replacedAt)).toBe(Date.parse(p.state.podDate));
-    const claims = c.asked;
-    // On the roster all along (handedAt older than the replacement, or equal): nothing, no claim.
-    for (const handedAt of [new Date(podNow - 60_000).toISOString(), replacedAt]) {
-      p.state.item = { id: S, goal: "g", handedAt };
+  it("an older pod: S still listed by the fencing reply (taken over by this same agent elsewhere), or missing from a list cut at its cap: never a hand-back", async () => {
+    for (const fence of [{ listed: { id: S, goal: "g" } }, { listed: null, capped: true }]) {
+      fs.rmSync(path.join(home, ".synap"), { recursive: true, force: true });
+      fs.rmSync(path.join(out, "runs.log"), { force: true });
+      fs.rmSync(path.join(out, "gh-env"), { force: true });
+      const p = pod();
+      const w1 = await onceReplaced(p, fence);
+      expect(w1.state.runs[S].leftAt).toBeUndefined();
+      p.state.item = { id: S, goal: "g" };
+      const { w, c } = nextWorker(p);
       await w.tick();
+      await w.tick();
+      expect(c.asked).toBe(0);
+      expect(lines()).toEqual(["started"]);
     }
-    expect(c.asked).toBe(claims);
+  }, 40_000);
+
+  it("handedAt (pod clock) after the replaced run's claim (pod clock) is a hand-back, even when the laptop heard of its replacement only after it (asleep through X -> Y -> X); before the claim it is not", async () => {
+    const p = pod();
+    const claimedAt = Date.now() - 2 * 3_600_000;
+    // The laptop slept: the fence reaches it an hour after the hand-back.
+    p.state.podDate = new Date(claimedAt + 60 * 60_000).toUTCString();
+    await onceReplaced(p, { claimedAt: new Date(claimedAt).toISOString(), listed: { id: S, goal: "g", handedAt: new Date(claimedAt + 10 * 60_000).toISOString() } });
+    // Handed before the claim (a takeover by this same agent keeps the old handedAt): nothing.
+    p.state.item = { id: S, goal: "g", handedAt: new Date(claimedAt - 60_000).toISOString() };
+    const early = nextWorker(p);
+    await early.w.tick();
+    expect(early.c.asked).toBe(0);
     expect(lines()).toEqual(["started"]);
-    // Put back on the roster after it (pod clock, still before this computer's "now"): a FRESH run.
-    p.state.item = { id: S, goal: "g", handedAt: new Date(podNow + 30 * 60_000).toISOString() };
-    await w.tick();
+    // Handed back after the claim (and before the fence was heard): a FRESH run.
+    p.state.item = { id: S, goal: "g", handedAt: new Date(claimedAt + 10 * 60_000).toISOString() };
+    const back = nextWorker(p);
+    await back.w.tick();
     await until(() => lines().length === 2);
-    expect(c.asked).toBe(claims + 1);
+    expect(back.c.asked).toBe(1);
     expect(lines()).toEqual(["started", "started"]);
-    w.stop();
-    await w.waitForChildren();
+    back.w.stop();
+    await back.w.waitForChildren();
   }, 30_000);
 
-  it("with handedAt from the pod, an absence alone is not a hand-back (the pod's roster time decides)", async () => {
+  it("with handedAt from the pod, a hand-away seen at the fence does not decide: the roster time does", async () => {
     const p = pod();
-    p.state.podDate = new Date().toUTCString();
-    const { w, c } = await replaced(p);
-    const claims = c.asked;
-    const handedAt = new Date(Date.now() - 3_600_000).toISOString();
-    p.state.item = null;
+    const claimedAt = Date.now() - 3_600_000;
+    await onceReplaced(p, { claimedAt: new Date(claimedAt).toISOString(), listed: null });
+    p.state.item = { id: S, goal: "g", handedAt: new Date(claimedAt - 60_000).toISOString() };
+    const { w, c } = nextWorker(p);
     await w.tick();
-    p.state.item = { id: S, goal: "g", handedAt };
-    await w.tick();
-    expect(c.asked).toBe(claims);
+    expect(c.asked).toBe(0);
     expect(lines()).toEqual(["started"]);
   }, 30_000);
 

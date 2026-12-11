@@ -621,6 +621,23 @@ export function isDesignSession(getSessionText: string): boolean {
 }
 
 
+/**
+ * The session ids an orient reply hands this agent, and whether the list was
+ * cut at its cap (`countIsLowerBound`); undefined when it cannot be read.
+ */
+export function handedSnapshot(orientText: string | undefined): { ids: Set<string>; capped: boolean } | undefined {
+  if (orientText === undefined) return undefined;
+  // empty-ok: an unreadable reply tells nothing about which sessions left; the caller notes no absence.
+  try {
+    const items = parseHandedToYou(orientText);
+    const block = findKey(JSON.parse(orientText), "handedToYou") as { countIsLowerBound?: unknown };
+    return { ids: new Set(items.map((i) => i.id)), capped: block.countIsLowerBound === true };
+  } catch {
+    // Unreadable (or a bound / paused agent): nothing can be told from it.
+    return undefined;
+  }
+}
+
 /** The run params that name a repository — the ones the pod's dispatch path mounts (`repoInputs`, external-agent-executor.ts). */
 export const REPO_PARAM_KEYS = ["repo", "repos", "branch"] as const;
 
@@ -1277,28 +1294,29 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   let outdated = false;
   /** Sessions whose claim another live run held, this tick (step 2b reads it). */
   const heldNow = new Set<string>();
-  const claimSession = async (sessionId: string, proc: string): Promise<boolean> => {
+  const claimSession = async (sessionId: string, proc: string): Promise<{ ok: boolean; claimedAt?: string }> => {
     let c: RunClaim;
     try {
       c = await claim(sessionId, proc);
     } catch (err) {
       log(`session ${sessionId}: not launched: ${(err as Error).message}; asked again next tick`);
-      return false;
+      return { ok: false };
     }
     if (c.kind === "outdated") {
       outdated = true;
       sayOnce(`outdated:${c.minimum ?? ""}`, cliOutdatedLine(c));
-      return false;
+      return { ok: false };
     }
     outdated = false;
-    if (c.kind !== "held") return true;
+    if (c.kind === "claimed") return { ok: true, ...(c.claimedAt ? { claimedAt: c.claimedAt } : {}) };
+    if (c.kind !== "held") return { ok: true };
     heldNow.add(sessionId);
     const holder = c.heldBy.process ?? "another run";
     const key = `held:${sessionId}:${holder}`;
-    if (saidOnce.has(key)) return false;
+    if (saidOnce.has(key)) return { ok: false };
     sayOnce(key, `session ${sessionId}: not launched: another run works it (${holder}${c.heldBy.computer ? ` on ${c.heldBy.computer}` : ""}); asked again every tick`);
     await postRoomLine(sessionId, heldRoomLine(os.hostname(), c.heldBy), `worker-held:${agent}:${sessionId}:${holder}`);
-    return false;
+    return { ok: false };
   };
 
   /**
@@ -1510,7 +1528,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     // conversation per run, kept across resumes, instead of a new MCP transport id each launch.
     const runSessionId = resumeId ?? randomUUID();
     const processIdentity = runProcessIdentity(now());
-    if (!opts.dryRun && !(await claimSession(item.id, processIdentity))) return false;
+    const claimed: { ok: boolean; claimedAt?: string } = opts.dryRun ? { ok: true } : await claimSession(item.id, processIdentity);
+    if (!claimed.ok) return false;
     const mcpConfigPath = writeRunMcpConfig(
       stateDir(agent),
       // A resume runs the model its first launch said; a fresh run's is known once it starts.
@@ -1542,6 +1561,9 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       workDir,
       treeDir,
       process: processIdentity,
+      // When the pod granted this launch the session, on its clock; an older pod's claim says none: the launch,
+      // 5 s early (this computer's clock), so a hand-back made just before it never reads as one after it.
+      claimedAt: claimed.claimedAt ?? new Date(now() - 5_000).toISOString(),
       // Which worker holds it: a second worker of this agent leaves it alone while this one lives.
       worker: THIS_PROCESS,
     };
@@ -1926,9 +1948,12 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
    * `superseded` (`supersededEnd`), never resumed. A run of another worker of
    * this agent is left to that worker's poll.
    */
-  const stopFenced = async (headers: Headers | undefined) => {
+  const stopFenced = async (headers: Headers | undefined, orientText?: string) => {
     const keys = new Set(fencedProcesses(headers?.get(FENCED_HEADER)));
     if (!keys.size) return;
+    // What that same reply hands this agent: a replaced session it no longer lists was handed away (`leftAt`).
+    // Not readable, or cut at its cap (`countIsLowerBound`): absent cannot be told from not shown, so nothing is noted.
+    const listed = handedSnapshot(orientText);
     // When it was replaced, on the POD's clock (the reply's Date), so it compares with the pod's `handedAt`
     // whatever this computer's clock says; this computer's clock only when the reply has no readable Date.
     const podDate = Date.parse(headers?.get("date") ?? "");
@@ -1940,6 +1965,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       const bg = rec.mode === "bg" && !!rec.bgId;
       if (!stopPrint && !bg && !orphans.has(rec.sessionId)) continue;
       rec.supersededAt = replacedAt;
+      if (listed && !listed.capped && !listed.ids.has(rec.sessionId)) rec.leftAt = replacedAt;
       revokePass(rec.sessionId);
       save();
       log(`session ${rec.sessionId}: another run took this session over; this run (${rec.process}) is stopped and never resumed`);
@@ -1968,7 +1994,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     try {
       const res = await deps.mcp.call("synap_orient", { only: "handedToYou" }, { headers: pollHeaders() });
       if (res.isError) log(`heartbeat refused: ${res.text.slice(0, 160)}`);
-      await stopFenced(res.headers);
+      await stopFenced(res.headers, res.isError ? undefined : res.text);
     } catch (err) {
       // A reply too long for the cap still reached the pod, headers and all.
       if (err instanceof McpReplyCappedError) await stopFenced(err.headers);
@@ -2012,7 +2038,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     // The stamp rides on this poll only: it is what tells the pod a process serves this agent.
     const { text: res, headers } = await readHandedOrient();
     // Runs another run replaced: stopped before anything else.
-    await stopFenced(headers);
+    await stopFenced(headers, res);
     // 0. Run ends the pod has not heard yet (a write that failed, a restart mid-write): retried.
     for (const rec of Object.values(state.runs)) if (rec.unsettled) await settleOwed(rec);
     const items = parseHandedToYou(res);
@@ -2024,10 +2050,6 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     const gone = Object.keys(state.refused ?? {}).filter((id) => !handed.has(id));
     for (const id of gone) delete state.refused![id];
     if (gone.length) save();
-    // A replaced session no longer handed to this agent: noted, so its coming back is a hand-back (step 2b).
-    const left = Object.values(state.runs).filter((r) => r.status === "superseded" && !r.leftAt && !handed.has(r.sessionId));
-    for (const r of left) r.leftAt = iso();
-    if (left.length) save();
 
     // 1. Runs a usage limit cut off: resumed first, on an account with room.
     for (const rec of Object.values(state.runs)) {
@@ -2083,9 +2105,13 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       if (free() <= 0) break;
       const rec = state.runs[item.id];
       if (rec?.status !== "superseded") continue;
-      const since = rec.signalSince ?? rec.supersededAt ?? rec.finishedAt ?? rec.startedAt;
-      const wentStale = item.resume === true && !!item.quietSince && Date.parse(item.quietSince) > Date.parse(since);
-      const handedBack = item.handedAt !== undefined ? Date.parse(item.handedAt) > Date.parse(since) : !!rec.leftAt || wentStale;
+      // Put on this agent's roster after the pod granted the replaced run its claim (both on the pod's clock):
+      // a laptop that slept through X -> Y -> X hears of its replacement only after the hand-back, so "when
+      // it heard" is never the measure. A takeover by this same agent leaves handedAt older: not back.
+      const claimedAt = rec.signalSince ?? rec.claimedAt ?? new Date(Date.parse(rec.launchedAt ?? rec.startedAt) - 5_000).toISOString();
+      const staleSince = rec.signalSince ?? rec.supersededAt ?? rec.finishedAt ?? rec.startedAt;
+      const wentStale = item.resume === true && !!item.quietSince && Date.parse(item.quietSince) > Date.parse(staleSince);
+      const handedBack = item.handedAt !== undefined ? Date.parse(item.handedAt) > Date.parse(claimedAt) : !!rec.leftAt || wentStale;
       if (!handedBack) {
         if (!rec.supersededSaid) {
           rec.supersededSaid = true;

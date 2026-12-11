@@ -4,7 +4,7 @@
  * (`runProcessIdentity`, the `X-Synap-Process` its MCP config carries):
  *
  *   POST /api/hub/focus-sessions/:id/run-claim  {process}
- *     200 {epoch}                       → launch; every older run of the session is replaced
+ *     200 {epoch, claimedAt}            → launch; every older run of the session is replaced
  *     409 {code: "RUN_HELD", heldBy}    → another live run works it: launch nothing
  *     426 {code: "cli_outdated", …}    → this synap is too old for the pod: launch nothing (`synap update`)
  *     404                               → a pod older than the claim: launch as before
@@ -26,7 +26,8 @@ export interface RunHolder {
 }
 
 export type RunClaim =
-  | { kind: "claimed"; epoch?: number }
+  /** `claimedAt`: when the pod granted it, on the pod's clock (absent from an older pod's answer). */
+  | { kind: "claimed"; epoch?: number; claimedAt?: string }
   /** A pod older than the claim door: the run launches as it did before. */
   | { kind: "unsupported" }
   | { kind: "held"; heldBy: RunHolder }
@@ -61,13 +62,19 @@ export async function claimRun(o: {
   });
   if (res.status === 404) return { kind: "unsupported" };
   const text = await res.text();
-  let body: { epoch?: unknown; code?: unknown; heldBy?: RunHolder; error?: unknown } = {};
+  let body: { epoch?: unknown; claimedAt?: unknown; code?: unknown; heldBy?: RunHolder; error?: unknown } = {};
   try {
     body = JSON.parse(text);
   } catch {
     // Not JSON: said below with the status.
   }
-  if (res.ok) return { kind: "claimed", ...(typeof body.epoch === "number" ? { epoch: body.epoch } : {}) };
+  if (res.ok) {
+    return {
+      kind: "claimed",
+      ...(typeof body.epoch === "number" ? { epoch: body.epoch } : {}),
+      ...(typeof body.claimedAt === "string" && Number.isFinite(Date.parse(body.claimedAt)) ? { claimedAt: body.claimedAt } : {}),
+    };
+  }
   if (res.status === 409 && body.code === RUN_HELD_CODE) return { kind: "held", heldBy: body.heldBy ?? {} };
   const outdated = cliOutdatedOf(res.status, body);
   if (outdated) return { kind: "outdated", ...outdated };
