@@ -184,6 +184,7 @@ let updateChain: Promise<unknown> = Promise.resolve();
  */
 export function runUpdateLocked(d: UpdateDeps): Promise<number> {
   const next = updateChain.then(() => runUpdate(d));
+  // empty-ok: only the queue's link; the caller awaits `next` and gets its failure itself.
   updateChain = next.catch(() => undefined);
   return next;
 }
