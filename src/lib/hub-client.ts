@@ -1244,6 +1244,20 @@ function errorWorkspace(body: unknown, cfg: HubConfig): string | undefined {
   return typeof sent === "string" && sent.length > 0 ? sent : cfg.workspaceId;
 }
 
+/**
+ * Answers the pod served from its idempotency store (`X-Idempotent-Replay:
+ * true`): the write had already landed, this is its first answer again. A
+ * caller says "already sent", never "created", for one of these.
+ */
+const replayedAnswers = new WeakSet<object>();
+
+export function wasReplayed(res: unknown): boolean {
+  return typeof res === "object" && res !== null && replayedAnswers.has(res);
+}
+
+/** The one line a command prints for a replayed answer. */
+export const REPLAYED_NOTICE = "already sent; replayed the first answer";
+
 export async function hubPost(
   path: string,
   body: unknown,
@@ -1251,7 +1265,13 @@ export async function hubPost(
   // Default 15s suits CRUD doors. Capability runs invoke external provider APIs
   // (often several sequential calls) and legitimately take longer — callers
   // override (e.g. `cap run` passes 90s).
-  timeoutMs = 15_000
+  timeoutMs = 15_000,
+  // `Idempotency-Key` for the write (the pod replays its first 2xx for the
+  // same key and body): `itemIdempotencyKey` (lib/idempotency-key.ts). Best
+  // effort: the pod's store is in memory (LRU, 5,000 entries, lost on a pod
+  // restart), a response that mentions a secret is never kept, and this
+  // client retries only on 429. `wasReplayed` tells a replay from a first answer.
+  opts: { idempotencyKey?: string } = {}
 ): Promise<unknown> {
   const res = await hubFetchWithRetry(
     `${cfg.podUrl}/api/hub${path}`,
@@ -1261,6 +1281,7 @@ export async function hubPost(
         Authorization: `Bearer ${cfg.apiKey}`,
         "Content-Type": "application/json",
         ...sessionHeaders(cfg),
+        ...(opts.idempotencyKey ? { "Idempotency-Key": opts.idempotencyKey } : {}),
       },
       body: JSON.stringify(body),
     },
@@ -1274,7 +1295,15 @@ export async function hubPost(
       workspaceId: errorWorkspace(body, cfg),
     });
   }
-  return res.json();
+  const json = await res.json();
+  if (
+    res.headers.get("X-Idempotent-Replay") === "true" &&
+    typeof json === "object" &&
+    json !== null
+  ) {
+    replayedAnswers.add(json);
+  }
+  return json;
 }
 
 /**
