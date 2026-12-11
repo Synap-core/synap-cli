@@ -1828,6 +1828,12 @@
             "takesValue": "required"
           },
           {
+            "flags": "--source-id <id>",
+            "long": "--source-id",
+            "description": "Stable identity of the imported folder (1-200 of A-Za-z0-9._:-). Default: derived from the folder's absolute path, so re-importing the same folder updates the same entities. Pass the same id if you move or rename the folder.",
+            "takesValue": "required"
+          },
+          {
             "flags": "--dry-run",
             "long": "--dry-run",
             "description": "Preview only — do not write",
