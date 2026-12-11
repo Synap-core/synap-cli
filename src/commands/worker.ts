@@ -81,6 +81,7 @@ import {
 import { findOnPath, startTokenBroker, writeGithubHelpers, type TokenBroker } from "./worker-github-broker.js";
 import { claimRun, heldRoomLine, type RunClaim } from "./worker-claim.js";
 import { cliOutdatedLine, OUTDATED_POLL_MS } from "../lib/cli-outdated.js";
+import { TRUSTED_FOLDERS_ENV } from "./waker.js";
 import { ensureTreeFolder, sweepTreeFolder, treeFolderFor, type GitFn } from "./worker-worktrees.js";
 import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS, parseInterval } from "./worker-timeouts.js";
 import {
@@ -156,6 +157,12 @@ export interface WorkerOptions {
   engine?: WorkerEngine;
   /** How long a print run may take before it is stopped (defaults: `worker-timeouts.ts`, per engine kind). */
   runTimeout?: string;
+  /**
+   * The folders whose project settings a Claude run may load (default: the
+   * worker's `--cwd`); a run anywhere else loads only the person's own
+   * (`claudeRunArgs`). `workerCommand` reads them from `SYNAP_TRUSTED_FOLDERS`.
+   */
+  trustedFolders?: string[];
   /**
    * Run only this computer's host jobs (installs, updates, removals and checks
    * the person approved on the pod), no agent: a server's `synap-host` user.
@@ -334,6 +341,55 @@ export const DESIGN_EXTRA_TOOLS = ["Artifact", "ToolSearch"];
 export const WORK_FOLDER_EXTRA_TOOLS = ["Skill"];
 
 /**
+ * The folders whose project settings a run may load (plan d8d386c6 §3), from
+ * `SYNAP_TRUSTED_FOLDERS` (a JSON list the waker passes from the computer's
+ * `trustedFolders` on the pod). Absent: undefined (the worker then trusts its
+ * `--cwd`, as the pod's default). `~` is the home folder; a relative entry is
+ * dropped. A value that is not a list of strings trusts NOTHING (never
+ * widens): `problem` says so.
+ */
+export function trustedFoldersFrom(
+  value: string | undefined,
+  home: string = os.homedir()
+): { folders?: string[]; problem?: string } {
+  if (value === undefined) return {};
+  let list: unknown;
+  try {
+    list = JSON.parse(value);
+  } catch {
+    list = undefined;
+  }
+  if (!Array.isArray(list) || !list.every((f) => typeof f === "string")) {
+    return { folders: [], problem: `${TRUSTED_FOLDERS_ENV} is not a list of folders; no folder is trusted` };
+  }
+  const folders = (list as string[])
+    .map((f) => (f === "~" ? home : f.startsWith("~/") ? path.join(home, f.slice(2)) : f))
+    .filter((f) => path.isAbsolute(f));
+  return { folders };
+}
+
+/** `p` with symlinks resolved as far as it exists (a run's folder is made only at launch). */
+function realish(p: string): string {
+  const abs = path.resolve(p);
+  for (let d = abs, rest: string[] = []; ; rest.unshift(path.basename(d)), d = path.dirname(d)) {
+    try {
+      return path.join(fs.realpathSync(d), ...rest);
+    } catch {
+      if (path.dirname(d) === d) return abs;
+    }
+  }
+}
+
+/** Whether folder `dir` is one of `roots` or inside one. */
+export function insideTrustedFolder(dir: string, roots: readonly string[]): boolean {
+  const d = realish(dir);
+  return roots.some((root) => {
+    const rel = path.relative(realish(root), d);
+    return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+  });
+}
+
+/**
  * THE argv of a Claude Code run, a print run (`claude -p`, stream-json) or a
  * design run (`claude --bg`). Every run gets `--strict-mcp-config`: only the
  * run's own MCP config (`runMcpConfig`) connects, never a project's `.mcp.json`
@@ -341,6 +397,12 @@ export const WORK_FOLDER_EXTRA_TOOLS = ["Skill"];
  * through them, and a new project server stops a `--bg` run on a prompt nobody
  * answers). Permissions: a tool outside the list is never asked about (print:
  * `acceptEdits` with the tools listed; bg: `dontAsk`, which denies it).
+ *
+ * A run whose folder is not a trusted one (`trusted: false`, plan d8d386c6 §3)
+ * loads the person's own settings only (`--setting-sources user`): never the
+ * folder's `.claude/settings.json` hooks, env or helpers. Never `--bare`: it
+ * skips the subscription login (OAuth, keychain), and runs here have no API key.
+ * Flags: https://code.claude.com/docs/en/cli-reference
  */
 export function claudeRunArgs(p: {
   mode: "print" | "bg";
@@ -351,9 +413,11 @@ export function claudeRunArgs(p: {
   sessionId: string;
   skipPermissions?: boolean;
   allowedTools: string[];
+  /** The run's folder is a trusted one (`insideTrustedFolder`): its project settings load. */
+  trusted: boolean;
 }): string[] {
   const conversation = p.resumeId ? ["--resume", p.resumeId] : ["--session-id", p.sessionId];
-  const mcp = ["--strict-mcp-config", "--mcp-config", p.mcpConfigPath];
+  const mcp = ["--strict-mcp-config", "--mcp-config", p.mcpConfigPath, ...(p.trusted ? [] : ["--setting-sources", "user"])];
   if (p.mode === "bg") {
     return [
       "--bg",
@@ -939,6 +1003,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     engine.kind === "program" ? DEFAULT_RUN_TIMEOUT_MS : DEFAULT_CLAUDE_RUN_TIMEOUT_MS
   );
   const runTimeoutLabel = opts.runTimeout ?? `${runTimeoutMs / 60_000}m`;
+  const trustedFolders = opts.trustedFolders ?? [cwd];
 
   const mcpServer = RUN_MCP_SERVER;
   /** `once` for a `--once` worker: on its poll, its runs' config and their end report. */
@@ -1493,6 +1558,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         sessionId: runSessionId,
         skipPermissions: opts.skipPermissions,
         allowedTools: [...allowed, ...DESIGN_EXTRA_TOOLS],
+        trusted: insideTrustedFolder(cwd, trustedFolders),
       });
       if (opts.dryRun) {
         record.status = "done";
@@ -1529,6 +1595,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       sessionId: runSessionId,
       skipPermissions: opts.skipPermissions,
       allowedTools: [...allowed, ...(workDir ? WORK_FOLDER_EXTRA_TOOLS : [])],
+      trusted: insideTrustedFolder(runCwd, trustedFolders),
     });
 
     if (opts.dryRun) {
@@ -1551,7 +1618,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     children.set(item.id, child);
     record.pid = child.pid;
     save();
-    log(`${what} ${protocol} session ${item.id} (pid ${child.pid})${on}${workDir ? ` in ${workDir}` : ""}${treeDir ? ` in ${treeDir}` : ""}`);
+    const untrusted = args.includes("--setting-sources") ? " · not a trusted folder: its project settings are not loaded" : "";
+    log(`${what} ${protocol} session ${item.id} (pid ${child.pid})${on}${workDir ? ` in ${workDir}` : ""}${treeDir ? ` in ${treeDir}` : ""}${untrusted}`);
 
     let buffered = "";
     let end: RunEnd = {};
@@ -2192,7 +2260,10 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   const pin = checkEnginePin(os.homedir(), agent, engine);
   if (pin.status === "pinned") say(`recorded what runs for ${agent}: ${engineLine(engine)} (~/.synap/worker/${agent}/engine.json)`);
   if (pin.status === "version") say(`${agent}'s template moved from ${pin.from ?? "built in"} to ${pin.to ?? "built in"}; the same command runs`);
-  const worker = createWorker({ ...opts, engine }, { mcp, podUrl: cfg.podUrl, apiKey: cfg.apiKey, selfAgentId });
+  // The folders this computer's person trusts (the waker passes them from the pod); absent: --cwd.
+  const trusted = trustedFoldersFrom(process.env[TRUSTED_FOLDERS_ENV]);
+  if (trusted.problem) say(trusted.problem);
+  const worker = createWorker({ ...opts, engine, trustedFolders: trusted.folders }, { mcp, podUrl: cfg.podUrl, apiKey: cfg.apiKey, selfAgentId });
 
   let stopping = false;
   const stop = () => {

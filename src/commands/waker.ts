@@ -69,6 +69,8 @@ export interface WakeList {
     name: string | null;
     /** The person's "Update automatically" switch for this computer (absent: off). */
     autoUpdate?: boolean;
+    /** The folders whose project settings a run may load (absent: the worker's `--cwd`). */
+    trustedFolders?: string[];
   };
   wakesAgents: boolean;
   leaseMs: number;
@@ -183,8 +185,11 @@ export function parseWakerInterval(
 export interface WakerDeps {
   podUrl: string;
   computerKey: string;
-  /** Starts `synap worker --agent <name> --once`; `done` resolves when it exits, `stop` asks it to end. */
-  startWorker: (name: string) => { done: Promise<number | null>; stop?: () => void };
+  /**
+   * Starts `synap worker --agent <name> --once`, with the computer's trusted
+   * folders when the pod said them; `done` resolves when it exits, `stop` asks it to end.
+   */
+  startWorker: (name: string, run?: { trustedFolders?: string[] }) => { done: Promise<number | null>; stop?: () => void };
   fetchImpl?: typeof fetch;
   saved?: () => Map<string, string>;
   /** The sessions a saved agent's worker refused by protocol (its state file); THROWS when that cannot be read. */
@@ -272,7 +277,7 @@ export function createWaker(deps: WakerDeps): Waker {
         // A session a runner was working is not recorded: once nobody runs it, it wakes the agent at once.
         woken.set(s.agentUserId, { sessions: handed.sessions.filter((x) => x.running !== true).map((x) => x.id), at: now() });
         say(`starting ${s.name} (${s.reason})`);
-        const { done, stop } = deps.startWorker(s.name);
+        const { done, stop } = deps.startWorker(s.name, { trustedFolders: list.computer.trustedFolders });
         const p = done
           .then((code) => {
             say(`${s.name}'s worker exited${code === null ? "" : ` ${code}`}`);
@@ -357,12 +362,13 @@ export function workerLogName(name: string): string {
 /**
  * The real worker start: this synap, `worker --agent <name> --once`, its output in ~/.synap/waker/<name>.log.
  * `wakerHosts`: the waker's own host runner runs, so the worker runs none (`WAKER_HOSTS_ENV`); only then is
- * the mark set, never by a waker whose host runner did not start.
+ * the mark set, never by a waker whose host runner did not start. `trustedFolders`: the computer's, as the
+ * pod said them (`SYNAP_TRUSTED_FOLDERS`); absent, the worker trusts its `--cwd`.
  */
 export function spawnWorker(
   name: string,
   extraArgs: string[] = [],
-  ctx: { nodePath?: string; synapPath?: string; home?: string; wakerHosts?: boolean } = {}
+  ctx: { nodePath?: string; synapPath?: string; home?: string; wakerHosts?: boolean; trustedFolders?: string[] } = {}
 ): { child: ChildProcess; done: Promise<number | null>; stop: () => void } {
   const home = ctx.home ?? os.homedir();
   const logDir = path.join(home, ".synap", "waker");
@@ -371,7 +377,7 @@ export function spawnWorker(
   const child = spawn(
     ctx.nodePath ?? process.execPath,
     [ctx.synapPath ?? path.resolve(process.argv[1] ?? ""), "worker", "--agent", name, "--once", ...extraArgs],
-    { stdio: ["ignore", out, out], env: workerEnvFromWaker(process.env, ctx.wakerHosts === true) }
+    { stdio: ["ignore", out, out], env: workerEnvFromWaker(process.env, ctx.wakerHosts === true, ctx.trustedFolders) }
   );
   const done = new Promise<number | null>((resolve) => {
     child.on("error", () => resolve(null));
@@ -380,12 +386,23 @@ export function spawnWorker(
   return { child, done, stop: () => void child.kill("SIGTERM") };
 }
 
-/** The environment of a worker the waker starts: the mark that the waker hosts, only when it does. */
-function workerEnvFromWaker(env: NodeJS.ProcessEnv, wakerHosts: boolean): NodeJS.ProcessEnv {
+/**
+ * The environment of a worker the waker starts: the mark that the waker hosts, only when it does, and the
+ * computer's trusted folders, only when the pod said them (never one inherited from the waker's own environment).
+ */
+export function workerEnvFromWaker(env: NodeJS.ProcessEnv, wakerHosts: boolean, trustedFolders?: string[]): NodeJS.ProcessEnv {
   const out = { ...env };
   delete out[WAKER_HOSTS_ENV];
-  return wakerHosts ? { ...out, [WAKER_HOSTS_ENV]: "1" } : out;
+  delete out[TRUSTED_FOLDERS_ENV];
+  return {
+    ...out,
+    ...(wakerHosts ? { [WAKER_HOSTS_ENV]: "1" } : {}),
+    ...(trustedFolders ? { [TRUSTED_FOLDERS_ENV]: JSON.stringify(trustedFolders) } : {}),
+  };
 }
+
+/** Where a worker the waker starts reads the computer's trusted folders (`trustedFoldersFrom`, worker.ts). */
+export const TRUSTED_FOLDERS_ENV = "SYNAP_TRUSTED_FOLDERS";
 
 // ─── the service (launchd), the same machinery as `synap worker install` ──────
 
@@ -576,7 +593,7 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
   const waker = createWaker({
     podUrl,
     computerKey,
-    startWorker: (name) => spawnWorker(name, extra, { wakerHosts: !!host }),
+    startWorker: (name, run) => spawnWorker(name, extra, { wakerHosts: !!host, trustedFolders: run?.trustedFolders }),
     // Its workers take the same --protocols: a session they refused wakes nothing.
     refused: (name) => refusedSessionIds(name, takes),
     // The poll (every 5-60 s) is the waker's timer: the report goes when due or when "Wakes agents" changed.
