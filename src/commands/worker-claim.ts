@@ -76,11 +76,11 @@ export async function claimRun(o: {
 
 /**
  * The room line, said once, of a session whose run here another run replaced:
- * that run may have finished the work, so nothing starts here again unless
- * someone asks.
+ * the session is that run's now (it answers the room), so nothing starts here
+ * again unless the session is handed back.
  */
 export const SUPERSEDED_ROOM_LINE =
-  "Another run took this session over, so the run here stopped. It starts here again only if someone writes in this room or hands the session back.";
+  "Another run took this session over, so the run here stopped. The session continues with that run; it starts here again only if the session is handed back.";
 
 /**
  * The room line of a launch that a live run holds. A holder on this same

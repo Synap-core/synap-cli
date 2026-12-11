@@ -115,6 +115,8 @@ function pod() {
     capped: false,
     /** The session declares a design outcome (a `--bg` run). */
     design: false,
+    /** What orient hands this agent (a hand-back is `{resume: true, quietSince}`). */
+    item: { id: S, goal: "g" } as Record<string, unknown>,
   };
   const mcp: McpCallClient = {
     async call(tool, args = {}, extras = {}) {
@@ -124,7 +126,7 @@ function pod() {
         if (state.capped) throw new McpReplyCappedError("synap_orient", 99_999, 16_000, null, headers);
         return {
           isError: false,
-          text: JSON.stringify({ startHere: { handedToYou: { count: 1, items: [{ id: S, goal: "g" }] } } }),
+          text: JSON.stringify({ startHere: { handedToYou: { count: 1, items: [state.item] } } }),
           headers,
         };
       }
@@ -272,7 +274,7 @@ describe("a run the poll says was replaced (X-Synap-Fenced)", () => {
     expect(p.calls.some((c) => c.tool === "synap_post_message" || c.tool === "synap_update_session")).toBe(false);
   }, 20_000);
 
-  it("a replaced session starts again here only on a NEW signal: the run that took over ending is none (no claim, no run, the room told once); a message while it holds the session is used up; a newer one starts a FRESH run", async () => {
+  it("a replaced session is the replacing run's: no claim, no run on its finishing or on a room message (the room told once); only a hand-back starts a FRESH run, a held one used up", async () => {
     const p = pod();
     let answer: RunClaim = { kind: "claimed", epoch: 1 };
     let asked = 0;
@@ -285,8 +287,11 @@ describe("a run the poll says was replaced (X-Synap-Fenced)", () => {
     expect(w.state.runs[S].status).toBe("superseded");
     p.state.fenced = undefined;
 
-    // The run that took over ended `done` elsewhere; the session stays handed. No new signal: nothing at all.
+    // The run that took over ended elsewhere, the session stays handed, and the person writes in the room:
+    // that message is the other run's to answer. Nothing here: no claim, no run.
     const claims = asked;
+    const t0 = Date.now();
+    p.state.room = [{ id: "m1", content: "please continue", timestamp: new Date(t0 + 60_000).toISOString(), routedTeammateId: "person" }];
     await w.tick();
     await w.tick();
     expect(asked).toBe(claims);
@@ -294,18 +299,17 @@ describe("a run the poll says was replaced (X-Synap-Fenced)", () => {
     const told = p.calls.filter((c) => c.tool === "synap_post_message" && c.args.content === SUPERSEDED_ROOM_LINE);
     expect(told).toHaveLength(1);
 
-    // A message in its room: one claim; another run holds it: nothing starts, and that message is used up.
+    // Handed back to this agent: one claim; another run holds it: nothing starts, and that hand-back is used up.
     answer = { kind: "held", heldBy: { process: "other-box:9:1", computer: "devbox" } };
-    const t0 = Date.now();
-    p.state.room = [{ id: "m1", content: "please continue", timestamp: new Date(t0 + 60_000).toISOString(), routedTeammateId: "person" }];
+    p.state.item = { id: S, goal: "g", resume: true, quietSince: new Date(t0 + 120_000).toISOString() };
     await w.tick();
     await w.tick();
     expect(asked).toBe(claims + 1);
     expect(lines()).toEqual(["started"]);
 
-    // A newer message once the session is free: a FRESH run (a new conversation, never `--resume` of the replaced one).
+    // Handed back again, the session free: a FRESH run (a new conversation, never `--resume` of the replaced one).
     answer = { kind: "claimed", epoch: 3 };
-    p.state.room.push({ id: "m2", content: "go", timestamp: new Date(t0 + 120_000).toISOString(), routedTeammateId: "person" });
+    p.state.item = { id: S, goal: "g", resume: true, quietSince: new Date(t0 + 180_000).toISOString() };
     await w.tick();
     await until(() => lines().length === 2);
     expect(lines()).toEqual(["started", "started"]);

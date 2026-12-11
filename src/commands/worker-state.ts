@@ -44,8 +44,8 @@ export function parseProtocols(list: string | undefined): ReadonlySet<WorkerProt
  * `limited`: cut off by a usage limit, waiting to be resumed on another account.
  * `superseded`: another run took its session over (the poll named it in
  * `X-Synap-Fenced`): stopped, its conversation never resumed; a fresh run
- * starts here only on a new signal (a room message, a hand-back) and a claim
- * that goes through (`tick`, step 2b).
+ * starts here only when the session is handed back and a claim goes through
+ * (`tick`, step 2b); a room message is the replacing run's.
  */
 export type RunStatus = "running" | "done" | "failed" | "limited" | "superseded";
 
@@ -94,7 +94,7 @@ export interface RunRecord {
   resumedQuietSince?: string;
   /** When the worker's poll said another run replaced this one (`X-Synap-Fenced`): it is being stopped. */
   supersededAt?: string;
-  /** A superseded run: the newest signal (room message, hand-back) a fresh run was already tried for. */
+  /** A superseded run: the newest hand-back (its `quietSince`) a fresh run was already tried for. */
   signalSince?: string;
   /** A superseded run: its room was told once why it does not start again here. */
   supersededSaid?: boolean;
