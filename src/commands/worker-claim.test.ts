@@ -199,6 +199,22 @@ describe("the worker claims a run before it launches it", () => {
     expect(lines.filter((l) => l.includes("not launched: another run works it"))).toHaveLength(1);
   });
 
+  it("cli_outdated: nothing starts, the update line is said once, and the worker polls slowly until a claim goes through", async () => {
+    const lines: string[] = [];
+    let answer: RunClaim = { kind: "outdated", minimum: "1.13.1", current: "1.12.0" };
+    const w = mk(pod(), async () => answer, lines);
+    await w.tick();
+    await w.tick();
+    expect(w.state.runs[S]).toBeUndefined();
+    expect(fs.existsSync(path.join(out, "runs.log"))).toBe(false);
+    expect(lines.filter((l) => l.includes("synap update"))).toHaveLength(1);
+    expect(w.outdated()).toBe(true);
+    answer = { kind: "claimed", epoch: 1 };
+    await w.tick();
+    expect(w.outdated()).toBe(false);
+    expect(w.state.runs[S].status).toBe("running");
+  });
+
   it("a claim that could not be made starts nothing (asked again next tick)", async () => {
     const lines: string[] = [];
     const w = mk(pod(), async () => {

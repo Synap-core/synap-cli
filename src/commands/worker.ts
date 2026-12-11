@@ -80,6 +80,7 @@ import {
 } from "./worker-github-app.js";
 import { findOnPath, startTokenBroker, writeGithubHelpers, type TokenBroker } from "./worker-github-broker.js";
 import { claimRun, heldRoomLine, type RunClaim } from "./worker-claim.js";
+import { cliOutdatedLine, OUTDATED_POLL_MS } from "../lib/cli-outdated.js";
 import { ensureTreeFolder, sweepTreeFolder, treeFolderFor, type GitFn } from "./worker-worktrees.js";
 import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS, parseInterval } from "./worker-timeouts.js";
 import {
@@ -910,6 +911,8 @@ export interface Worker {
   /** Runs this process holds no child of: background (design) runs, and print runs a previous worker left that are being stopped. */
   backgroundRunning(): number;
   stop(): void;
+  /** The pod refused this synap as too old at its last claim (`cli_outdated`): the loop polls slowly until a claim goes through. */
+  outdated(): boolean;
   readonly state: WorkerState;
 }
 
@@ -1189,6 +1192,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
    * claim is asked again next tick. A claim that could not be made: nothing
    * starts, asked again next tick.
    */
+  let outdated = false;
   const claimSession = async (sessionId: string, proc: string): Promise<boolean> => {
     let c: RunClaim;
     try {
@@ -1197,6 +1201,12 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       log(`session ${sessionId}: not launched: ${(err as Error).message}; asked again next tick`);
       return false;
     }
+    if (c.kind === "outdated") {
+      outdated = true;
+      sayOnce(`outdated:${c.minimum ?? ""}`, cliOutdatedLine(c));
+      return false;
+    }
+    outdated = false;
     if (c.kind !== "held") return true;
     const holder = c.heldBy.process ?? "another run";
     const key = `held:${sessionId}:${holder}`;
@@ -2027,6 +2037,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     heartbeat,
     state,
     backgroundRunning: () => bgRunning().length + orphans.size,
+    outdated: () => outdated,
     waitForChildren: async () => {
       while (children.size) {
         await Promise.all([...children.values()].map((c) => new Promise((r) => c.once("close", r))));
@@ -2252,7 +2263,9 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
       if (opts.once) throw err;
     }
     if (opts.once) break;
-    await new Promise((r) => setTimeout(r, Math.min(intervalMs * Math.max(1, failures), 10 * 60_000)));
+    // Refused as too old (`cli_outdated`): no new work starts, so poll slowly (still inside the live window of the runs it has).
+    const wait = worker.outdated() ? Math.max(intervalMs, OUTDATED_POLL_MS) : intervalMs;
+    await new Promise((r) => setTimeout(r, Math.min(wait * Math.max(1, failures), 10 * 60_000)));
   }
   if (opts.once) {
     say(`--once: waiting for the run(s) to finish`);

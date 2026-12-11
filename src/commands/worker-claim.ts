@@ -6,12 +6,14 @@
  *   POST /api/hub/focus-sessions/:id/run-claim  {process}
  *     200 {epoch}                       → launch; every older run of the session is replaced
  *     409 {code: "RUN_HELD", heldBy}    → another live run works it: launch nothing
+ *     426 {code: "cli_outdated", …}    → this synap is too old for the pod: launch nothing (`synap update`)
  *     404                               → a pod older than the claim: launch as before
  *
  * A replaced run learns it on the worker's poll (`X-Synap-Fenced`) and is
  * stopped; its writes are refused by the pod from the claim on.
  */
 
+import { cliOutdatedOf, type CliOutdated } from "../lib/cli-outdated.js";
 import { clientHeader, workerRunnerHeader } from "../lib/conversation-headers.js";
 
 /** From `@synap-core/types` once published (plan d8d386c6). */
@@ -27,7 +29,9 @@ export type RunClaim =
   | { kind: "claimed"; epoch?: number }
   /** A pod older than the claim door: the run launches as it did before. */
   | { kind: "unsupported" }
-  | { kind: "held"; heldBy: RunHolder };
+  | { kind: "held"; heldBy: RunHolder }
+  /** The pod needs a newer synap (`cli_outdated`): nothing starts until it is updated. */
+  | ({ kind: "outdated" } & CliOutdated);
 
 /**
  * Claim session `sessionId` for the launch `process`, on the agent's key. THROWS
@@ -65,6 +69,8 @@ export async function claimRun(o: {
   }
   if (res.ok) return { kind: "claimed", ...(typeof body.epoch === "number" ? { epoch: body.epoch } : {}) };
   if (res.status === 409 && body.code === RUN_HELD_CODE) return { kind: "held", heldBy: body.heldBy ?? {} };
+  const outdated = cliOutdatedOf(res.status, body);
+  if (outdated) return { kind: "outdated", ...outdated };
   throw new Error(`the pod refused the run claim (${res.status}${typeof body.code === "string" ? ` ${body.code}` : ""}): ${typeof body.error === "string" ? body.error : text.slice(0, 160)}`);
 }
 

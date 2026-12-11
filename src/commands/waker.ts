@@ -36,6 +36,7 @@ import path from "node:path";
 import { clientHeader, wakerRunnerHeader } from "../lib/conversation-headers.js";
 import { savedAgentsById } from "../lib/agents-config.js";
 import { liveHolder, takeProcessFile } from "../lib/process-group.js";
+import { cliOutdatedOf, CliOutdatedError, OUTDATED_POLL_MS } from "../lib/cli-outdated.js";
 import { parseInterval, REWAKE_MS } from "./worker-timeouts.js";
 
 /** How often the waker polls (and renews its lease). */
@@ -63,7 +64,12 @@ export interface WakeAgent {
 }
 
 export interface WakeList {
-  computer: { id: string; name: string | null };
+  computer: {
+    id: string;
+    name: string | null;
+    /** The person's "Update automatically" switch for this computer (absent: off). */
+    autoUpdate?: boolean;
+  };
   wakesAgents: boolean;
   leaseMs: number;
   agents: WakeAgent[];
@@ -88,6 +94,9 @@ export async function fetchWakeList(
   } catch {
     throw new Error(`the pod answered ${res.status} with a body that is not JSON: ${text.slice(0, 160)}`);
   }
+  // Too old for the pod: its own error, so the waker stops starting work and says `synap update` (plan d8d386c6 §2).
+  const outdated = cliOutdatedOf(res.status, body);
+  if (outdated) throw new CliOutdatedError(outdated);
   if (!res.ok) {
     const b = body as { error?: string; code?: string };
     if (res.status === 404) {
@@ -184,6 +193,12 @@ export interface WakerDeps {
   say?: (line: string) => void;
   /** Called after each good poll with what the pod said ("Wakes agents"); the device report rides here. Never awaited. */
   onPoll?: (list: WakeList) => void;
+  /**
+   * Runs `synap update` for a computer whose person switched "Update
+   * automatically" on, when the pod refused this synap as too old. It decides
+   * itself whether one is due (at most once an hour: `runAutoUpdate`).
+   */
+  autoUpdate?: () => Promise<void>;
 }
 
 export interface Waker {
@@ -206,9 +221,22 @@ export function createWaker(deps: WakerDeps): Waker {
     said.add(key);
     say(line);
   };
+  /** "Update automatically", as the last good poll said it (a refusal may say it too). */
+  let autoUpdate = false;
   return {
     async tick() {
-      const list = await fetchWakeList(deps.podUrl, deps.computerKey, deps.fetchImpl);
+      let list: WakeList;
+      try {
+        list = await fetchWakeList(deps.podUrl, deps.computerKey, deps.fetchImpl);
+      } catch (err) {
+        if (!(err instanceof CliOutdatedError)) throw err;
+        // Too old: nothing is started (the workers would be refused too); said once, while it lasts.
+        sayOnce("outdated", err.message);
+        if ((err.outdated.autoUpdate ?? autoUpdate) && deps.autoUpdate) await deps.autoUpdate();
+        throw err;
+      }
+      said.delete("outdated");
+      autoUpdate = list.computer.autoUpdate === true;
       try {
         deps.onPoll?.(list);
       // empty-ok: a device report never fails a poll
@@ -287,16 +315,22 @@ export async function runWakerLoop(opts: {
   const sleep = opts.sleep ?? abortableSleep;
   let failures = 0;
   while (!opts.signal.aborted) {
+    let outdated = false;
     try {
       await opts.waker.tick();
       failures = 0;
     } catch (err) {
-      failures++;
-      log(`poll failed (${failures} in a row): ${(err as Error).message}`);
+      // Too old for the pod: not a failed poll (the waker said it once); poll slowly until it is updated.
+      outdated = err instanceof CliOutdatedError;
+      if (!outdated) {
+        failures++;
+        log(`poll failed (${failures} in a row): ${(err as Error).message}`);
+      }
       if (opts.once) throw err;
     }
     if (opts.once) return opts.waker.waitForWorkers();
-    await sleep(Math.min(opts.intervalMs * Math.max(1, failures), WAKER_MAX_BACKOFF_MS), opts.signal);
+    const wait = outdated ? Math.max(opts.intervalMs, OUTDATED_POLL_MS) : opts.intervalMs * Math.max(1, failures);
+    await sleep(Math.min(wait, WAKER_MAX_BACKOFF_MS), opts.signal);
   }
   log("stopping: asking the workers it started to end");
   await opts.waker.stopWorkers();
@@ -547,6 +581,12 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
     refused: (name) => refusedSessionIds(name, takes),
     // The poll (every 5-60 s) is the waker's timer: the report goes when due or when "Wakes agents" changed.
     onPoll: (list) => void device.report(podUrl, computerKey, { wakesAgents: list.wakesAgents, hostsServices: !!host }),
+    // Too old for the pod, and its person switched "Update automatically" on: at most once an hour.
+    autoUpdate: async () => {
+      const { runAutoUpdate } = await import("./update.js");
+      const say = (l: string) => console.log(`[synap-waker] ${new Date().toISOString()} ${l}`);
+      await runAutoUpdate({ home: os.homedir(), say, update: async () => (await liveCliUpdate(say).update(async () => {})).code });
+    },
   });
   console.log(`[synap-waker] waking this computer's agents for ${podUrl}, every ${intervalMs / 1000}s`);
   const stop = new AbortController();
@@ -653,7 +693,8 @@ export function wakerServiceFile(home: string, platform: NodeJS.Platform): strin
 
 /**
  * The host runner beside the waker's poll, on the computer's key, the one
- * that adds agents (`addsAgents`). Its failures are said, never the poll's:
+ * that adds agents (`addsAgents`) and updates synap (`cliUpdate`: the update
+ * restarts the waker). Its failures are said, never the poll's:
  * a computer that does not install from the pod still wakes its agents.
  * Undefined when it cannot start (a broken host config).
  */
@@ -666,7 +707,7 @@ export async function startWakerHostRunner(
   const { createHostRunner, runHostLoop } = await import("../lib/host/runner.js");
   let deps: import("../lib/host/lease.js").RunnerDeps;
   try {
-    deps = createHostRunner({ podUrl, computerKey, log: say, device, addsAgents: true });
+    deps = createHostRunner({ podUrl, computerKey, log: say, device, addsAgents: true, cliUpdate: liveCliUpdate(say) });
   } catch (err) {
     say(`this computer's host jobs do not run: ${(err as Error).message}`);
     return undefined;
@@ -682,6 +723,26 @@ export async function startWakerHostRunner(
     } finally {
       release();
     }
+  };
+}
+
+/**
+ * How the waker updates synap: the one update path (`runUpdate`, `synap
+ * update`), its lines in the waker's log. Pod admin's "Update now" (`cli_update`)
+ * and the automatic update both run it.
+ */
+export function liveCliUpdate(say: (line: string) => void): import("../lib/host/cli-update.js").CliUpdateContext {
+  return {
+    update: async (onInstalled) => {
+      const { liveUpdateDeps, runUpdate } = await import("./update.js");
+      const warnings: string[] = [];
+      const warn = (l: string) => {
+        warnings.push(l);
+        say(l);
+      };
+      const code = await runUpdate({ ...(await liveUpdateDeps()), say, warn, onInstalled });
+      return { code, warnings };
+    },
   };
 }
 
