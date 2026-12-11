@@ -92,9 +92,9 @@ export interface RunRecord {
   model?: string;
   /** The quiet period (its `quietSince`, "" when the pod gave none) this run was last resumed for. */
   resumedQuietSince?: string;
-  /** When the worker's poll said another run replaced this one (`X-Synap-Fenced`): it is being stopped. */
+  /** When the worker's poll said another run replaced this one (`X-Synap-Fenced`), on the pod's clock (the reply's Date). */
   supersededAt?: string;
-  /** A superseded run: when a hand-back was last used up (a claim another run held); a stale hand-back must be newer. */
+  /** A superseded run: the hand-back last used up by a claim another run held (its `handedAt`, else this computer's time); a hand-back must be newer. */
   signalSince?: string;
   /** A superseded run: when a tick first saw its session no longer handed to this agent; handed again, it is a hand-back. */
   leftAt?: string;

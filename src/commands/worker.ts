@@ -183,6 +183,12 @@ export interface HandedItem {
   resume?: true;
   /** When it went quiet (ISO), with `resume`. */
   quietSince?: string;
+  /**
+   * When this agent was last put on the session's roster (ISO, the pod's
+   * clock). Absent from an older pod's items. From `@synap-core/types` once
+   * published (plan d8d386c6).
+   */
+  handedAt?: string;
 }
 
 // ─── pure helpers (tested) ────────────────────────────────────────────────────
@@ -238,7 +244,7 @@ export function parseHandedToYou(orientText: string): HandedItem[] {
     throw new Error(`orient did not return JSON: ${orientText.slice(0, 160)}`);
   }
   const block = findKey(data, "handedToYou") as
-    | { status?: string; items?: Array<{ id?: unknown; goal?: unknown; resume?: unknown; quietSince?: unknown }> }
+    | { status?: string; items?: Array<{ id?: unknown; goal?: unknown; resume?: unknown; quietSince?: unknown; handedAt?: unknown }> }
     | undefined;
   if (!block || typeof block !== "object") {
     throw new Error("orient carried no handedToYou block (pod too old, or not an agent key)");
@@ -249,12 +255,13 @@ export function parseHandedToYou(orientText: string): HandedItem[] {
     throw new Error("orient could not read handedToYou (status unavailable)");
   }
   return block.items
-    .filter((i): i is { id: string; goal?: unknown; resume?: unknown; quietSince?: unknown } => typeof i?.id === "string")
+    .filter((i): i is { id: string; goal?: unknown; resume?: unknown; quietSince?: unknown; handedAt?: unknown } => typeof i?.id === "string")
     .map((i) => ({
       id: i.id,
       goal: typeof i.goal === "string" ? i.goal : null,
       ...(i.resume === true ? { resume: true as const } : {}),
       ...(i.resume === true && typeof i.quietSince === "string" ? { quietSince: i.quietSince } : {}),
+      ...(typeof i.handedAt === "string" && Number.isFinite(Date.parse(i.handedAt)) ? { handedAt: i.handedAt } : {}),
     }));
 }
 
@@ -1922,13 +1929,17 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   const stopFenced = async (headers: Headers | undefined) => {
     const keys = new Set(fencedProcesses(headers?.get(FENCED_HEADER)));
     if (!keys.size) return;
+    // When it was replaced, on the POD's clock (the reply's Date), so it compares with the pod's `handedAt`
+    // whatever this computer's clock says; this computer's clock only when the reply has no readable Date.
+    const podDate = Date.parse(headers?.get("date") ?? "");
+    const replacedAt = Number.isFinite(podDate) ? new Date(podDate).toISOString() : iso();
     for (const rec of Object.values(state.runs)) {
       // The pod names each process as it keys it (host lowercased): compared the same way.
       if (rec.status !== "running" || rec.supersededAt || !rec.process || !keys.has(processKeyOf(rec.process))) continue;
       const stopPrint = replaceStops.get(rec.sessionId);
       const bg = rec.mode === "bg" && !!rec.bgId;
       if (!stopPrint && !bg && !orphans.has(rec.sessionId)) continue;
-      rec.supersededAt = iso();
+      rec.supersededAt = replacedAt;
       revokePass(rec.sessionId);
       save();
       log(`session ${rec.sessionId}: another run took this session over; this run (${rec.process}) is stopped and never resumed`);
@@ -2063,16 +2074,18 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     // 2b. Sessions whose run here was replaced (`superseded`): the session is the run's that took
     //     over (a room message is ITS to answer: it resumes with its context, and may have finished the
     //     work). This worker starts a FRESH run (never its old conversation) only when the session is
-    //     handed back to this agent: handed to it again after a tick it was not (`leftAt`), or gone stale
-    //     after it last looked (a `resume` item quiet since then). Otherwise no claim, and the room hears
-    //     once why nothing starts here. A session handed to this agent all along is never "back".
+    //     handed back to this agent: put on its roster again after it was replaced (`handedAt`, the pod's
+    //     clock, against `supersededAt`, the pod's too). A pod that sends no `handedAt`: handed to it again
+    //     after a tick it was not (`leftAt`), or gone stale after it last looked (a `resume` item quiet
+    //     since then). Otherwise no claim, and the room hears once why nothing starts here. A session
+    //     handed to this agent all along is never "back".
     for (const item of items) {
       if (free() <= 0) break;
       const rec = state.runs[item.id];
       if (rec?.status !== "superseded") continue;
       const since = rec.signalSince ?? rec.supersededAt ?? rec.finishedAt ?? rec.startedAt;
       const wentStale = item.resume === true && !!item.quietSince && Date.parse(item.quietSince) > Date.parse(since);
-      const handedBack = !!rec.leftAt || wentStale;
+      const handedBack = item.handedAt !== undefined ? Date.parse(item.handedAt) > Date.parse(since) : !!rec.leftAt || wentStale;
       if (!handedBack) {
         if (!rec.supersededSaid) {
           rec.supersededSaid = true;
@@ -2096,7 +2109,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       if (!started && heldNow.has(item.id) && state.runs[item.id]?.status === "superseded") {
         const r = state.runs[item.id];
         delete r.leftAt;
-        r.signalSince = iso();
+        r.signalSince = item.handedAt ?? iso();
         save();
       }
       if (started) launched++;

@@ -115,6 +115,8 @@ function pod() {
     capped: false,
     /** The session declares a design outcome (a `--bg` run). */
     design: false,
+    /** The pod's clock on its replies (the `Date` header), when set. */
+    podDate: undefined as string | undefined,
     /** What orient hands this agent (a hand-back is `{resume: true, quietSince}`). */
     item: { id: S, goal: "g" } as Record<string, unknown> | null,
   };
@@ -122,7 +124,10 @@ function pod() {
     async call(tool, args = {}, extras = {}) {
       calls.push({ tool, args, headers: extras.headers ?? {} });
       if (tool === "synap_orient") {
-        const headers = new Headers(state.fenced ? { "X-Synap-Fenced": state.fenced } : {});
+        const headers = new Headers({
+          ...(state.fenced ? { "X-Synap-Fenced": state.fenced } : {}),
+          ...(state.podDate ? { Date: state.podDate } : {}),
+        });
         if (state.capped) throw new McpReplyCappedError("synap_orient", 99_999, 16_000, null, headers);
         return {
           isError: false,
@@ -326,6 +331,46 @@ describe("a run the poll says was replaced (X-Synap-Fenced)", () => {
     expect(w.state.runs[S].status).toBe("running");
     w.stop();
     await w.waitForChildren();
+  }, 30_000);
+
+  it("the pod says when this agent was put back on the roster (handedAt, pod clock): newer than when it was replaced (pod clock too) is a hand-back, even with this computer's clock an hour ahead", async () => {
+    const p = pod();
+    // The pod's clock runs an hour behind this computer's.
+    const podNow = Date.now() - 3_600_000;
+    p.state.podDate = new Date(podNow).toUTCString();
+    const { w, c } = await replaced(p);
+    const replacedAt = w.state.runs[S].supersededAt!;
+    expect(Date.parse(replacedAt)).toBe(Date.parse(p.state.podDate));
+    const claims = c.asked;
+    // On the roster all along (handedAt older than the replacement, or equal): nothing, no claim.
+    for (const handedAt of [new Date(podNow - 60_000).toISOString(), replacedAt]) {
+      p.state.item = { id: S, goal: "g", handedAt };
+      await w.tick();
+    }
+    expect(c.asked).toBe(claims);
+    expect(lines()).toEqual(["started"]);
+    // Put back on the roster after it (pod clock, still before this computer's "now"): a FRESH run.
+    p.state.item = { id: S, goal: "g", handedAt: new Date(podNow + 30 * 60_000).toISOString() };
+    await w.tick();
+    await until(() => lines().length === 2);
+    expect(c.asked).toBe(claims + 1);
+    expect(lines()).toEqual(["started", "started"]);
+    w.stop();
+    await w.waitForChildren();
+  }, 30_000);
+
+  it("with handedAt from the pod, an absence alone is not a hand-back (the pod's roster time decides)", async () => {
+    const p = pod();
+    p.state.podDate = new Date().toUTCString();
+    const { w, c } = await replaced(p);
+    const claims = c.asked;
+    const handedAt = new Date(Date.now() - 3_600_000).toISOString();
+    p.state.item = null;
+    await w.tick();
+    p.state.item = { id: S, goal: "g", handedAt };
+    await w.tick();
+    expect(c.asked).toBe(claims);
+    expect(lines()).toEqual(["started"]);
   }, 30_000);
 
   it("gone stale after it last looked (a `resume` item quiet since then) is a hand-back too", async () => {
