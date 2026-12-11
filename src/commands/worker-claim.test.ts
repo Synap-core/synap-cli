@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { McpReplyCappedError, type McpCallClient } from "../lib/mcp-call.js";
-import { claimRun, heldRoomLine, type RunClaim } from "./worker-claim.js";
+import { claimRun, heldRoomLine, SUPERSEDED_ROOM_LINE, type RunClaim } from "./worker-claim.js";
 import { createWorker, type ExecFn, type WorkerDeps } from "./worker.js";
 import { stateDir } from "./worker-state.js";
 
@@ -246,10 +246,9 @@ describe("the worker claims a run before it launches it", () => {
 describe("a run the poll says was replaced (X-Synap-Fenced)", () => {
   const lines = () => fs.readFileSync(path.join(out, "runs.log"), "utf8").trim().split("\n");
 
-  it("whatever the host's case (the pod lowercases it): SIGINT, its GitHub pass revoked at once, ends superseded with only its end reported; never resumed; a later FRESH run only once its claim goes through", async () => {
+  it("whatever the host's case (the pod lowercases it): SIGINT, its GitHub pass revoked at once, ends superseded with only its end reported; its conversation never resumed", async () => {
     const p = pod();
-    let answer: RunClaim = { kind: "claimed", epoch: 1 };
-    const w = mk(p, async () => answer);
+    const w = mk(p, async () => ({ kind: "claimed", epoch: 1 }));
     await w.tick();
     await until(() => fs.existsSync(path.join(out, "gh-env")));
     const ghEnv = fs.readFileSync(path.join(out, "gh-env"), "utf8");
@@ -257,7 +256,6 @@ describe("a run the poll says was replaced (X-Synap-Fenced)", () => {
 
     // The record keeps this computer's host as it is; the header carries it in another case.
     p.state.fenced = `someone-else:1:1, ${w.state.runs[S].process!.toUpperCase()}`;
-    answer = { kind: "held", heldBy: { process: "other-box:9:1", computer: "devbox" } };
     await w.tick();
     // Revoked by the poll itself, before the run has even ended.
     const refused = await runToken(ghEnv);
@@ -272,16 +270,42 @@ describe("a run the poll says was replaced (X-Synap-Fenced)", () => {
     const ends = p.calls.filter((c) => c.headers["X-Synap-Runner-State"] === "ended");
     expect(ends.map((c) => c.tool)).toEqual(["synap_get_session"]);
     expect(p.calls.some((c) => c.tool === "synap_post_message" || c.tool === "synap_update_session")).toBe(false);
+  }, 20_000);
 
-    // A follow-up in its room never resumes its conversation; while another run holds the session nothing starts.
-    p.state.fenced = undefined;
-    p.state.room = [{ id: "m1", content: "please continue", timestamp: new Date(Date.now() + 60_000).toISOString(), routedTeammateId: "person" }];
+  it("a replaced session starts again here only on a NEW signal: the run that took over ending is none (no claim, no run, the room told once); a message while it holds the session is used up; a newer one starts a FRESH run", async () => {
+    const p = pod();
+    let answer: RunClaim = { kind: "claimed", epoch: 1 };
+    let asked = 0;
+    const w = mk(p, async () => (asked++, answer));
     await w.tick();
-    expect(lines()).toEqual(["started"]);
+    await until(() => fs.existsSync(path.join(out, "gh-env")));
+    p.state.fenced = w.state.runs[S].process!;
+    await w.tick();
+    await w.waitForChildren();
     expect(w.state.runs[S].status).toBe("superseded");
+    p.state.fenced = undefined;
 
-    // Once the claim goes through, a FRESH run starts (a new conversation, never `--resume` of the replaced one).
+    // The run that took over ended `done` elsewhere; the session stays handed. No new signal: nothing at all.
+    const claims = asked;
+    await w.tick();
+    await w.tick();
+    expect(asked).toBe(claims);
+    expect(lines()).toEqual(["started"]);
+    const told = p.calls.filter((c) => c.tool === "synap_post_message" && c.args.content === SUPERSEDED_ROOM_LINE);
+    expect(told).toHaveLength(1);
+
+    // A message in its room: one claim; another run holds it: nothing starts, and that message is used up.
+    answer = { kind: "held", heldBy: { process: "other-box:9:1", computer: "devbox" } };
+    const t0 = Date.now();
+    p.state.room = [{ id: "m1", content: "please continue", timestamp: new Date(t0 + 60_000).toISOString(), routedTeammateId: "person" }];
+    await w.tick();
+    await w.tick();
+    expect(asked).toBe(claims + 1);
+    expect(lines()).toEqual(["started"]);
+
+    // A newer message once the session is free: a FRESH run (a new conversation, never `--resume` of the replaced one).
     answer = { kind: "claimed", epoch: 3 };
+    p.state.room.push({ id: "m2", content: "go", timestamp: new Date(t0 + 120_000).toISOString(), routedTeammateId: "person" });
     await w.tick();
     await until(() => lines().length === 2);
     expect(lines()).toEqual(["started", "started"]);
@@ -343,10 +367,10 @@ describe("a run the poll says was replaced (X-Synap-Fenced)", () => {
 });
 
 describe("heldRoomLine", () => {
-  it("names the holder's computer, never a raw time; this computer's own run reads as still finishing", () => {
+  it("names the holder's computer, never a raw time; a run on this computer reads as an earlier run still finishing", () => {
     const other = heldRoomLine("MacBook-Pro.local", { process: "devbox:9:1", computer: "devbox", since: "2026-12-11T10:00:00.000Z" });
     expect(other).toBe("Not started on MacBook-Pro.local: a run on devbox works this session. It starts here only once that run has ended.");
     expect(other).not.toMatch(/\d{4}-\d{2}-\d{2}T/);
-    expect(heldRoomLine("MacBook-Pro.local", { process: "macbook-pro.local:42:1", computer: "MacBook Pro" })).toMatch(/previous run on MacBook-Pro\.local is still finishing/);
+    expect(heldRoomLine("MacBook-Pro.local", { process: "macbook-pro.local:42:1", computer: "MacBook Pro" })).toMatch(/an earlier run of this session on MacBook-Pro\.local is still finishing/);
   });
 });

@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { writeSecretFile } from "../lib/atomic-file.js";
-import { processAlive, sameProcess } from "../lib/process-group.js";
+import { sameProcess } from "../lib/process-group.js";
 import type { PendingSettle } from "./worker-run-report.js";
 import { REWAKE_MS } from "./worker-timeouts.js";
 
@@ -43,8 +43,9 @@ export function parseProtocols(list: string | undefined): ReadonlySet<WorkerProt
 /**
  * `limited`: cut off by a usage limit, waiting to be resumed on another account.
  * `superseded`: another run took its session over (the poll named it in
- * `X-Synap-Fenced`): stopped, its conversation never resumed; a later fresh
- * run starts only if its own claim goes through (`pickNew`).
+ * `X-Synap-Fenced`): stopped, its conversation never resumed; a fresh run
+ * starts here only on a new signal (a room message, a hand-back) and a claim
+ * that goes through (`tick`, step 2b).
  */
 export type RunStatus = "running" | "done" | "failed" | "limited" | "superseded";
 
@@ -93,6 +94,10 @@ export interface RunRecord {
   resumedQuietSince?: string;
   /** When the worker's poll said another run replaced this one (`X-Synap-Fenced`): it is being stopped. */
   supersededAt?: string;
+  /** A superseded run: the newest signal (room message, hand-back) a fresh run was already tried for. */
+  signalSince?: string;
+  /** A superseded run: its room was told once why it does not start again here. */
+  supersededSaid?: boolean;
   /** The latest launch's end, not yet recorded on the pod (`settle`): retried each tick until it lands. */
   unsettled?: PendingSettle;
   /** When the latest end was recorded on the pod. */
@@ -182,23 +187,20 @@ export function refusedSessionIds(agent: string, takes: ReadonlySet<WorkerProtoc
 }
 
 /**
- * The runs working on this computer now, across every agent's worker
- * (`~/.synap/worker/<agent>/state.json`): a run recorded `running` whose
- * worker is still that live process (`sameProcess`; a record from before
- * workers were recorded: its own pid alive). What restarting synap's services
- * would stop, so an update waits for it to be empty. A state file that cannot
- * be read is named in `unreadable`: not "no work".
+ * The runs working on this computer now, across the workers of the agents
+ * still saved here (`agents`; a folder left by a removed agent is not read):
+ * a run recorded `running` whose worker is still that live process, or (a
+ * record from before workers were recorded) whose own process is still the one
+ * it launched; both by `sameProcess`, so a reused pid is never taken for it.
+ * What restarting synap's services would stop, so an update waits for it to be
+ * empty. A state file that cannot be read is named in `unreadable`: not "no work".
  */
-export function liveRunsHere(home: string = os.homedir()): { runs: string[]; unreadable: string[] } {
+export function liveRunsHere(
+  agents: Iterable<string>,
+  home: string = os.homedir()
+): { runs: string[]; unreadable: string[] } {
   const root = path.join(home, ".synap", "worker");
   const out = { runs: [] as string[], unreadable: [] as string[] };
-  let agents: string[];
-  try {
-    agents = fs.readdirSync(root);
-  } catch {
-    // No worker ever ran here.
-    return out;
-  }
   for (const agent of agents) {
     const file = path.join(root, agent, "state.json");
     if (!fs.existsSync(file)) continue;
@@ -211,7 +213,9 @@ export function liveRunsHere(home: string = os.homedir()): { runs: string[]; unr
     }
     for (const r of Object.values(state.runs ?? {})) {
       if (r.status !== "running") continue;
-      const live = r.worker ? sameProcess(r.worker.pid, r.worker.startedAt) : processAlive(r.pid);
+      const live = r.worker
+        ? sameProcess(r.worker.pid, r.worker.startedAt)
+        : sameProcess(r.pid, Date.parse(r.launchedAt ?? r.startedAt));
       if (live) out.runs.push(`${agent}/${r.sessionId}`);
     }
   }

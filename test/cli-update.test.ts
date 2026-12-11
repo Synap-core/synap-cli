@@ -20,6 +20,14 @@ import type { ServiceDeps } from "../src/commands/worker-service.js";
 import { runJob, type RunnerDeps } from "../src/lib/host/lease.js";
 import { CLI_UPDATE_JOB_KIND, type LeasedCliUpdateJob } from "../src/lib/host/wire.js";
 
+const until = async (cond: () => boolean, ms = 3_000) => {
+  const t0 = Date.now();
+  while (!cond()) {
+    if (Date.now() - t0 > ms) throw new Error("timed out");
+    await new Promise((r) => setTimeout(r, 5));
+  }
+};
+
 const OUTDATED = { code: "cli_outdated", minimum: "1.13.1", current: "1.12.0" };
 const GOOD: WakeList = { computer: { id: "m-1", name: "CT112" }, wakesAgents: true, leaseMs: 120_000, agents: [{ agentUserId: "a-1", name: "a", sessions: [{ id: "s-1" }] }], unreadable: [] };
 
@@ -167,18 +175,25 @@ describe("an update never stops work running on this computer", () => {
     fs.writeFileSync(path.join(h, ".synap", "worker", agent, "state.json"), typeof state === "string" ? state : JSON.stringify(state));
   };
 
-  it("liveRunsHere: a run whose worker is still that live process; never one whose worker is gone; an unreadable state is not 'no work'", () => {
+  it("liveRunsHere: a run whose worker (or, recorded without one, whose own process) is still that live process; never a reused pid, a gone worker or a removed agent; an unreadable state is not 'no work'", () => {
     const h = home();
-    expect(liveRunsHere(h)).toEqual({ runs: [], unreadable: [] });
+    expect(liveRunsHere(["a", "b"], h)).toEqual({ runs: [], unreadable: [] });
+    const started = new Date(THIS_PROCESS.startedAt).toISOString();
     writeState(h, "a", {
       runs: {
         s1: { sessionId: "s1", status: "running", startedAt: "", worker: THIS_PROCESS },
         s2: { sessionId: "s2", status: "running", startedAt: "", worker: { pid: 999_999_9, startedAt: 1 } },
         s3: { sessionId: "s3", status: "done", startedAt: "", worker: THIS_PROCESS },
+        // Recorded without a worker: its own pid, checked against when it launched.
+        s4: { sessionId: "s4", status: "running", startedAt: started, launchedAt: started, pid: process.pid },
+        s5: { sessionId: "s5", status: "running", startedAt: "2020-01-01T00:00:00.000Z", launchedAt: "2020-01-01T00:00:00.000Z", pid: process.pid },
       },
     });
     writeState(h, "b", "{not json");
-    expect(liveRunsHere(h)).toEqual({ runs: ["a/s1"], unreadable: ["b"] });
+    // A folder left by an agent no longer saved here is never read.
+    writeState(h, "removed", { runs: { s9: { sessionId: "s9", status: "running", startedAt: "", worker: THIS_PROCESS } } });
+    writeState(h, "broken-removed", "{not json");
+    expect(liveRunsHere(["a", "b"], h)).toEqual({ runs: ["a/s1", "a/s4"], unreadable: ["b"] });
   });
 
   it("runAutoUpdate while work runs: not run, and not stamped (tried again at the next refusal)", async () => {
@@ -202,6 +217,28 @@ describe("an update never stops work running on this computer", () => {
     expect(await ctx.update(async () => {})).toEqual({ code: 0, warnings: [] });
     expect(slept).toHaveLength(2);
     expect(order).toEqual(["update"]);
+  });
+
+  it("Update now stops waiting when the job is stopped (looked at on every look), without updating", async () => {
+    const stop = new AbortController();
+    let looks = 0;
+    let updated = false;
+    const ctx = liveCliUpdate(() => {}, {
+      liveRuns: () => (looks++, { runs: ["a/s1"], unreadable: [] }),
+      sleep: async () => void (looks === 2 && stop.abort("stopped")),
+      update: async () => ((updated = true), 0),
+    });
+    const r = await ctx.update(async () => {}, { signal: stop.signal });
+    expect(r.code).toBe(1);
+    expect(looks).toBe(2);
+    expect(updated).toBe(false);
+  });
+
+  it("an agent state that cannot be read is named in what the job reports", async () => {
+    const ctx = liveCliUpdate(() => {}, { liveRuns: () => ({ runs: [], unreadable: ["b"] }), sleep: async () => {}, update: async () => 0 });
+    const r = await ctx.update(async () => {});
+    expect(r.code).toBe(1);
+    expect(r.warnings.join(" ")).toMatch(/Not updated: the state of agent b cannot be read/);
   });
 
   it("Update now with work still running after 30 minutes: not updated, said why, nothing stopped", async () => {
@@ -331,6 +368,28 @@ describe("the cli_update host job", () => {
     );
     expect(order).toEqual(["heartbeat running", "npm install", "finish done: installed 1.14.0, restarting", "restart"]);
     expect(body?.output).toEqual({ installed: "1.14.0" });
+  });
+
+  it("a stop asked on the pod while it waits for running work: reported stopped, nothing updated", async () => {
+    const order: string[] = [];
+    let beats = 0;
+    const h = {
+      ...hub(order),
+      heartbeat: async () => ({ leaseExpiresAt: new Date(Date.now() + 600_000).toISOString(), stopRequested: ++beats > 1, logsRequested: false }),
+    };
+    const body = await runJob(job, {
+      hub: h,
+      log: () => {},
+      heartbeatMs: 10,
+      cliUpdate: {
+        update: async (_installed, run) => {
+          await until(() => !!run?.signal?.aborted);
+          return { code: 1, warnings: [] };
+        },
+      },
+    } as unknown as RunnerDeps);
+    expect(body?.status).toBe("stopped");
+    expect(order.at(-1)).toBe("finish stopped: Stopped: a person asked to stop this update.");
   });
 
   it("an install that failed is reported failed with npm's words", async () => {

@@ -268,12 +268,16 @@ export async function runJob(job: LeasedJob, deps: RunnerDeps): Promise<FinishBo
     }
   }
   // A `cli_update` has no installation either: the one update path (cli-update.ts), its lease kept by this heartbeat.
+  // While it waits for running work to end, a stop asked on the pod, the lease lost or the runner stopping aborts `signal`.
   if (job.kind === CLI_UPDATE_JOB_KIND) {
+    const onAbort = () => stop.abort(ABORT_RUNNER_STOPPED);
+    deps.signal?.addEventListener("abort", onAbort);
     const timer = setInterval(() => void beat(), heartbeatEvery);
     try {
-      return await runCliUpdateJob(job, deps);
+      return await runCliUpdateJob(job, { ...deps, signal: stop.signal });
     } finally {
       clearInterval(timer);
+      deps.signal?.removeEventListener("abort", onAbort);
     }
   }
 

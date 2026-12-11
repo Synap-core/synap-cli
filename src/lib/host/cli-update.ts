@@ -9,7 +9,16 @@
  * sends. A failed install finishes `failed` with npm's words.
  */
 
-import { fitFinishBody, HostLeaseLostError, type FinishBody, type HostHub, type LeasedCliUpdateJob } from "./wire.js";
+import {
+  ABORT_LOST,
+  ABORT_RUNNER_STOPPED,
+  ABORT_STOPPED,
+  fitFinishBody,
+  HostLeaseLostError,
+  type FinishBody,
+  type HostHub,
+  type LeasedCliUpdateJob,
+} from "./wire.js";
 
 /** How this computer updates synap (the waker builds it on `runUpdate`; fakes in tests). */
 export interface CliUpdateContext {
@@ -17,7 +26,11 @@ export interface CliUpdateContext {
    * Runs the update; `onInstalled` is awaited once npm installed it, before
    * anything restarts. Answers the update's exit code and what it warned.
    */
-  update(onInstalled: (version: string | null) => Promise<void>): Promise<{ code: number; warnings: string[] }>;
+  update(
+    onInstalled: (version: string | null) => Promise<void>,
+    /** `signal`: the job was stopped, its lease lost, or the runner is stopping; looked at while it waits for running work. */
+    run?: { signal?: AbortSignal }
+  ): Promise<{ code: number; warnings: string[] }>;
 }
 
 /** The done text the pod shows (the wire contract's words). */
@@ -32,14 +45,26 @@ export function cliUpdateDoneText(version: string | null): string {
  */
 export async function runCliUpdateJob(
   job: LeasedCliUpdateJob,
-  d: { hub: Pick<HostHub, "heartbeat" | "finish">; log: (line: string) => void; cliUpdate?: CliUpdateContext }
+  d: {
+    hub: Pick<HostHub, "heartbeat" | "finish">;
+    log: (line: string) => void;
+    cliUpdate?: CliUpdateContext;
+    /** Aborted by the runner's heartbeat loop (`runJob`): a person asked to stop, the lease was lost, or the runner stops. */
+    signal?: AbortSignal;
+  }
 ): Promise<FinishBody | null> {
   const startedAt = Date.now();
   const say = (line: string) => d.log(`job ${job.id}: ${line}`);
   /** The finish already sent (from `onInstalled`), if any. */
   const sent: { body?: FinishBody } = {};
   const finish = async (status: FinishBody["status"], ok: boolean, detail: string, output?: Record<string, unknown>) => {
-    const body = fitFinishBody({ status, durationMs: Date.now() - startedAt, steps: [{ name: "update synap", ok, detail }], ...(output ? { output } : {}) });
+    const body = fitFinishBody({
+      status,
+      durationMs: Date.now() - startedAt,
+      steps: [{ name: "update synap", ok, detail }],
+      ...(output ? { output } : {}),
+      ...(status === "infra" ? { infraReason: detail } : {}),
+    });
     await d.hub.finish(job, body);
     say(`finished ${status}: ${detail}`);
     sent.body = { leaseId: job.leaseId, ...body };
@@ -50,9 +75,21 @@ export async function runCliUpdateJob(
     if (!d.cliUpdate) return await finish("failed", false, "This computer cannot update synap from pod admin. Run `synap update` on it.");
     const beat = await d.hub.heartbeat(job, "running");
     if (beat.stopRequested) return await finish("stopped", false, "a person asked to stop this job");
-    const r = await d.cliUpdate.update(async (version) => {
-      await finish("done", true, cliUpdateDoneText(version), version ? { installed: version } : undefined);
-    });
+    const r = await d.cliUpdate.update(
+      async (version) => {
+        await finish("done", true, cliUpdateDoneText(version), version ? { installed: version } : undefined);
+      },
+      { signal: d.signal }
+    );
+    if (!sent.body && d.signal?.aborted) {
+      const why = d.signal.reason;
+      if (why === ABORT_LOST) {
+        say("the lease was lost; not reported");
+        return null;
+      }
+      if (why === ABORT_RUNNER_STOPPED) return await finish("infra", false, "Not updated: synap stopped on this computer before the update began.");
+      if (why === ABORT_STOPPED) return await finish("stopped", false, "Stopped: a person asked to stop this update.");
+    }
     if (sent.body) {
       // Already reported: whatever the restart says is only this computer's log.
       if (r.code !== 0) say(`after the install: ${r.warnings.join(" ") || `exit ${r.code}`}`);

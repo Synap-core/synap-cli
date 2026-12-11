@@ -34,11 +34,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { clientHeader, wakerRunnerHeader } from "../lib/conversation-headers.js";
-import { savedAgentsById } from "../lib/agents-config.js";
+import { listAgents, savedAgentsById } from "../lib/agents-config.js";
 import { liveHolder, takeProcessFile } from "../lib/process-group.js";
 import { cliOutdatedOf, CliOutdatedError, OUTDATED_POLL_MS } from "../lib/cli-outdated.js";
 import { parseInterval, REWAKE_MS } from "./worker-timeouts.js";
 import { TRUSTED_FOLDERS_ENV, WAKER_HOSTS_ENV } from "./waker-env.js";
+import { liveRunsHere } from "./worker-state.js";
 
 export { TRUSTED_FOLDERS_ENV, WAKER_HOSTS_ENV };
 
@@ -604,6 +605,8 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
   // THE host runner of this computer: the workers it starts, and any worker while it runs, run
   // none (`wakerRunsHostJobs`), so its lease never waits behind theirs.
   const host = await startWakerHostRunner(podUrl, computerKey, device);
+  /** Why the automatic update waits, as last said (said again only when it changes). */
+  let autoBusySaid: string | null = null;
   const waker = createWaker({
     podUrl,
     computerKey,
@@ -615,15 +618,16 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
     // Too old for the pod, and its person switched "Update automatically" on: at most once an hour.
     autoUpdate: async () => {
       const { runAutoUpdate } = await import("./update.js");
-      const { liveRunsHere } = await import("./worker-state.js");
       const say = (l: string) => console.log(`[synap-waker] ${new Date().toISOString()} ${l}`);
       await runAutoUpdate({
         home: os.homedir(),
         say,
-        // Never while work runs here (the restart would stop it): asked again at the next refusal.
+        // Never while work runs here (the restart would stop it): asked again at the next refusal, said when it changes.
         busy: () => {
-          const live = liveRunsHere();
-          return live.runs.length || live.unreadable.length ? [...live.runs, ...live.unreadable].join(", ") : null;
+          const why = liveRunsLine(liveRunsOnThisComputer());
+          if (why !== autoBusySaid) say(why ? `not updating on its own yet: ${why}` : "nothing runs here any more: the automatic update can go");
+          autoBusySaid = why;
+          return why;
         },
         update: async () => (await liveCliUpdate(say).update(async () => {})).code,
       });
@@ -769,10 +773,24 @@ export async function startWakerHostRunner(
  * update`), its lines in the waker's log. Pod admin's "Update now" (`cli_update`)
  * and the automatic update both run it.
  */
+/** The agents saved on this computer: the only ones whose runs an update waits for. */
+function savedAgentNames(): string[] {
+  return [...new Set([...listAgents().map((a) => a.name), ...savedAgentsById().values()])];
+}
+
+/** What runs on this computer, as one line, or null when nothing does (and every agent's state could be read). */
+export function liveRunsLine(live: { runs: string[]; unreadable: string[] }): string | null {
+  const parts = [
+    ...(live.runs.length ? [`work is running (${live.runs.join(", ")})`] : []),
+    ...live.unreadable.map((a) => `the state of agent ${a} cannot be read (~/.synap/worker/${a}/state.json), so whether it works cannot be told`),
+  ];
+  return parts.length ? parts.join("; ") : null;
+}
+
 export function liveCliUpdate(
   say: (line: string) => void,
   o: {
-    /** The runs working on this computer now (`liveRunsHere`). */
+    /** The runs working on this computer now (`liveRunsHere` over the saved agents). */
     liveRuns?: () => { runs: string[]; unreadable: string[] };
     sleep?: (ms: number) => Promise<void>;
     /** The update itself (default: `runUpdateLocked` on the live doors). */
@@ -780,23 +798,30 @@ export function liveCliUpdate(
   } = {}
 ): import("../lib/host/cli-update.js").CliUpdateContext {
   return {
-    update: async (onInstalled) => {
+    update: async (onInstalled, run = {}) => {
       const warnings: string[] = [];
       const warn = (l: string) => {
         warnings.push(l);
         say(l);
       };
-      // The restart stops every run on this computer: the update waits for them to end (lead decision, plan d8d386c6 §2).
-      const liveRuns = o.liveRuns ?? (await import("./worker-state.js")).liveRunsHere;
+      // The restart stops every run on this computer: the update waits for them to end (lead decision, plan d8d386c6 §2),
+      // looking every 30 s (and whether it was asked to stop), at most 30 min.
+      const liveRuns = o.liveRuns ?? liveRunsOnThisComputer;
       const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
       for (let waited = 0; ; waited += UPDATE_WAIT_POLL_MS) {
+        if (run.signal?.aborted) return { code: 1, warnings };
         const live = liveRuns();
-        if (!live.runs.length && !live.unreadable.length) break;
+        const why = liveRunsLine(live);
+        if (!why) break;
         if (waited >= UPDATE_WAIT_MAX_MS) {
-          warn("Not updated: work was still running on this computer after 30 minutes. Try again once it has finished.");
+          warn(
+            live.runs.length
+              ? "Not updated: work was still running on this computer after 30 minutes. Try again once it has finished."
+              : `Not updated: ${why}.`
+          );
           return { code: 1, warnings };
         }
-        if (waited === 0) say(`waiting for the work running here to end before updating (${[...live.runs, ...live.unreadable.map((a) => `${a} (its state could not be read)`)].join(", ")})`);
+        if (waited === 0) say(`waiting before updating: ${why}`);
         await sleep(UPDATE_WAIT_POLL_MS);
       }
       const update =
@@ -808,6 +833,11 @@ export function liveCliUpdate(
       return { code: await update(onInstalled, warn), warnings };
     },
   };
+}
+
+/** `liveRunsHere` over the agents saved on this computer. */
+function liveRunsOnThisComputer(): { runs: string[]; unreadable: string[] } {
+  return liveRunsHere(savedAgentNames());
 }
 
 /** How long an update waits for the work running on this computer to end, and how often it looks. */

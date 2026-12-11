@@ -79,7 +79,7 @@ import {
   type InstallationTokenSource,
 } from "./worker-github-app.js";
 import { findOnPath, startTokenBroker, writeGithubHelpers, type TokenBroker } from "./worker-github-broker.js";
-import { claimRun, heldRoomLine, type RunClaim } from "./worker-claim.js";
+import { claimRun, heldRoomLine, SUPERSEDED_ROOM_LINE, type RunClaim } from "./worker-claim.js";
 import { cliOutdatedLine, OUTDATED_POLL_MS } from "../lib/cli-outdated.js";
 import { TRUSTED_FOLDERS_ENV } from "./waker-env.js";
 import { ensureTreeFolder, sweepTreeFolder, treeFolderFor, type GitFn } from "./worker-worktrees.js";
@@ -293,11 +293,11 @@ function launchRetryDue(rec: RunRecord, now: number): boolean {
 }
 
 /**
- * Sessions to launch now: never launched, due a relaunch (see above), or
- * whose run here was replaced (`superseded`): a FRESH run, never its old
- * conversation, and only if its claim goes through (the pod decides who may
- * run it). A `resume` item is never one of them: it continues its conversation
- * or waits (see `tick`), so an empty state file never relaunches every quiet session.
+ * Sessions to launch now: never launched, or due a relaunch (see above). A
+ * session whose run here was replaced (`superseded`) is not one of them: it
+ * starts again only on a new signal (`tick`, step 2b). A `resume` item is never
+ * one of them: it continues its conversation or waits (see `tick`), so an empty
+ * state file never relaunches every quiet session.
  */
 export function pickNew(
   items: HandedItem[],
@@ -310,7 +310,7 @@ export function pickNew(
     .filter((i) => {
       if (i.resume) return false;
       const rec = state.runs[i.id];
-      return !rec || rec.status === "superseded" || launchRetryDue(rec, now);
+      return !rec || launchRetryDue(rec, now);
     })
     .slice(0, slots);
 }
@@ -1268,6 +1268,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
    * starts, asked again next tick.
    */
   let outdated = false;
+  /** Sessions whose claim another live run held, this tick (step 2b reads it). */
+  const heldNow = new Set<string>();
   const claimSession = async (sessionId: string, proc: string): Promise<boolean> => {
     let c: RunClaim;
     try {
@@ -1283,6 +1285,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     }
     outdated = false;
     if (c.kind !== "held") return true;
+    heldNow.add(sessionId);
     const holder = c.heldBy.process ?? "another run";
     const key = `held:${sessionId}:${holder}`;
     if (saidOnce.has(key)) return false;
@@ -2051,6 +2054,54 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       if (account === null) continue;
       await launch(item, { kind: "fresh" }, shape.design, shape.protocol, account);
       launched++;
+    }
+
+    // 2b. Sessions whose run here was replaced (`superseded`): the run that took over may have
+    //     finished the work, so this worker starts a FRESH run (never its old conversation) only on a
+    //     NEW signal since it last looked: a room message from someone else, or the session handed
+    //     back. No signal: no claim, and the room hears once why nothing starts here.
+    for (const item of items) {
+      if (free() <= 0) break;
+      const rec = state.runs[item.id];
+      if (rec?.status !== "superseded") continue;
+      const since = rec.signalSince ?? rec.supersededAt ?? rec.finishedAt ?? rec.startedAt;
+      const handedBack = item.resume === true && !!item.quietSince && Date.parse(item.quietSince) > Date.parse(since);
+      let follow: RoomMessage[] = [];
+      if (!handedBack) {
+        try {
+          follow = await roomFollowUps(item.id, since);
+        } catch (err) {
+          const msg = (err as Error).message;
+          sayOnce(`room:${item.id}:${msg}`, `session ${item.id}: its room could not be read (${msg}); retried every tick`);
+          continue;
+        }
+      }
+      if (!handedBack && !follow.length) {
+        if (!rec.supersededSaid) {
+          rec.supersededSaid = true;
+          save();
+          log(`session ${item.id}: its run here was replaced; it starts here again only on a new message in its room or a hand-back`);
+          await postRoomLine(item.id, SUPERSEDED_ROOM_LINE, `worker-superseded:${agent}:${item.id}:${rec.process ?? ""}`);
+        }
+        continue;
+      }
+      if (!takesRecorded(rec)) {
+        await refuse(item.id, rec.mode === "bg" ? "code" : (rec.protocol ?? "code"), undefined);
+        continue;
+      }
+      const shape = await readShape(item.id);
+      if (shape === undefined) continue;
+      const account = await pick(shape.design);
+      if (account === null) continue;
+      // The newest signal it acted on: a claim another run holds now waits for a newer one.
+      const signal = handedBack ? item.quietSince! : follow[follow.length - 1].timestamp!;
+      heldNow.delete(item.id);
+      const started = await launch(item, { kind: "fresh" }, shape.design, shape.protocol, account);
+      if (!started && heldNow.has(item.id) && state.runs[item.id]?.status === "superseded") {
+        state.runs[item.id].signalSince = signal;
+        save();
+      }
+      if (started) launched++;
     }
 
     // 3. Finished runs with new room messages, or whose quiet session was handed back

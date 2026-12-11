@@ -75,15 +75,23 @@ export async function claimRun(o: {
 }
 
 /**
- * The room line of a launch that a live run holds. The claim is made on the
- * agent's own key, so a holder on this same computer is this agent's previous
- * run, still finishing; anywhere else, a run on that computer.
+ * The room line, said once, of a session whose run here another run replaced:
+ * that run may have finished the work, so nothing starts here again unless
+ * someone asks.
+ */
+export const SUPERSEDED_ROOM_LINE =
+  "Another run took this session over, so the run here stopped. It starts here again only if someone writes in this room or hands the session back.";
+
+/**
+ * The room line of a launch that a live run holds. A holder on this same
+ * computer is an earlier run here (this agent's, or another agent's on the
+ * same session), still finishing; anywhere else, a run on that computer.
  */
 export function heldRoomLine(host: string, heldBy: RunHolder): string {
   const holderHost = heldBy.process ? processKeyOf(heldBy.process).split(":")[0] : undefined;
   // This computer as a process key names it (`processIdentity`: sanitised, then lowercased).
   if (holderHost && holderHost === processKeyOf(processIdentity(host, 0, 0)).split(":")[0]) {
-    return `Not started yet: this session's previous run on ${host} is still finishing. A new run starts once it has ended.`;
+    return `Not started yet: an earlier run of this session on ${host} is still finishing. A new run starts once it has ended.`;
   }
   return `Not started on ${host}: a run on ${heldBy.computer ?? "another computer"} works this session. It starts here only once that run has ended.`;
 }
