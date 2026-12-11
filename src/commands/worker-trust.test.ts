@@ -146,7 +146,7 @@ describe("the waker hands the computer's trusted folders to the worker it starts
       agents: [{ agentUserId: "a-1", name: "a", sessions: [{ id: "s-1" }] }],
       unreadable: [],
     };
-    const started: Array<{ name: string; run?: { trustedFolders?: string[] } }> = [];
+    const started: Array<{ name: string; run?: { trustedFolders?: string[] | null } }> = [];
     const waker = createWaker({
       podUrl: "https://pod",
       computerKey: "k",
