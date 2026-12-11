@@ -803,6 +803,11 @@ program
       "is sent with that space as its own workspace (checked against your " +
       "key's grant). No product defaults."
   )
+  .option(
+    "--source-id <id>",
+    "Stable identity of the imported folder (1-200 of A-Za-z0-9._:-). Default: derived from the folder's absolute path, " +
+      "so re-importing the same folder updates the same entities. Pass the same id if you move or rename the folder."
+  )
   .option("--dry-run", "Preview only — do not write")
   .option("--yes", "Skip confirmation / auto-confirm store-first")
   .option("--session", "Link created entities to the active session")
