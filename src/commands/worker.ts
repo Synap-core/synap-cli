@@ -554,7 +554,12 @@ export const CODE_OUTPUT_KINDS = ["pull_request", "branch", "code"] as const;
 /**
  * Which protocol a handed session gets, from the `synap_get_session` read.
  *
- * A session that runs NO playbook is an ad-hoc hand-off ("start this on my
+ * The pod DECLARES it (`session.work`, decision 6b4012f0: what the session's
+ * playbook says); that is used whenever it is present. Only a pod that does
+ * not send it yet (an older one) is read by inference, below. `onSource` is
+ * told which of the two decided.
+ *
+ * Inference: a session that runs NO playbook is an ad-hoc hand-off ("start this on my
  * devbox"): the code protocol, exactly as before protocols existed. A PLAYBOOK
  * RUN (`session.playbookId`) is a process over pod data — Produce Content's
  * video edit, a CRM list, an interview — and gets the work-folder protocol,
@@ -565,7 +570,7 @@ export const CODE_OUTPUT_KINDS = ["pull_request", "branch", "code"] as const;
  * code from its first stage on. The goal text is never read. An unreadable
  * session THROWS: it is not "a code session".
  */
-export function sessionProtocol(getSessionText: string): WorkerProtocol {
+export function sessionProtocol(getSessionText: string, onSource?: (source: "declared" | "inferred") => void): WorkerProtocol {
   let data: unknown;
   try {
     data = JSON.parse(getSessionText);
@@ -578,11 +583,17 @@ export function sessionProtocol(getSessionText: string): WorkerProtocol {
     throw new Error("get_session carried no session");
   }
   const s = d.session as {
+    work?: unknown;
     playbookId?: unknown;
     metadata?: { params?: Record<string, unknown> } | null;
     expectedOutputs?: unknown;
     stages?: unknown;
   };
+  if ((WORKER_PROTOCOLS as readonly unknown[]).includes(s.work)) {
+    onSource?.("declared");
+    return s.work as WorkerProtocol;
+  }
+  onSource?.("inferred");
   if (typeof s.playbookId !== "string" || !s.playbookId) return "code";
 
   const params = s.metadata?.params;
@@ -1659,7 +1670,11 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       const s = await deps.mcp.call("synap_get_session", { sessionId, detail: "lean" });
       if (s.isError) throw new Error(`refused: ${s.text.slice(0, 160)}`);
       const design = isDesignSession(s.text);
-      const protocol = design ? "code" : sessionProtocol(s.text);
+      const protocol = design
+        ? "code"
+        : sessionProtocol(s.text, (source) =>
+            sayOnce(`work:${sessionId}`, `session ${sessionId}: work type ${source === "declared" ? "declared by the pod" : "inferred (the pod did not declare it)"}`)
+          );
       const channelId = findKey(JSON.parse(s.text), "channelId");
       return { design, protocol, channelId: typeof channelId === "string" && channelId ? channelId : null };
     } catch (err) {
