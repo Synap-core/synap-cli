@@ -606,6 +606,9 @@ export async function doctor(opts: DoctorOpts = {}): Promise<void> {
     });
   }
 
+  // ── (g) This computer's services: no per-agent worker service beside the waker ──
+  checks.push(await workerServicesCheckHere());
+
   await finish(checks, opts, {
     // Prefer the pod resolveHubConfig actually hit — health-check URL can lag
     // the active profile when the shell is env-pinned to another pod.
@@ -614,6 +617,37 @@ export async function doctor(opts: DoctorOpts = {}): Promise<void> {
     projectId: cfgResolved?.projectId,
     ...names,
   }, keyHealth, cfgResolved, podMove);
+}
+
+const WORKER_SERVICES_CHECK_NAME = "No old worker services";
+
+/**
+ * The per-agent worker services still on this computer (decision 99fec634:
+ * the waker is the only path). One left beside the waker keeps its agent
+ * "live" on the pod while it takes only what its own flags allow, so work
+ * handed to the agent can wait with nobody told (finding ac021115).
+ */
+export function workerServicesCheck(found: Array<{ label: string; agent?: string }> | { error: string }): CheckResult {
+  if ("error" in found) {
+    return { name: WORKER_SERVICES_CHECK_NAME, ok: false, unknown: true, detail: `could not read this computer's services (${found.error})` };
+  }
+  if (!found.length) return { name: WORKER_SERVICES_CHECK_NAME, ok: true, detail: "only the waker starts this computer's agents" };
+  return {
+    name: WORKER_SERVICES_CHECK_NAME,
+    ok: false,
+    detail: `${found.map((s) => `${s.label}${s.agent ? ` (agent ${s.agent})` : ""}`).join(", ")} still run${found.length === 1 ? "s" : ""} beside the waker: work handed to ${found.length === 1 ? "its agent" : "their agents"} that ${found.length === 1 ? "it does" : "they do"} not take is never started`,
+    // The switch is not read here: the wake list's read is the waker's poll and would stamp its lease.
+    fix: 'If "Wakes agents" is off for this computer in pod admin, turn it on first (the waker retires nothing while it is off); then run: synap waker install   (it retires them, keeping a copy under ~/.synap/retired/)',
+  };
+}
+
+async function workerServicesCheckHere(): Promise<CheckResult> {
+  try {
+    const { findWorkerServices } = await import("./worker-service.js");
+    return workerServicesCheck(await findWorkerServices(os.homedir(), process.platform));
+  } catch (err) {
+    return workerServicesCheck({ error: err instanceof Error ? err.message : String(err) });
+  }
 }
 
 /**

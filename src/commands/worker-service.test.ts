@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   buildServiceSpec,
   findServices,
+  findWorkerServices,
   installService,
   notMacMessage,
   parseDisabled,
@@ -12,6 +13,9 @@ import {
   parsePlist,
   plistPathFor,
   renderPlist,
+  retiredDir,
+  retireWorkerServices,
+  runsSynapWorker,
   serviceLabel,
   serviceStatuses,
   startServices,
@@ -419,5 +423,171 @@ describe("launchctl output", () => {
   it("reads the disabled labels", () => {
     const text = 'disabled services = {\n\t\t"com.a" => enabled\n\t\t"live.synap.worker-mac" => disabled\n\t\t"old" => true\n\t}';
     expect([...parseDisabled(text)].sort()).toEqual(["live.synap.worker-mac", "old"]);
+  });
+});
+
+// ─── retiring the per-agent services (decision 99fec634, finding ac021115) ────
+
+describe("retireWorkerServices: the waker is the only path, the old per-agent services go", () => {
+  /** A plist as the founder's Mac had it: another program's label shape kept apart by what it runs. */
+  const plist = (label: string, args: string[]) =>
+    `<plist version="1.0"><dict><key>Label</key><string>${label}</string><key>ProgramArguments</key><array>` +
+    args.map((a) => `<string>${a}</string>`).join("") +
+    `</array><key>StandardOutPath</key><string>/l/worker.log</string></dict></plist>`;
+  const put = (label: string, args: string[]) => {
+    const file = plistPathFor(home, label);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, plist(label, args));
+    return file;
+  };
+  const NVM_SYNAP = "/Users/a/.nvm/versions/node/v22.11.0/bin/synap";
+  const workerArgs = ["/n/node", NVM_SYNAP, "worker", "--agent", "claude-code", "--cwd", "/Users/a/synap-work", "--protocols", "work-folder"];
+  const NOW = Date.UTC(2026, 11, 13);
+  const STAMP = "2026-12-13T00-00-00-000Z";
+  const free = { busy: () => null, startable: () => true, now: () => NOW };
+
+  it("copies the file first (never over a copy), then stops, then removes, and says so with the flags the waker does not pass", async () => {
+    const file = put("live.synap.worker-mac", workerArgs);
+    ld.loaded.set("live.synap.worker-mac", { plist: file, pid: 9095 });
+    const kept = path.join(retiredDir(home), `${STAMP}-live.synap.worker-mac.plist`);
+    const copiedBeforeStop: boolean[] = [];
+    const run = ld.run;
+    const out = await retireWorkerServices({
+      service: {
+        ...deps,
+        launchctl: async (args) => {
+          if (args[0] === "bootout") copiedBeforeStop.push(fs.existsSync(kept));
+          return run(args);
+        },
+      },
+      ...free,
+    });
+    expect(out.map((o) => o.result)).toEqual(["retired"]);
+    expect(copiedBeforeStop).toEqual([true]);
+    expect(ld.loaded.has("live.synap.worker-mac")).toBe(false);
+    expect(fs.existsSync(file)).toBe(false);
+    expect(fs.readFileSync(kept, "utf8")).toContain("<string>worker</string>");
+    expect(out[0]!.line).toBe(
+      "Retired the old worker service live.synap.worker-mac (agent claude-code): the waker starts this computer's agents now. " +
+        `Its file is kept at ~/.synap/retired/${STAMP}-live.synap.worker-mac.plist. It ran with --cwd /Users/a/synap-work, which the waker does not pass to the workers it starts.`
+    );
+    expect(await findWorkerServices(home, "darwin")).toEqual([]);
+  });
+
+  it("never touches a service that does not run `synap worker --agent <name>`: the waker, a tool, claude-switch", async () => {
+    put("live.synap.worker-tool", ["/usr/bin/python3", "/opt/tool/worker.py", "worker", "--agent", "x"]);
+    put("live.synap.worker-bare", ["/n/node", NVM_SYNAP, "worker"]);
+    put("live.synap.waker", ["/n/node", NVM_SYNAP, "waker"]);
+    put("com.claude-switch", ["/n/node", "/opt/cs/index.js"]);
+    expect(runsSynapWorker(["/n/node", "/usr/local/lib/node_modules/@synap-core/cli/dist/index.js", "worker", "--agent", "x"])).toBe(true);
+    expect(runsSynapWorker(["/n/node", NVM_SYNAP, "worker", "--agent=x"])).toBe(true);
+    expect(runsSynapWorker(["/n/node", NVM_SYNAP, "worker"])).toBe(false);
+    expect(runsSynapWorker(["/usr/bin/python3", "/opt/tool/worker.py", "worker", "--agent", "x"])).toBe(false);
+    expect(await retireWorkerServices({ service: deps, ...free })).toEqual([]);
+    expect(ld.calls.filter((c) => c[0] === "bootout")).toEqual([]);
+    for (const l of ["live.synap.worker-tool", "live.synap.worker-bare", "live.synap.waker", "com.claude-switch"]) expect(fs.existsSync(plistPathFor(home, l))).toBe(true);
+  });
+
+  it("while the waker starts nothing (\"Wakes agents\" off): every service is kept and said, nothing stopped or copied", async () => {
+    const file = put("live.synap.worker-mac", workerArgs);
+    ld.loaded.set("live.synap.worker-mac", { plist: file, pid: 9 });
+    const out = await retireWorkerServices({ service: deps, ...free, hold: "\"Wakes agents\" is off for Mac, so the waker starts nothing yet" });
+    expect(out.map((o) => o.result)).toEqual(["kept"]);
+    expect(out[0]!.line).toContain("for now: \"Wakes agents\" is off for Mac");
+    expect(ld.loaded.has("live.synap.worker-mac")).toBe(true);
+    expect(fs.existsSync(file)).toBe(true);
+    expect(fs.existsSync(retiredDir(home))).toBe(false);
+  });
+
+  it("an agent the waker cannot start here (not saved under an agent id): kept, with `synap agents add`", async () => {
+    const file = put("live.synap.worker-mac", workerArgs);
+    const out = await retireWorkerServices({ service: deps, ...free, startable: () => false });
+    expect(out.map((o) => o.result)).toEqual(["kept"]);
+    expect(out[0]!.line).toContain("Run `synap agents add claude-code` on this computer");
+    expect(fs.existsSync(file)).toBe(true);
+    // The saved agents cannot be read: kept, never a throw out of the waker's install.
+    const unreadable = await retireWorkerServices({
+      service: deps,
+      ...free,
+      startable: () => {
+        throw new Error("~/.synap/config.json is not JSON");
+      },
+    });
+    expect(unreadable.map((o) => o.result)).toEqual(["kept"]);
+    expect(unreadable[0]!.line).toContain("whether the waker can start claude-code cannot be read (~/.synap/config.json is not JSON)");
+  });
+
+  it("an agent with a run working now, or whose state cannot be read: kept (stopping the service would stop the run)", async () => {
+    const file = put("live.synap.worker-claude-code", workerArgs);
+    ld.loaded.set("live.synap.worker-claude-code", { plist: file, pid: 9 });
+    const busy = await retireWorkerServices({ service: deps, ...free, busy: () => "work is running (claude-code/s-1)" });
+    expect(busy.map((o) => o.result)).toEqual(["kept"]);
+    expect(busy[0]!.line).toContain("Kept the old worker service live.synap.worker-claude-code (agent claude-code) for now: work is running (claude-code/s-1)");
+    const unreadable = await retireWorkerServices({
+      service: deps,
+      ...free,
+      busy: () => {
+        throw new Error("EACCES state.json");
+      },
+    });
+    expect(unreadable.map((o) => o.result)).toEqual(["kept"]);
+    expect(unreadable[0]!.line).toContain("whether claude-code works now cannot be read (EACCES state.json)");
+    expect(fs.existsSync(file)).toBe(true);
+    expect(ld.loaded.has("live.synap.worker-claude-code")).toBe(true);
+  });
+
+  it("launchd cannot be asked about it (not a \"not found\"): left as it is, file and all", async () => {
+    const file = put("live.synap.worker-mac", workerArgs);
+    const out = await retireWorkerServices({
+      service: { ...deps, launchctl: async (args) => (args[0] === "print" ? { code: 5, stdout: "", stderr: "Operation not permitted" } : { code: 0, stdout: "", stderr: "" }) },
+      ...free,
+    });
+    expect(out.map((o) => o.result)).toEqual(["failed"]);
+    expect(out[0]!.line).toContain("left as it is: launchd could not be asked about it (launchctl print exit 5");
+    expect(fs.existsSync(file)).toBe(true);
+  });
+
+  it("services that cannot be listed: one failed outcome, never a throw", async () => {
+    const dir = path.join(home, "Library", "LaunchAgents");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "live.synap.worker-x.plist"), "");
+    fs.chmodSync(path.join(dir, "live.synap.worker-x.plist"), 0o000);
+    const unreadable = (() => {
+      try {
+        fs.readFileSync(path.join(dir, "live.synap.worker-x.plist"));
+        return false;
+      } catch {
+        return true;
+      }
+    })();
+    if (!unreadable) return; // running as root: a file mode does not stop a read
+    const out = await retireWorkerServices({ service: deps, ...free });
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ result: "failed" });
+    expect(out[0]!.line).toContain("could not be listed");
+  });
+
+  it("a second retirement keeps the first copy", async () => {
+    put("live.synap.worker-mac", workerArgs);
+    await retireWorkerServices({ service: deps, ...free });
+    put("live.synap.worker-mac", workerArgs);
+    const [o] = await retireWorkerServices({ service: deps, ...free, now: () => NOW + 1000 });
+    expect(o!.keptAt).toBe(path.join(retiredDir(home), "2026-12-13T00-00-01-000Z-live.synap.worker-mac.plist"));
+    expect(fs.readdirSync(retiredDir(home)).length).toBe(2);
+  });
+
+  it("on Linux: a synap-worker-* user unit that runs `synap worker` is disabled, kept, removed; others stay", async () => {
+    const unitDir = path.join(home, ".config", "systemd", "user");
+    fs.mkdirSync(unitDir, { recursive: true });
+    fs.writeFileSync(path.join(unitDir, "synap-worker-hermes.service"), `[Service]\nExecStart=/usr/bin/node /usr/lib/node_modules/@synap-core/cli/dist/index.js worker --agent hermes\n`);
+    fs.writeFileSync(path.join(unitDir, "synap-waker.service"), `[Service]\nExecStart=/usr/bin/node /usr/bin/synap waker\n`);
+    const calls: string[] = [];
+    const run = async (cmd: string, args: string[]) => (calls.push(`${cmd} ${args.join(" ")}`), { code: 0, stdout: "", stderr: "" });
+    const out = await retireWorkerServices({ service: { ...deps, platform: "linux" }, run, ...free });
+    expect(out.map((o) => [o.service?.label, o.result])).toEqual([["synap-worker-hermes.service", "retired"]]);
+    expect(calls).toEqual(["systemctl --user disable --now synap-worker-hermes.service", "systemctl --user daemon-reload"]);
+    expect(fs.existsSync(path.join(unitDir, "synap-worker-hermes.service"))).toBe(false);
+    expect(fs.existsSync(path.join(retiredDir(home), `${STAMP}-synap-worker-hermes.service`))).toBe(true);
+    expect(fs.existsSync(path.join(unitDir, "synap-waker.service"))).toBe(true);
   });
 });

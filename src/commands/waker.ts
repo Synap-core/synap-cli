@@ -715,7 +715,7 @@ export function wakerInstallArgs(opts: { protocols?: string }): string[] {
 }
 
 /** The words of a unit's ExecStart, unquoted the way `systemdWord` quotes them. */
-function unitExecStart(unit: string): string[] {
+export function unitExecStart(unit: string): string[] {
   const line = /^ExecStart=(.*)$/m.exec(unit)?.[1] ?? "";
   return [...line.matchAll(/"((?:[^"\\]|\\.)*)"|(\S+)/g)].map((m) =>
     (m[1] ?? m[2]).replace(/\\(.)/g, "$1").replace(/%%/g, "%").replace(/\$\$/g, "$")
@@ -864,6 +864,8 @@ export interface WakerInstallDeps {
   /** systemd's runner on Linux (default the real `systemctl` / `loginctl`). */
   run?: RunCommand;
   user?: string;
+  /** The waker can start this agent here (default: saved on this computer with an agent id); a worker service of one it cannot is kept. */
+  startable?: (agent: string) => boolean;
   /** Opens pod admin when "Wakes agents" is off (default the browser). */
   open?: (url: string) => void;
   say?: (line: string) => void;
@@ -908,6 +910,16 @@ export async function installWaker(opts: { protocols?: string }, d: WakerInstall
   } else {
     throw new Error(wakerNotSupportedMessage(d.service.platform, spec));
   }
+  // The waker is the only path that starts this computer's agents (decision 99fec634): a per-agent
+  // worker service left beside it is retired, one line each (finding ac021115).
+  // Only while the waker starts agents: with "Wakes agents" off, a retired service would leave its agent with nothing to start it.
+  const retired = await ws.retireWorkerServices({
+    service: d.service,
+    ...(d.run ? { run: d.run } : {}),
+    ...(d.startable ? { startable: d.startable } : {}),
+    ...(list.wakesAgents ? {} : { hold: `"Wakes agents" is off for ${list.computer.name ?? "this computer"}, so the waker starts nothing yet` }),
+  });
+  for (const r of retired) say(r.line);
   if (list.wakesAgents) {
     say(`"Wakes agents" is on for ${list.computer.name ?? "this computer"}: its agents start when work is handed to them.`);
     return;
