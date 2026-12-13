@@ -139,6 +139,12 @@ export interface WakePlan {
  * take it) wakes nothing: an agent whose only handed sessions it refused is not started.
  * Nor does a session the pod says a live runner already works (`running`): the dedupe
  * is per session, so another session handed to the same agent still starts it.
+ * Nor a session whose run on this computer ended and was said to (`ended`, by agent id:
+ * session id → its `resume` mark then; its worker's `endedSessionIds`), while that mark is
+ * unchanged: a session that turned into a `resume` item since wakes the agent again. A
+ * second stale→resume with the same flag, or a re-hand, is NOT seen here: the wake list
+ * carries no `quietSince` or `handedAt` yet (finding caf1e9cf), so it waits for the
+ * stamp to lapse (ENDED_REWAKE_MS) or for other work to wake the agent.
  */
 export function planWakes(
   list: WakeList,
@@ -148,13 +154,17 @@ export function planWakes(
     woken: Map<string, WokenRecord>;
     now: number;
     refused?: ReadonlyMap<string, ReadonlySet<string>>;
+    ended?: ReadonlyMap<string, ReadonlyMap<string, boolean>>;
   }
 ): WakePlan {
   const plan: WakePlan = { start: [], notSaved: [] };
   if (!list.wakesAgents) return plan;
   for (const a of list.agents) {
     const refused = ctx.refused?.get(a.agentUserId);
-    const sessions = a.sessions.filter((s) => s.running !== true && !refused?.has(s.id));
+    const ended = ctx.ended?.get(a.agentUserId);
+    const sessions = a.sessions.filter(
+      (s) => s.running !== true && !refused?.has(s.id) && !(ended?.has(s.id) && ended.get(s.id) === (s.resume === true))
+    );
     if (!sessions.length || ctx.running.has(a.agentUserId)) continue;
     const name = ctx.saved.get(a.agentUserId);
     if (!name) {
@@ -198,6 +208,11 @@ export interface WakerDeps {
   saved?: () => Map<string, string>;
   /** The sessions a saved agent's worker refused by protocol (its state file); THROWS when that cannot be read. */
   refused?: (name: string) => ReadonlySet<string>;
+  /**
+   * The sessions whose run on this computer ended and was said to (its worker's `endedSessionIds`: session id →
+   * its `resume` mark then); THROWS when that cannot be read.
+   */
+  ended?: (name: string) => ReadonlyMap<string, boolean>;
   now?: () => number;
   say?: (line: string) => void;
   /** Called after each good poll with what the pod said ("Wakes agents"); the device report rides here. Never awaited. */
@@ -276,17 +291,19 @@ export function createWaker(deps: WakerDeps): Waker {
       for (const id of list.unreadable) sayOnce(`unreadable:${id}`, `the pod could not read the work handed to agent ${id}; asking again every poll`);
       const savedNow = saved();
       const refused = new Map<string, ReadonlySet<string>>();
-      for (const a of deps.refused ? list.agents : []) {
+      const ended = new Map<string, ReadonlyMap<string, boolean>>();
+      for (const a of deps.refused || deps.ended ? list.agents : []) {
         const name = savedNow.get(a.agentUserId);
         if (!name) continue;
         try {
-          refused.set(a.agentUserId, deps.refused!(name));
+          if (deps.refused) refused.set(a.agentUserId, deps.refused(name));
+          if (deps.ended) ended.set(a.agentUserId, deps.ended(name));
         } catch (err) {
           // Unreadable is not "nothing refused": said, and the agent is woken as before (its worker reads the file itself).
-          sayOnce(`refused:${name}`, `${name}'s worker state could not be read (${(err as Error).message}); the sessions it refused are not skipped`);
+          sayOnce(`refused:${name}`, `${name}'s worker state could not be read (${(err as Error).message}); the sessions it refused or said ended are not skipped`);
         }
       }
-      const plan = planWakes(list, { saved: savedNow, running: new Set(running.keys()), woken, now: now(), refused });
+      const plan = planWakes(list, { saved: savedNow, running: new Set(running.keys()), woken, now: now(), refused, ended });
       for (const n of plan.notSaved) sayOnce(`unsaved:${n}`, `${n} has work handed to it on this computer, but is not saved here: run \`synap agents add\` for it on this computer`);
       const started: string[] = [];
       for (const s of plan.start) {
@@ -595,7 +612,7 @@ async function computerOfThisPod(): Promise<{ podUrl: string; computerKey: strin
 }
 
 export async function wakerCommand(opts: { interval?: string; once?: boolean; protocols?: string }): Promise<void> {
-  const { parseProtocols, refusedSessionIds } = await import("./worker-state.js");
+  const { endedSessionIds, parseProtocols, refusedSessionIds } = await import("./worker-state.js");
   const takes = parseProtocols(opts.protocols); // a typo stops here, not in every worker
   const intervalMs = parseWakerInterval(opts.interval, parseInterval);
   const { podUrl, computerKey } = await computerOfThisPod();
@@ -613,6 +630,8 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
     startWorker: (name, run) => spawnWorker(name, extra, { wakerHosts: !!host, trustedFolders: run?.trustedFolders }),
     // Its workers take the same --protocols: a session they refused wakes nothing.
     refused: (name) => refusedSessionIds(name, takes),
+    // A session whose run here ended and was said to: not re-woken every 15 min (endedSessionIds).
+    ended: (name) => endedSessionIds(name),
     // The poll (every 5-60 s) is the waker's timer: the report goes when due or when "Wakes agents" changed.
     onPoll: (list) => void device.report(podUrl, computerKey, { wakesAgents: list.wakesAgents, hostsServices: !!host }),
     // Too old for the pod, and its person switched "Update automatically" on: at most once an hour.
@@ -694,9 +713,7 @@ export async function installedWakerOptions(
   if (!file) return { options: {} };
   let protocols: string | undefined;
   try {
-    const text = fs.readFileSync(file, "utf8");
-    const { parsePlist } = await import("./worker-service.js");
-    const args = platform === "darwin" ? parsePlist(text).programArguments : unitExecStart(text);
+    const args = (await wakerServiceArgs(home, platform)) ?? [];
     const at = args.indexOf("--protocols");
     const inline = args.find((a) => a.startsWith("--protocols="));
     protocols = at >= 0 ? args[at + 1] : inline?.slice("--protocols=".length);
@@ -709,13 +726,37 @@ export async function installedWakerOptions(
   }
 }
 
+/**
+ * The program arguments of the waker's installed service (`<node> <synap> waker …`,
+ * from the plist's ProgramArguments or the unit's ExecStart), or null when no
+ * service is installed here. THROWS when its file cannot be read.
+ */
+export async function wakerServiceArgs(home: string, platform: NodeJS.Platform): Promise<string[] | null> {
+  const file = wakerServiceFile(home, platform);
+  if (!file) return null;
+  const text = fs.readFileSync(file, "utf8");
+  const { parsePlist } = await import("./worker-service.js");
+  return platform === "darwin" ? parsePlist(text).programArguments : unitExecStart(text);
+}
+
+/**
+ * The synap the waker's installed service runs (the argument before `waker`),
+ * or null when no service is installed here or it names none. THROWS when its
+ * file cannot be read: that is not "no service".
+ */
+export async function wakerServiceSynap(home: string, platform: NodeJS.Platform): Promise<string | null> {
+  const args = await wakerServiceArgs(home, platform);
+  const at = args?.indexOf("waker") ?? -1;
+  return args && at >= 1 ? args[at - 1]! : null;
+}
+
 /** The `waker install` arguments that install the service with these options (what `synap update` runs). */
 export function wakerInstallArgs(opts: { protocols?: string }): string[] {
   return ["waker", "install", ...(opts.protocols ? ["--protocols", opts.protocols] : [])];
 }
 
 /** The words of a unit's ExecStart, unquoted the way `systemdWord` quotes them. */
-function unitExecStart(unit: string): string[] {
+export function unitExecStart(unit: string): string[] {
   const line = /^ExecStart=(.*)$/m.exec(unit)?.[1] ?? "";
   return [...line.matchAll(/"((?:[^"\\]|\\.)*)"|(\S+)/g)].map((m) =>
     (m[1] ?? m[2]).replace(/\\(.)/g, "$1").replace(/%%/g, "%").replace(/\$\$/g, "$")
@@ -864,6 +905,8 @@ export interface WakerInstallDeps {
   /** systemd's runner on Linux (default the real `systemctl` / `loginctl`). */
   run?: RunCommand;
   user?: string;
+  /** The waker can start this agent here (default: saved on this computer with an agent id); a worker service of one it cannot is kept. */
+  startable?: (agent: string) => boolean;
   /** Opens pod admin when "Wakes agents" is off (default the browser). */
   open?: (url: string) => void;
   say?: (line: string) => void;
@@ -908,6 +951,21 @@ export async function installWaker(opts: { protocols?: string }, d: WakerInstall
   } else {
     throw new Error(wakerNotSupportedMessage(d.service.platform, spec));
   }
+  // One install (dogfood 13 Dec 2026): the service runs the synap that ran this; another install is named,
+  // with the one command that removes it.
+  const { describeInstall, findSynapInstalls, installsNotice, synapOnPath } = await import("../lib/synap-installs.js");
+  const notice = installsNotice(describeInstall(d.synapPath), findSynapInstalls(d.searchPath, [d.synapPath]), synapOnPath(d.searchPath));
+  if (notice) say(notice);
+  // The waker is the only path that starts this computer's agents (decision 99fec634): a per-agent
+  // worker service left beside it is retired, one line each (finding ac021115).
+  // Only while the waker starts agents: with "Wakes agents" off, a retired service would leave its agent with nothing to start it.
+  const retired = await ws.retireWorkerServices({
+    service: d.service,
+    ...(d.run ? { run: d.run } : {}),
+    ...(d.startable ? { startable: d.startable } : {}),
+    ...(list.wakesAgents ? {} : { hold: `"Wakes agents" is off for ${list.computer.name ?? "this computer"}, so the waker starts nothing yet` }),
+  });
+  for (const r of retired) say(r.line);
   if (list.wakesAgents) {
     say(`"Wakes agents" is on for ${list.computer.name ?? "this computer"}: its agents start when work is handed to them.`);
     return;

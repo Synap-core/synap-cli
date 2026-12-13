@@ -150,7 +150,8 @@ export const OWN_GROUP = process.platform !== "win32";
 
 /** Signal the process group `pid` leads. False when there is none any more, or it cannot be signalled. */
 export function signalGroup(pid: number | undefined, sig: NodeJS.Signals): boolean {
-  if (!OWN_GROUP || !pid) return false;
+  // pid 1 (or lower): `kill(-1)` signals every process this user may signal, never one run's group.
+  if (!OWN_GROUP || !pid || pid <= 1) return false;
   // empty-ok: a group that cannot be signalled is answered false; the caller signals the child itself or moves on.
   try {
     process.kill(-pid, sig);

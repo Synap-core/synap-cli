@@ -445,6 +445,8 @@ function fakeMac(loaded: string[] = []) {
     sleep: async () => {},
     launchctl: async (args) => {
       calls.push(args.join(" "));
+      // A booted-out service is no longer loaded (as launchd answers).
+      if (args[0] === "bootout") loaded = loaded.filter((l) => !args[1]?.endsWith(`/${l}`));
       if (args[0] === "print") return loaded.some((l) => args[1]?.endsWith(`/${l}`)) ? { code: 0, stdout: "state = running\n\tpid = 7\n", stderr: "" } : { code: 113, stdout: "", stderr: "not found" };
       return { code: 0, stdout: "", stderr: "" };
     },
@@ -520,6 +522,57 @@ describe("synap init installs the waker by default (installWakerAfterInit)", () 
     const { d } = installDeps({ home, uid: 1000, platform: "linux", launchctl: async () => ({ code: 1, stdout: "", stderr: "" }) }, { run, user: "a" });
     expect(await installWakerAfterInit(d)).toBe("installed");
     expect(fs.readFileSync(wakerUnitPath(home), "utf8")).toMatch(/^ExecStart=\S+ \S+ waker --protocols code$/m);
+  });
+
+  it("a per-agent worker service beside it is retired: stopped, kept under ~/.synap/retired/, said (ac021115)", async () => {
+    const label = "live.synap.worker-mac";
+    const mac = fakeMac([label]);
+    const file = plistPathFor(mac.home, label);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(
+      file,
+      renderPlist({
+        label,
+        agent: "claude-code",
+        programArguments: ["/n/node", "/Users/a/.nvm/versions/node/v22/bin/synap", "worker", "--agent", "claude-code", "--protocols", "work-folder"],
+        environment: { HOME: mac.home },
+        workingDirectory: mac.home,
+        logPath: "/l/worker.log",
+      })
+    );
+    const { d, lines } = installDeps(mac.service, { startable: (a) => a === "claude-code" });
+    expect(await installWakerAfterInit(d)).toBe("installed");
+    expect(mac.calls).toContain(`bootout gui/501/${label}`);
+    expect(fs.existsSync(file)).toBe(false);
+    expect(fs.readdirSync(path.join(mac.home, ".synap", "retired")).some((f) => f.endsWith(`-${label}.plist`))).toBe(true);
+    expect(lines.join("\n")).toContain(`Retired the old worker service ${label} (agent claude-code): the waker starts this computer's agents now.`);
+    expect(fs.existsSync(plistPathFor(mac.home, WAKER_LABEL))).toBe(true);
+  });
+
+  it("\"Wakes agents\" off: the worker service is KEPT (its agent would have nothing to start it), and said", async () => {
+    const label = "live.synap.worker-mac";
+    const mac = fakeMac([label]);
+    const file = plistPathFor(mac.home, label);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(
+      file,
+      renderPlist({
+        label,
+        agent: "claude-code",
+        programArguments: ["/n/node", "/Users/a/.nvm/versions/node/v22/bin/synap", "worker", "--agent", "claude-code"],
+        environment: { HOME: mac.home },
+        workingDirectory: mac.home,
+        logPath: "/l/worker.log",
+      })
+    );
+    const { d, lines } = installDeps(mac.service, {
+      startable: () => true,
+      fetchImpl: (async () => new Response(JSON.stringify(list({ wakesAgents: false })), { status: 200 })) as unknown as typeof fetch,
+    });
+    expect(await installWakerAfterInit(d)).toBe("installed");
+    expect(mac.calls).not.toContain(`bootout gui/501/${label}`);
+    expect(fs.existsSync(file)).toBe(true);
+    expect(lines.join("\n")).toContain(`Kept the old worker service ${label} (agent claude-code) for now: "Wakes agents" is off for CT112`);
   });
 
   it("on Linux: the systemd user unit", async () => {

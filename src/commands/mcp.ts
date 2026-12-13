@@ -489,7 +489,7 @@ export async function mcpUiSetup(
  * stdout IS the protocol — nothing but JSON-RPC may be written to it.
  */
 export async function mcpBridge(opts: { url?: string }): Promise<void> {
-  const { modelHandoffPath, runMcpBridge } = await import("../lib/mcp-bridge.js");
+  const { modelHandoffPath, parentWatch, runMcpBridge } = await import("../lib/mcp-bridge.js");
   const { claudeCodeProcess, mcpBridgeHeaders } = await import("../lib/conversation-headers.js");
   const fromEnv = process.env.SYNAP_MCP_API_KEY || process.env.SYNAP_HUB_API_KEY;
   const cfg = fromEnv && opts.url ? null : await resolveHubConfig();
@@ -508,6 +508,8 @@ export async function mcpBridge(opts: { url?: string }): Promise<void> {
     headers: mcpBridgeHeaders(sessionId, process.cwd(), sessionId ? claudeCodeProcess() : undefined),
     // What the conversation runs on, handed over by the synap-bridge plugin.
     modelFile: modelHandoffPath(sessionId),
+    // Ends with the process that started it, even when its stdin is not closed.
+    parentGone: parentWatch(process.ppid),
   });
 }
 
