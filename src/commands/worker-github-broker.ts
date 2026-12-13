@@ -99,20 +99,7 @@ export function startTokenBroker(source: InstallationTokenSource): TokenBroker {
 
 const sh = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
-/** The first `name` on PATH that is not inside `exclude`. */
-export function findOnPath(name: string, searchPath: string | undefined, exclude: string): string | undefined {
-  for (const d of (searchPath ?? "").split(path.delimiter)) {
-    if (!d || path.resolve(d) === path.resolve(exclude)) continue;
-    const f = path.join(d, name);
-    try {
-      fs.accessSync(f, fs.constants.X_OK);
-      if (fs.statSync(f).isFile()) return f;
-    } catch {
-      /* not here */
-    }
-  }
-  return undefined;
-}
+export { findOnPath } from "../lib/find-on-path.js";
 
 /**
  * Writes the three helpers. `realGh`: the `gh` to call (undefined: no `gh`

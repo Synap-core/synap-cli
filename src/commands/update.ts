@@ -1,7 +1,8 @@
 /**
  * synap update
  *
- * Installs the newest CLI for good (`npm install -g @synap-core/cli@latest`),
+ * Installs the newest CLI for good (`npm install -g @synap-core/cli@latest`,
+ * under the npm prefix of the synap the waker's service runs, and says so),
  * then has the NEW synap rewrite the waker's service (`synap waker install`,
  * with the `--protocols` the service was installed with, is idempotent: a node
  * or synap path that moved, under nvm, is written anew)
@@ -41,13 +42,14 @@ export interface UpdateDeps {
   /**
    * Runs the NEWLY installed synap with these args (`waker install` and the
    * options the service was installed with), so the service names the new node
-   * and synap paths; answers its exit code (null: not found).
+   * and synap paths; answers its exit code (null: not found). `prefix`: the npm
+   * prefix it was installed under (null: npm's default).
    */
-  refreshWaker: (args: string[]) => Promise<number | null>;
+  refreshWaker: (args: string[], prefix?: string | null) => Promise<number | null>;
   say?: (line: string) => void;
   warn?: (line: string) => void;
-  /** The version npm just installed, or null when it cannot be read. */
-  installedVersion?: () => Promise<string | null>;
+  /** The version npm just installed (under `prefix`, null: npm's default), or null when it cannot be read. */
+  installedVersion?: (prefix?: string | null) => Promise<string | null>;
   /**
    * Called once the new synap is installed, BEFORE the waker's service is
    * rewritten and restarted (the restart ends the waker, and a host job it runs
@@ -67,21 +69,37 @@ export async function runUpdate(d: UpdateDeps): Promise<number> {
     return 1;
   }
 
-  const args = ["install", "-g", CLI_LATEST];
-  say(`Installing the newest synap: npm ${args.join(" ")}`);
+  const { installedWakerOptions, restartWakerService, wakerInstallArgs, wakerServiceFile, wakerServiceSynap, WAKER_LABEL, WAKER_UNIT } = await import("./waker.js");
+  // The synap updated is the one the waker's service runs (it keeps this computer working without a terminal),
+  // under its own npm prefix; with no service, this one. Never another install npm happens to find first.
+  const { describeInstall, installName, removeInstallCommand, sameInstall } = await import("../lib/synap-installs.js");
+  let serviceSynap: string | null = null;
+  try {
+    serviceSynap = await wakerServiceSynap(d.service.home, d.service.platform);
+  } catch (err) {
+    warn(`Which synap the waker's service runs could not be read (${(err as Error).message}): this one is updated.`);
+  }
+  const self = describeInstall(d.synapPath);
+  const ofService = serviceSynap ? describeInstall(serviceSynap) : null;
+  const target = ofService ?? self;
+  const prefix = target?.prefix ?? null;
+  const args = ["install", "-g", ...(prefix ? ["--prefix", prefix] : []), CLI_LATEST];
+  say(ofService ? `Updating the synap the waker's service runs, ${installName(ofService)}: npm ${args.join(" ")}` : `Installing the newest synap: npm ${args.join(" ")}`);
+  if (self && ofService && !sameInstall(self, ofService)) {
+    warn(`This synap, ${installName(self)}, is another install than the one the waker's service runs; it is not updated. Keep the one the waker's service runs and remove this one: ${removeInstallCommand(self)}`);
+  }
   const code = await d.npm(args);
   if (code !== 0) {
     warn(`npm ${args.join(" ")} failed (${code === null ? "it did not start" : `exit ${code}`}): nothing was restarted.`);
     return 1;
   }
-  if (d.onInstalled) await d.onInstalled(d.installedVersion ? await d.installedVersion() : null);
+  if (d.onInstalled) await d.onInstalled(d.installedVersion ? await d.installedVersion(prefix) : null);
 
-  const { installedWakerOptions, restartWakerService, wakerInstallArgs, wakerServiceFile, WAKER_LABEL, WAKER_UNIT } = await import("./waker.js");
   if (wakerServiceFile(d.service.home, d.service.platform)) {
     // The service keeps what it was installed with (its --protocols): read back from its file.
     const installed = await installedWakerOptions(d.service.home, d.service.platform);
     if (installed.problem) warn(`The waker's ${installed.problem}.`);
-    const refreshed = await d.refreshWaker(wakerInstallArgs(installed.options));
+    const refreshed = await d.refreshWaker(wakerInstallArgs(installed.options), prefix);
     if (refreshed !== 0) {
       warn(
         `The new synap could not rewrite the waker's service (${refreshed === null ? "it was not found" : `exit ${refreshed}`}): it is restarted as it was installed. If node moved, run \`synap waker install\` once.`
@@ -150,21 +168,17 @@ export async function liveUpdateDeps(): Promise<UpdateDeps> {
     service: ws.liveDeps(),
     npm: (args) => run("npm", args),
     // The synap npm just installed: `<npm prefix -g>/bin/synap` (Mac, Linux), never this process's own path.
-    refreshWaker: async (args) => {
-      const prefix = await npmGlobalPrefix();
+    refreshWaker: async (args, under) => {
+      const prefix = under ?? (await npmGlobalPrefix());
       const bin = prefix ? path.join(prefix, "bin", "synap") : null;
       return bin && fs.existsSync(bin) ? run(bin, args) : null;
     },
-    installedVersion: async () => {
-      const prefix = await npmGlobalPrefix();
+    installedVersion: async (under) => {
+      const prefix = under ?? (await npmGlobalPrefix());
       if (!prefix) return null;
-      try {
-        const pkg = JSON.parse(fs.readFileSync(path.join(prefix, "lib", "node_modules", "@synap-core", "cli", "package.json"), "utf8")) as { version?: unknown };
-        return typeof pkg.version === "string" ? pkg.version : null;
-      } catch {
-        // Not where npm puts it on Mac and Linux: the version is unknown, not an error.
-        return null;
-      }
+      // The bin npm just linked, read as every install is (`describeInstall`).
+      const { describeInstall } = await import("../lib/synap-installs.js");
+      return describeInstall(path.join(prefix, "bin", "synap"))?.version ?? null;
     },
   };
 }

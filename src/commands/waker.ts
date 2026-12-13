@@ -694,9 +694,7 @@ export async function installedWakerOptions(
   if (!file) return { options: {} };
   let protocols: string | undefined;
   try {
-    const text = fs.readFileSync(file, "utf8");
-    const { parsePlist } = await import("./worker-service.js");
-    const args = platform === "darwin" ? parsePlist(text).programArguments : unitExecStart(text);
+    const args = (await wakerServiceArgs(home, platform)) ?? [];
     const at = args.indexOf("--protocols");
     const inline = args.find((a) => a.startsWith("--protocols="));
     protocols = at >= 0 ? args[at + 1] : inline?.slice("--protocols=".length);
@@ -707,6 +705,30 @@ export async function installedWakerOptions(
   } catch (err) {
     return { options: {}, problem: `options could not be read from its service file (${path.basename(file)}: ${(err as Error).message}); it is installed without --protocols` };
   }
+}
+
+/**
+ * The program arguments of the waker's installed service (`<node> <synap> waker …`,
+ * from the plist's ProgramArguments or the unit's ExecStart), or null when no
+ * service is installed here. THROWS when its file cannot be read.
+ */
+export async function wakerServiceArgs(home: string, platform: NodeJS.Platform): Promise<string[] | null> {
+  const file = wakerServiceFile(home, platform);
+  if (!file) return null;
+  const text = fs.readFileSync(file, "utf8");
+  const { parsePlist } = await import("./worker-service.js");
+  return platform === "darwin" ? parsePlist(text).programArguments : unitExecStart(text);
+}
+
+/**
+ * The synap the waker's installed service runs (the argument before `waker`),
+ * or null when no service is installed here or it names none. THROWS when its
+ * file cannot be read: that is not "no service".
+ */
+export async function wakerServiceSynap(home: string, platform: NodeJS.Platform): Promise<string | null> {
+  const args = await wakerServiceArgs(home, platform);
+  const at = args?.indexOf("waker") ?? -1;
+  return args && at >= 1 ? args[at - 1]! : null;
 }
 
 /** The `waker install` arguments that install the service with these options (what `synap update` runs). */
@@ -910,6 +932,11 @@ export async function installWaker(opts: { protocols?: string }, d: WakerInstall
   } else {
     throw new Error(wakerNotSupportedMessage(d.service.platform, spec));
   }
+  // One install (dogfood 13 Dec 2026): the service runs the synap that ran this; another install is named,
+  // with the one command that removes it.
+  const { describeInstall, findSynapInstalls, installsNotice, synapOnPath } = await import("../lib/synap-installs.js");
+  const notice = installsNotice(describeInstall(d.synapPath), findSynapInstalls(d.searchPath, [d.synapPath]), synapOnPath(d.searchPath));
+  if (notice) say(notice);
   // The waker is the only path that starts this computer's agents (decision 99fec634): a per-agent
   // worker service left beside it is retired, one line each (finding ac021115).
   // Only while the waker starts agents: with "Wakes agents" off, a retired service would leave its agent with nothing to start it.
