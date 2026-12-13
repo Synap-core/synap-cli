@@ -14,6 +14,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   modelHandoffPath,
   modelHandoffReader,
+  parentWatch,
   runMcpBridge,
   sseEvents,
   toolsListCachePath,
@@ -363,5 +364,59 @@ describe("model hand-off (synap-bridge writes what the conversation runs on)", (
     expect(sent.map((h) => h["X-Synap-Model-Provider"])).toEqual(["anthropic", "anthropic", undefined]);
     // The conversation headers are untouched.
     expect(sent.every((h) => h["X-Synap-Conversation"] === `claude-code:${SID}`)).toBe(true);
+  });
+});
+
+describe("an orphaned bridge exits (dogfood 13 Dec 2026: ~50 bridges, the oldest up 5 days)", () => {
+  /** A pod that never answers until the request is aborted. */
+  const hanging = (aborted: string[]) =>
+    ((_u: string, init: RequestInit) =>
+      new Promise<Response>((_res, rej) => {
+        init.signal?.addEventListener("abort", () => {
+          aborted.push(String(init.body));
+          rej(new Error("aborted"));
+        });
+      })) as unknown as typeof fetch;
+
+  it("its parent gone while stdin stays open: it stops at once, its pending request abandoned", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const aborted: string[] = [];
+    let gone = false;
+    const done = runMcpBridge({
+      url: "https://pod/mcp",
+      apiKey: "k",
+      input,
+      output,
+      fetchImpl: hanging(aborted),
+      log: () => {},
+      parentGone: () => gone,
+      parentCheckMs: 5,
+    });
+    input.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {} }) + "\n");
+    await new Promise((r) => setTimeout(r, 30));
+    gone = true;
+    await done; // never ends without the watch: stdin is still open
+    expect(aborted).toHaveLength(1);
+  });
+
+  it("stdin closed with a request the pod never answers: it ends after the grace, not never", async () => {
+    const input = new PassThrough();
+    const aborted: string[] = [];
+    const done = runMcpBridge({ url: "https://pod/mcp", apiKey: "k", input, output: new PassThrough(), fetchImpl: hanging(aborted), log: () => {}, endGraceMs: 20 });
+    input.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {} }) + "\n");
+    input.end();
+    await done;
+    expect(aborted).toHaveLength(1);
+  });
+
+  it("parentWatch: gone when this process was handed to another parent, or the parent no longer exists", () => {
+    expect(parentWatch(4242, { ppid: () => 4242, alive: () => true })()).toBe(false);
+    expect(parentWatch(4242, { ppid: () => 1, alive: () => true })()).toBe(true);
+    expect(parentWatch(4242, { ppid: () => 4242, alive: () => false })()).toBe(true);
+    // A bridge started with no real parent (pid 1) is never "orphaned" by this rule.
+    expect(parentWatch(1, { ppid: () => 1, alive: () => true })()).toBe(false);
+    // The live default reads this very process's parent: alive.
+    expect(parentWatch(process.ppid)()).toBe(false);
   });
 });

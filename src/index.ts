@@ -397,6 +397,10 @@ mcp
   .action(async (opts: { url?: string }) => {
     const { mcpBridge } = await import("./commands/mcp.js");
     await mcpBridge(opts);
+    // The bridge has stopped (stdin closed, or its parent is gone): nothing else (an open stdin handle,
+    // a keep-alive socket) may hold an orphaned bridge alive.
+    process.stdout.write("", () => process.exit(0));
+    setTimeout(() => process.exit(0), 1_000).unref();
   });
 
 mcp
