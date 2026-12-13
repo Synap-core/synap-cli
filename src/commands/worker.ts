@@ -83,7 +83,7 @@ import { claimRun, heldRoomLine, SUPERSEDED_ROOM_LINE, type RunClaim } from "./w
 import { cliOutdatedLine, OUTDATED_POLL_MS } from "../lib/cli-outdated.js";
 import { TRUSTED_FOLDERS_ENV } from "./waker-env.js";
 import { ensureTreeFolder, sweepTreeFolder, treeFolderFor, type GitFn } from "./worker-worktrees.js";
-import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS, parseInterval } from "./worker-timeouts.js";
+import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS, ENDED_SAY_AFTER_MS, parseInterval } from "./worker-timeouts.js";
 import {
   noVerdictLine,
   pendingSettle,
@@ -297,6 +297,66 @@ function launchRetryDue(rec: RunRecord, now: number): boolean {
   const retries = rec.launchRetries ?? 0;
   if (retries >= MAX_LAUNCH_RETRIES) return false;
   return now - Date.parse(rec.finishedAt) >= LAUNCH_RETRY_BASE_MS * 2 ** retries;
+}
+
+/**
+ * The run of a still-handed session ended here for good: done or failed (a run
+ * that failed before Claude started counts only once its relaunches are used
+ * up), at least {@link ENDED_SAY_AFTER_MS} ago, by its end and by when the pod
+ * heard it (`settledAt`: a run ended this very tick is never "long ago"). A
+ * session put on the agent's roster again after the run ended (`handedAt`, the
+ * pod's clock) is new, never "ended". With nothing new in its room, nothing
+ * starts here on its own any more (dogfood 13 Dec 2026: November runs re-woken
+ * every few minutes, each worker starting nothing and saying nothing).
+ */
+export function endedHere(rec: RunRecord | undefined, now: number, item?: Pick<HandedItem, "handedAt" | "resume">): boolean {
+  if (!rec || (rec.status !== "done" && rec.status !== "failed") || !rec.finishedAt) return false;
+  if (rec.status === "failed" && !rec.claudeSessionId && (rec.launchRetries ?? 0) < MAX_LAUNCH_RETRIES) return false;
+  if (item && reHanded(rec, item)) return false;
+  const at = Math.max(Date.parse(rec.finishedAt), rec.settledAt ? Date.parse(rec.settledAt) : -Infinity);
+  return Number.isFinite(at) && now - at >= ENDED_SAY_AFTER_MS;
+}
+
+/**
+ * The session was handed to this agent AGAIN after its run here ended: the pod's
+ * `handedAt` (when the agent was last put on its roster) is newer than the run's
+ * end, its settle on the pod, the pod's grant of its claim (`claimedAt`), and
+ * the last re-hand already used up (`signalSince`). A signal to work: a fresh run (`tick`, step 2c), the rule
+ * step 2b uses for a hand-back. A `resume` item never: it resumes or waits.
+ */
+export function reHanded(rec: RunRecord | undefined, item: Pick<HandedItem, "handedAt" | "resume">): boolean {
+  if (!rec || (rec.status !== "done" && rec.status !== "failed") || !rec.finishedAt || !item.handedAt || item.resume) return false;
+  // `claimedAt` is the pod's clock, as `handedAt` is: a local clock behind the pod never reads an old hand-off as new.
+  const stamps = [rec.finishedAt, rec.settledAt, rec.signalSince, rec.claimedAt].filter((t): t is string => !!t).map((t) => Date.parse(t));
+  return Date.parse(item.handedAt) > Math.max(...stamps);
+}
+
+/** The room line of a re-hand (`reHanded`) whose fresh run waits for a Claude account with room on `computer` (transient). */
+export function reHandNoRoomLine(computer: string): string {
+  return `This session was handed to this agent again. A fresh run starts on ${computer} as soon as one of its Claude accounts has room (all are at their usage limit now).`;
+}
+
+/**
+ * Why a handed session whose run here ended (`endedHere`) starts nothing here:
+ * `quiet`: its room was read and nothing came in (a post would resume it);
+ * `no-conversation`: the run left no conversation to resume (a program engine's
+ * run, one that never started Claude); `resumed-max`: it was resumed the most
+ * times allowed (MAX_RESUMES). For the last two the room is not read, and a
+ * post there resumes nothing.
+ */
+export type EndedWhy = "quiet" | "no-conversation" | "resumed-max";
+
+/** The room line of a handed session whose run on `computer` ended (`endedHere`): what happened and what to do. */
+export function endedRoomLine(rec: Pick<RunRecord, "status" | "finishedAt">, computer: string, why: EndedWhy = "quiet"): string {
+  const how = `The run of this session on ${computer} ${rec.status === "done" ? "finished" : "failed"} on ${(rec.finishedAt ?? "").slice(0, 10)}`;
+  if (why !== "quiet") {
+    const cause = why === "no-conversation" ? "it left no conversation to resume" : `it was already resumed ${MAX_RESUMES} times, the most allowed`;
+    return `${how}, and it cannot be resumed there (${cause}). If the work is done, close the session; otherwise hand it to another agent.`;
+  }
+  return (
+    `${how}, and nothing has come in since: nothing more starts there on its own. ` +
+    `If the work is done, close the session. To go on, post the next step in this room (${computer} reads it within a day), or hand the session to another agent.`
+  );
 }
 
 /**
@@ -990,6 +1050,8 @@ export interface WorkerDeps {
    * Default: the pod's claim door (`claimRun`), on the agent's key.
    */
   claim?: (sessionId: string, process: string) => Promise<RunClaim>;
+  /** This computer's name on the pod (its enrolment), how a room line names where a run ran; absent: "this computer". */
+  computerName?: string;
 }
 
 export interface Worker {
@@ -1315,7 +1377,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     const key = `held:${sessionId}:${holder}`;
     if (saidOnce.has(key)) return { ok: false };
     sayOnce(key, `session ${sessionId}: not launched: another run works it (${holder}${c.heldBy.computer ? ` on ${c.heldBy.computer}` : ""}); asked again every tick`);
-    await postRoomLine(sessionId, heldRoomLine(os.hostname(), c.heldBy), `worker-held:${agent}:${sessionId}:${holder}`);
+    await postRoomLine(sessionId, heldRoomLine(os.hostname(), c.heldBy, deps.computerName), `worker-held:${agent}:${sessionId}:${holder}`);
     return { ok: false };
   };
 
@@ -1557,6 +1619,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       mode: design && engine.kind === "claude" ? ("bg" as const) : ("print" as const),
       launchedAt: iso(),
       blockedSince: undefined,
+      // A new launch: its end is said on its own.
+      endedSaid: undefined,
       protocol,
       workDir,
       treeDir,
@@ -1933,6 +1997,27 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     if (!channelId) return keep();
     if (await postRoomLine(sessionId, refusedProtocolLine(protocol, takes), `worker-refused:${agent}:${sessionId}`, channelId)) keep();
   };
+  /**
+   * A handed session whose run here ended for good (`endedHere`) and that this look found nothing new for:
+   * its room hears it ONCE (`endedRoomLine`, keyed per session and run process), and the look is stamped
+   * (`endedSaid`), which the waker reads to stop re-waking the agent for it (`endedSessionIds`). A post that
+   * failed stamps nothing: the next look tries again.
+   */
+  const noteEnded = async (item: HandedItem, rec: RunRecord, why: EndedWhy) => {
+    if (!endedHere(rec, now(), item)) return;
+    const resume = item.resume === true ? { resume: true as const } : {};
+    if (!rec.endedSaid) {
+      const line = endedRoomLine(rec, deps.computerName ?? "this computer", why);
+      if (!(await postRoomLine(item.id, line, `worker-ended:${agent}:${item.id}:${rec.process ?? ""}`))) return;
+      log(`session ${item.id}: its run here ended ${rec.finishedAt} and starts nothing here (${why}); said once in its room, and the waker stops re-waking it for this`);
+      rec.endedSaid = { saidAt: iso(), checkedAt: iso(), ...resume };
+    } else {
+      rec.endedSaid = { saidAt: rec.endedSaid.saidAt, checkedAt: iso(), ...resume };
+    }
+    save();
+  };
+  /** Re-hands whose "waits for an account with room" line this process already said (its idempotency key). */
+  const rehandSaid = new Set<string>();
   /** A recorded run's protocol, for a resume: a design run is `code`, a run from before protocols too. */
   const takesRecorded = (rec: RunRecord) => takes.has(rec.mode === "bg" ? "code" : (rec.protocol ?? "code"));
 
@@ -2141,6 +2226,50 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       if (started) launched++;
     }
 
+    // 2c. Sessions handed to this agent AGAIN after their run here ended (`reHanded`: the pod's `handedAt` newer
+    //     than the run's end): a signal to work. A FRESH run, gated by the claim, never a resume of the ended
+    //     conversation (the rule 2b uses for a hand-back). A claim another run holds (said by `claimSession`
+    //     itself) uses the re-hand up (`signalSince`) and stamps it for the waker (`endedSaid`): only a newer
+    //     re-hand tries again. No Claude account with room is transient: said ONCE (keyed on the hand-back),
+    //     stamped for the waker only (it looks again after ENDED_REWAKE_MS), never used up.
+    for (const item of items) {
+      if (free() <= 0) break;
+      const rec = state.runs[item.id];
+      if (!reHanded(rec, item) || isRefused(item.id)) continue;
+      const shape = await readShape(item.id);
+      if (shape === undefined) continue;
+      if (!takes.has(shape.protocol)) {
+        await refuse(item.id, shape.protocol, shape.channelId);
+        continue;
+      }
+      const stamp = (useUp: boolean) => {
+        const r = state.runs[item.id]!;
+        if (useUp) r.signalSince = item.handedAt;
+        r.endedSaid = { saidAt: r.endedSaid?.saidAt ?? iso(), checkedAt: iso() };
+        save();
+      };
+      const account = await pick(shape.design);
+      if (account === null) {
+        const key = `worker-rehand:${agent}:${item.id}:${item.handedAt}`;
+        if (!rehandSaid.has(key)) {
+          if (!(await postRoomLine(item.id, reHandNoRoomLine(deps.computerName ?? "this computer"), key, shape.channelId ?? undefined))) continue;
+          rehandSaid.add(key);
+          log(`session ${item.id}: handed again (${item.handedAt}); a fresh run waits for an account with room`);
+        }
+        stamp(false);
+        continue;
+      }
+      heldNow.delete(item.id);
+      if (await launch(item, { kind: "fresh" }, shape.design, shape.protocol, account)) {
+        launched++;
+        continue;
+      }
+      if (heldNow.has(item.id) && state.runs[item.id]?.status !== "running") {
+        stamp(true);
+        log(`session ${item.id}: handed again (${item.handedAt}), but another run holds it; only a newer hand-back tries again`);
+      }
+    }
+
     // 3. Finished runs with new room messages, or whose quiet session was handed back
     //    (`resume`): their conversation resumed — once per quiet period.
     for (const item of items) {
@@ -2154,24 +2283,38 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         continue;
       }
       // A replaced run is never resumed: its session is another run's now.
-      if (!rec || rec.status === "running" || rec.status === "limited" || rec.status === "superseded" || !rec.claudeSessionId || !rec.finishedAt) continue;
+      if (!rec || rec.status === "running" || rec.status === "limited" || rec.status === "superseded" || !rec.finishedAt) continue;
+      // No conversation to resume (a program engine's run, one that failed before Claude started): nothing new can start it.
+      if (!rec.claudeSessionId) {
+        await noteEnded(item, rec, "no-conversation");
+        continue;
+      }
       if (!takesRecorded(rec)) {
         await refuse(item.id, rec.mode === "bg" ? "code" : (rec.protocol ?? "code"), undefined);
         continue;
       }
-      if ((rec.resumes ?? 0) >= MAX_RESUMES) continue;
+      if ((rec.resumes ?? 0) >= MAX_RESUMES) {
+        await noteEnded(item, rec, "resumed-max");
+        continue;
+      }
       // One room that cannot be read (cut by the reply cap, refused) skips that
       // session's follow-ups this tick, said once per cause; it never fails the
       // poll, so every other session is still launched and resumed.
       let follow: RoomMessage[] = [];
+      let roomRead = true;
       try {
         follow = await roomFollowUps(item.id, rec.finishedAt);
       } catch (err) {
+        roomRead = false;
         const msg = (err as Error).message;
         sayOnce(`room:${item.id}:${msg}`, `session ${item.id}: its room could not be read (${msg}); its follow-ups are skipped, the other sessions go on; retried every tick`);
       }
       const quiet = item.resume === true && rec.resumedQuietSince !== (item.quietSince ?? "") && !quietIsOwnRun(item, rec);
-      if (!follow.length && !quiet) continue;
+      if (!follow.length && !quiet) {
+        // An unread room is not "nothing new".
+        if (roomRead) await noteEnded(item, rec, "quiet");
+        continue;
+      }
       const design = rec.mode === "bg";
       const account = await pick(design);
       if (account === null) continue;
@@ -2359,7 +2502,7 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   // The folders this computer's person trusts beside the worker's own (the waker passes them from the pod).
   const trusted = trustedFoldersFrom(process.env[TRUSTED_FOLDERS_ENV]);
   if (trusted.problem) say(trusted.problem);
-  const worker = createWorker({ ...opts, engine, trustedFolders: trusted.folders }, { mcp, podUrl: cfg.podUrl, apiKey: cfg.apiKey, selfAgentId });
+  const worker = createWorker({ ...opts, engine, trustedFolders: trusted.folders }, { mcp, podUrl: cfg.podUrl, apiKey: cfg.apiKey, selfAgentId, computerName: enrol.computerName });
 
   let stopping = false;
   const stop = () => {

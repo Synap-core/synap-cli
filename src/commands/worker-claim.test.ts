@@ -482,6 +482,13 @@ describe("a run the poll says was replaced (X-Synap-Fenced)", () => {
   }, 20_000);
 });
 
+describe("heldRoomLine names this computer by its pod name", () => {
+  it("the pod's name in the line; the hostname still tells an earlier run here apart", () => {
+    expect(heldRoomLine("MacBook-Pro.local", { process: "macbook-pro.local:42:1" }, "Studio Mac")).toMatch(/an earlier run of this session on Studio Mac is still finishing/);
+    expect(heldRoomLine("MacBook-Pro.local", { process: "devbox:9:1", computer: "devbox" }, "Studio Mac")).toMatch(/^Not started on Studio Mac: a run on devbox/);
+  });
+});
+
 describe("heldRoomLine", () => {
   it("names the holder's computer, never a raw time; a run on this computer reads as an earlier run still finishing", () => {
     const other = heldRoomLine("MacBook-Pro.local", { process: "devbox:9:1", computer: "devbox", since: "2026-12-11T10:00:00.000Z" });

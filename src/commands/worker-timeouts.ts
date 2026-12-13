@@ -18,6 +18,19 @@ export const DEFAULT_CLAUDE_RUN_TIMEOUT_MS = 180 * 60_000;
 /** While work stays handed to an agent, the waker starts it again after this long (room follow-ups). */
 export const REWAKE_MS = 15 * 60_000;
 
+/**
+ * A handed session whose run on this computer ended this long ago, with
+ * nothing new in its room since, is said once to have ended here (its room
+ * hears what to do), and the waker stops re-waking its agent for it.
+ */
+export const ENDED_SAY_AFTER_MS = 24 * 60 * 60_000;
+/**
+ * Once said, the waker skips that session for this long after each look that
+ * found nothing new, instead of every {@link REWAKE_MS}: a room post is still
+ * read, within a day (at once when the agent is woken for other work).
+ */
+export const ENDED_REWAKE_MS = 24 * 60 * 60_000;
+
 /** "30s" | "2m" | "1h" | "45" (seconds) → milliseconds. */
 export function parseInterval(raw: string | undefined, fallbackMs = 30_000): number {
   if (!raw) return fallbackMs;

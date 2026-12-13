@@ -11,7 +11,7 @@ import path from "node:path";
 import { writeSecretFile } from "../lib/atomic-file.js";
 import { sameProcess } from "../lib/process-group.js";
 import type { PendingSettle } from "./worker-run-report.js";
-import { REWAKE_MS } from "./worker-timeouts.js";
+import { ENDED_REWAKE_MS, REWAKE_MS } from "./worker-timeouts.js";
 
 /**
  * `code`: a git worktree, a `devbox/<id>` branch, a draft PR, room `QUESTION:`s.
@@ -99,7 +99,11 @@ export interface RunRecord {
   claimedAt?: string;
   /** When the worker's poll said another run replaced this one (`X-Synap-Fenced`), on the pod's clock (the reply's Date). */
   supersededAt?: string;
-  /** A superseded run: the hand-back last used up by a claim another run held (its `handedAt`, else this computer's time); a hand-back must be newer. */
+  /**
+   * A superseded run: the hand-back last used up by a claim another run held (its `handedAt`, else this
+   * computer's time); a hand-back must be newer. A done or failed run: the re-hand last used up by a fresh run
+   * that could not start (`reHanded`).
+   */
   signalSince?: string;
   /**
    * A superseded run whose session the very reply that replaced it no longer listed for this agent (an older
@@ -108,6 +112,13 @@ export interface RunRecord {
   leftAt?: string;
   /** A superseded run: its room was told once why it does not start again here. */
   supersededSaid?: boolean;
+  /**
+   * The run ended here a while ago and the session is still handed with nothing new in its room: its room
+   * was told once (`saidAt`), and `checkedAt` is the latest look that found nothing new. The waker does not
+   * re-wake the agent for it within ENDED_REWAKE_MS of `checkedAt` while its `resume` mark is the same
+   * (`endedSessionIds`). Cleared by the next launch.
+   */
+  endedSaid?: { saidAt: string; checkedAt: string; resume?: true };
   /** The latest launch's end, not yet recorded on the pod (`settle`): retried each tick until it lands. */
   unsettled?: PendingSettle;
   /** When the latest end was recorded on the pod. */
@@ -194,6 +205,22 @@ export function loadState(agent: string): WorkerState {
 export function refusedSessionIds(agent: string, takes: ReadonlySet<WorkerProtocol>, now: number = Date.now()): Set<string> {
   const refused = loadState(agent).refused ?? {};
   return new Set(Object.keys(refused).filter((id) => !takes.has(refused[id].protocol) && refusalStands(refused[id], now)));
+}
+
+/**
+ * The handed sessions whose run here ended and was said to have ended
+ * (`endedSaid`), looked at less than {@link ENDED_REWAKE_MS} ago: session id →
+ * whether it was a `resume` item then. The waker does not wake the agent for
+ * one while that is unchanged. THROWS when the state file cannot be read.
+ */
+export function endedSessionIds(agent: string, now: number = Date.now()): Map<string, boolean> {
+  const out = new Map<string, boolean>();
+  for (const r of Object.values(loadState(agent).runs ?? {})) {
+    if ((r.status !== "done" && r.status !== "failed") || !r.endedSaid) continue;
+    const at = Date.parse(r.endedSaid.checkedAt);
+    if (Number.isFinite(at) && now - at < ENDED_REWAKE_MS) out.set(r.sessionId, r.endedSaid.resume === true);
+  }
+  return out;
 }
 
 /**
