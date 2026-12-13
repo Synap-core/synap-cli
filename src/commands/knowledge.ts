@@ -30,6 +30,8 @@ import {
   resolveUserId,
   hubPost,
   hubGet,
+  wasReplayed,
+  REPLAYED_NOTICE,
   resolveActiveSessionId,
   type HubConfig,
   renderHubError,
@@ -59,6 +61,7 @@ import {
 } from "../lib/capture-structure.js";
 import { UUID_RE } from "../lib/id.js";
 import { chooseKnowledgeTitle } from "../lib/knowledge-title.js";
+import { itemIdempotencyKey } from "../lib/idempotency-key.js";
 
 export type KnowledgeType = "gotcha" | "lesson" | "decision" | "reference";
 
@@ -291,7 +294,7 @@ async function captureGlobalRunbook(
   if (opts.evidence) valueParts.push(`\n**Evidence:** ${opts.evidence}`);
   if (opts.tags) valueParts.push(`\n_tags: ${opts.tags}_`);
 
-  const res = await hubPost("/knowledge", {
+  const runbook = {
     key,
     namespace,
     slug,
@@ -301,7 +304,10 @@ async function captureGlobalRunbook(
     // cross-workspace. (Workspace-scoped knowledge_keys await a backend fix —
     // POST /knowledge currently drops workspaceId; domain knowledge uses the
     // `knowledge` entity instead, which IS workspace-scoped.)
-  }, cfg) as Record<string, unknown>;
+  };
+  const res = await hubPost("/knowledge", runbook, cfg, undefined, {
+    idempotencyKey: itemIdempotencyKey("capture-global", runbook),
+  }) as Record<string, unknown>;
 
   const report: LaneReport = {
     lane: "global",
@@ -311,10 +317,11 @@ async function captureGlobalRunbook(
   };
 
   if (opts.json) {
-    console.log(JSON.stringify({ key, id: res.id, stored: true, ...laneJsonFields(report) }, null, 2));
+    console.log(JSON.stringify({ key, id: res.id, stored: true, ...(wasReplayed(res) ? { replayed: true } : {}), ...laneJsonFields(report) }, null, 2));
     return;
   }
-  log.success(`[${type}] ${claim.slice(0, 80)}`);
+  if (wasReplayed(res)) log.info(`[${type}] ${claim.slice(0, 80)} — ${REPLAYED_NOTICE}`);
+  else log.success(`[${type}] ${claim.slice(0, 80)}`);
   log.dim(`  key: ${key}`);
   console.log("  " + formatLaneLine(report));
 }
@@ -492,6 +499,20 @@ async function runSmartCapture(rawText: string, opts: CaptureOpts): Promise<void
     Object.assign(routingFields, projectRoutingHints(structureRes));
   }
 
+  // The accepted capture: one item, sent with a stable key. Best effort: the
+  // pod replays its first answer only for the SAME body, while its in-memory
+  // store (LRU, 5,000 entries, lost on a pod restart) still holds it, and the
+  // structurer may propose different entities on another run, which is a
+  // different body and so a different key.
+  const executeBody = {
+    userId,
+    ...(workspaceId ? { workspaceId } : {}),
+    ...(smartSessionId ? { sessionId: smartSessionId } : {}),
+    ...routingFields,
+    entities: structureRes.proposals,
+    relations: structureRes.relations ?? [],
+  };
+
   if (opts.json) {
     // --json without --yes: print structure result and exit
     if (!opts.yes) {
@@ -499,18 +520,15 @@ async function runSmartCapture(rawText: string, opts: CaptureOpts): Promise<void
       return;
     }
     // --json + --yes: also execute and print combined result
-    const executeRes = await hubPost("/capture/execute", {
-      userId,
-      ...(workspaceId ? { workspaceId } : {}),
-      ...(smartSessionId ? { sessionId: smartSessionId } : {}),
-      ...routingFields,
-      entities: structureRes.proposals,
-      relations: structureRes.relations ?? [],
-    }, cfg) as ExecuteResult;
+    const executeRes = await hubPost(
+      "/capture/execute", executeBody, cfg, undefined,
+      { idempotencyKey: itemIdempotencyKey("capture-execute", executeBody) },
+    ) as ExecuteResult;
     const report = await buildSmartLaneReport(executeRes, workspaceId, source, cfg);
     console.log(JSON.stringify({
       structure: structureRes,
       execute: executeRes,
+      ...(wasReplayed(executeRes) ? { replayed: true } : {}),
       ...(projectId ? { requestedProjectId: projectId } : {}),
       ...laneJsonFields(report),
     }, null, 2));
@@ -544,14 +562,10 @@ async function runSmartCapture(rawText: string, opts: CaptureOpts): Promise<void
   }
 
   // 4. Execute
-  const executeRes = await hubPost("/capture/execute", {
-    userId,
-    ...(workspaceId ? { workspaceId } : {}),
-    ...(smartSessionId ? { sessionId: smartSessionId } : {}),
-    ...routingFields,
-    entities: structureRes.proposals,
-    relations: structureRes.relations ?? [],
-  }, cfg) as ExecuteResult;
+  const executeRes = await hubPost(
+    "/capture/execute", executeBody, cfg, undefined,
+    { idempotencyKey: itemIdempotencyKey("capture-execute", executeBody) },
+  ) as ExecuteResult;
 
   // Report what the pod ACTUALLY returned — applied vs proposed vs
   // nothing-new — never the planned proposal count.
@@ -562,6 +576,8 @@ async function runSmartCapture(rawText: string, opts: CaptureOpts): Promise<void
     log.info("Capture proposed — under review, not yet stored.");
     if (outcome.proposalId) log.dim(`  proposal: ${outcome.proposalId}`);
     if (outcome.reviewUrl) log.dim(`  review: ${outcome.reviewUrl}`);
+  } else if (wasReplayed(executeRes)) {
+    log.info(`Capture ${REPLAYED_NOTICE} (nothing filed again).`);
   } else {
     const n = outcome.entitiesCreated;
     log.success(`${n} entr${n !== 1 ? "ies" : "y"} created.`);
@@ -792,24 +808,24 @@ export async function captureKnowledge(opts: CaptureOpts): Promise<void> {
     // discriminated by `knowledgeForm` alone ({@link typedCaptureBody}).
     const sessionId = opts.session ? resolveActiveSessionId(cfg.podUrl) : undefined;
 
-    const res = await hubPost(
-      "/entities",
-      typedCaptureBody({
-        type: opts.type,
-        claim: opts.claim,
-        why: opts.why,
-        evidence: opts.evidence,
-        content: opts.content,
-        tags,
-        title,
-        userId,
-        workspaceId,
-        sessionId,
-        projectId,
-        now: new Date(),
-      }),
-      cfg,
-    ) as Record<string, unknown>;
+    const body = typedCaptureBody({
+      type: opts.type,
+      claim: opts.claim,
+      why: opts.why,
+      evidence: opts.evidence,
+      content: opts.content,
+      tags,
+      title,
+      userId,
+      workspaceId,
+      sessionId,
+      projectId,
+      now: new Date(),
+    });
+    // A stable key per captured item: the same one sent again is one row.
+    const res = await hubPost("/entities", body, cfg, undefined, {
+      idempotencyKey: itemIdempotencyKey("capture", body),
+    }) as Record<string, unknown>;
 
     // Governance may queue the write as a proposal rather than creating
     // directly — read the real outcome via the ONE shared detector.
@@ -845,6 +861,7 @@ export async function captureKnowledge(opts: CaptureOpts): Promise<void> {
         console.log(JSON.stringify({
           id: res.id,
           stored: true,
+          ...(wasReplayed(res) ? { replayed: true } : {}),
           title,
           ...(titleLint.length ? { titleLint } : {}),
           workspace: source,
@@ -862,6 +879,10 @@ export async function captureKnowledge(opts: CaptureOpts): Promise<void> {
       else log.dim(`  Open Synap and approve the pending proposal to persist this entry.`);
       console.log("  " + formatLaneLine(report));
       renderProjectReceipt(res, projectId, true);
+    } else if (wasReplayed(res)) {
+      log.info(`[${opts.type}] ${title} — ${REPLAYED_NOTICE}`);
+      log.dim(`  workspace: ${source}  id: ${String(res.id ?? "")}`);
+      console.log("  " + formatLaneLine(report));
     } else {
       log.success(`[${opts.type}] ${title}`);
       log.dim(`  workspace: ${source}  id: ${String(res.id ?? "")}`);

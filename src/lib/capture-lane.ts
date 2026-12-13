@@ -19,7 +19,7 @@
 
 import chalk from "chalk";
 import { log } from "../utils/logger.js";
-import { hubGet, type HubConfig } from "./hub-client.js";
+import { hubGet, wasReplayed, REPLAYED_NOTICE, type HubConfig } from "./hub-client.js";
 import { unwrapList } from "./unwrapList.js";
 
 // "ai-self" retained as a deprecated union member only; the lane was removed
@@ -143,6 +143,7 @@ export async function reportWrite(
         : undefined,
     governance,
   };
+  const replayed = wasReplayed(res);
   const id = String(res.id ?? res.entityId ?? "");
   const proposalId = String(res.proposalId ?? "");
 
@@ -152,6 +153,7 @@ export async function reportWrite(
         {
           ...res,
           outcome: governance === "proposed" ? "proposed" : "stored",
+          ...(replayed ? { replayed: true } : {}),
           ...laneJsonFields(report),
         },
         null,
@@ -172,6 +174,8 @@ export async function reportWrite(
     // in cross-write proposal graphs (e.g. create entity B linked to entity A).
     const proposedEntityId = String(res.proposedEntityId ?? "");
     if (proposedEntityId) log.dim(`  entity: ${proposedEntityId}`);
+  } else if (replayed) {
+    log.info(`${o.label} — ${REPLAYED_NOTICE}${id ? "  " + chalk.dim(id) : ""}`);
   } else {
     log.success(`${o.label}${id ? "  " + chalk.dim(id) : ""}`);
   }
