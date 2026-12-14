@@ -301,7 +301,7 @@ describe("the store-first job keeps running on the pod", () => {
     h.state.unitsPollThrows = true;
     await run([file("scan.pdf", 8 * MB)], { yes: true });
     const all = stdout.join("\n");
-    expect(all).toContain("still being stored by job 44444444-4444-4444-8444-444444444444");
+    expect(all).toContain("scan.pdf: still being brought in on your pod — nothing is lost");
     expect(all).toContain("the pod keeps storing the file");
     expect(stderr.join("\n")).not.toMatch(/scan\.pdf: .*fetch failed/);
   });
@@ -368,12 +368,16 @@ describe("the run's pod-admin page", () => {
     expect(out.corpus.runUrl).toBe(url);
   });
 
-  it("is printed after the enqueue, with the line that the run goes on without the terminal", async () => {
+  it("is printed right after the send line, before anything else", async () => {
     const paths = ["a", "b", "c"].map((n) => file(`${n}.md`, `# ${n}\n`));
     await run(paths, { yes: true });
-    const all = stdout.join("\n");
-    expect(all).toContain("run: https://admin.sillage.pod.synap.live/open/session/55555555-5555-4555-8555-555555555555");
-    expect(all).toContain("closing this terminal does not stop it");
+    const send = stdout.findIndex((l) =>
+      l.includes("Sending 3 notes to your pod. The import runs there; you can close this terminal.")
+    );
+    expect(send).toBeGreaterThanOrEqual(0);
+    expect(stdout[send + 1]).toContain(
+      "run: https://admin.sillage.pod.synap.live/open/session/55555555-5555-4555-8555-555555555555"
+    );
   });
 
   it("an older pod (no sessionId): no link, null in --json, the re-poll command still given", async () => {
@@ -388,43 +392,45 @@ describe("the run's pod-admin page", () => {
 // ─── task 4: honest polling ───────────────────────────────────────────────────
 
 describe("corpusPollLines", () => {
-  const fresh = { lastState: null, waitingReason: null };
+  const fresh = { lastPhase: null, waitingReason: null };
 
-  it("says each state change once", () => {
+  it("says each phase once, in words, never the queue's state", () => {
     let m = fresh;
     const a = corpusPollLines(m, { state: "created" }, 5_000);
-    expect(a.lines).toEqual(["state: created"]);
+    expect(a.lines).toEqual(["waiting for a worker"]);
     m = a.memory;
     expect(corpusPollLines(m, { state: "created" }, 10_000).lines).toEqual([]);
-    expect(corpusPollLines(m, { state: "active" }, 15_000).lines).toEqual(["state: created → active"]);
+    const b = corpusPollLines(m, { state: "active" }, 15_000);
+    expect(b.lines).toEqual(["reading"]);
+    // finished / failed are the summary's to say.
+    expect(corpusPollLines(b.memory, { state: "completed" }, 20_000).lines).toEqual([]);
+    expect(corpusPollLines(b.memory, { state: "failed" }, 20_000).lines).toEqual([]);
   });
 
-  it("stays quiet before 2 min in created", () => {
-    const m = { lastState: "created", waitingReason: null };
+  it("stays quiet before 2 min of waiting", () => {
+    const m = { lastPhase: "waiting for a worker", waitingReason: null };
     expect(corpusPollLines(m, { state: "created" }, CORPUS_WAITING_NOTICE_MS - 1).lines).toEqual([]);
   });
 
-  it("uses the pod's waiting.sinceSeconds and reason when it sends them", () => {
-    const m = { lastState: "created", waitingReason: null };
-    const status = { state: "created", waiting: { sinceSeconds: 49 * 60, reason: "no import-corpus worker is running" } };
-    // Local time says 5 s; the pod says 49 min — the pod's number wins.
-    expect(corpusPollLines(m, status, 5_000).lines).toEqual([
-      "not picked up by a worker for 49 min: no import-corpus worker is running",
-    ]);
+  it("gives the pod's waiting reason with the phase, and not again", () => {
+    const status = { state: "created", waiting: { sinceSeconds: 49 * 60, reason: "no import worker is running" } };
+    const first = corpusPollLines(fresh, status, 5_000);
+    expect(first.lines).toEqual(["waiting for a worker: no import worker is running"]);
+    expect(corpusPollLines(first.memory, status, 10_000).lines).toEqual([]);
   });
 
   it("falls back to local time on an older pod, and never prints the line twice", () => {
-    let m = { lastState: "created", waitingReason: null as string | null };
+    let m = { lastPhase: "waiting for a worker", waitingReason: null as string | null };
     const first = corpusPollLines(m, { state: "created" }, 3 * 60_000);
-    expect(first.lines).toEqual(["not picked up by a worker for 3 min: the pod did not say why"]);
+    expect(first.lines).toEqual(["still waiting for a worker after 3 min: the pod did not say why"]);
     m = first.memory;
     expect(corpusPollLines(m, { state: "created" }, 4 * 60_000).lines).toEqual([]);
     expect(corpusPollLines(m, { state: "created" }, 30 * 60_000).lines).toEqual([]);
   });
 
   it("a NEW reason from the pod is said once more", () => {
-    const m = { lastState: "created", waitingReason: "the pod did not say why" };
+    const m = { lastPhase: "waiting for a worker", waitingReason: "the pod did not say why" };
     const r = corpusPollLines(m, { state: "created", waiting: { sinceSeconds: 300, reason: "queue paused" } }, 0);
-    expect(r.lines).toEqual(["not picked up by a worker for 5 min: queue paused"]);
+    expect(r.lines).toEqual(["still waiting for a worker after 5 min: queue paused"]);
   });
 });

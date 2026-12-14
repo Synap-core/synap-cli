@@ -60,10 +60,10 @@ describe("corpus file-level outcome — known loss is stated plainly", () => {
     });
   });
 
-  it("says files produced NOTHING and are absent from the proposal", () => {
+  it("says the failed files produced nothing", () => {
     const text = corpusOutcomeLines(LOSS, 3).join("\n");
-    expect(text).toContain("1 of 3 structured · 2 failed");
-    expect(text).toMatch(/produced NOTHING/);
+    expect(text).toContain("3 brought in · 1 read · 2 failed");
+    expect(text).toMatch(/nothing was made from them/);
     expect(text).toMatch(/re-import/i);
   });
 
@@ -72,8 +72,8 @@ describe("corpus file-level outcome — known loss is stated plainly", () => {
       { proposalId: "p1", filesProcessed: 3, filesFailed: 0 },
       3
     ).join("\n");
-    expect(text).toContain("3 of 3 structured · 0 failed");
-    expect(text).not.toMatch(/produced NOTHING/);
+    expect(text).toContain("3 brought in · 3 read");
+    expect(text).not.toMatch(/failed/);
   });
 
   it("surfaces the pod's findings so the cause is actionable", () => {
