@@ -153,6 +153,7 @@ describe("synap update updates the synap the waker's service runs", () => {
     );
     const order: string[] = [];
     const said: string[] = [];
+    const tagsUnder: Array<string | null | undefined> = [];
     const code = await runUpdate({
       synapPath: t.nvm.bin,
       service: {
@@ -162,15 +163,46 @@ describe("synap update updates the synap the waker's service runs", () => {
         launchctl: async (args) => (args[0] === "print" ? { code: 0, stdout: "state = running\n", stderr: "" } : { code: 0, stdout: "", stderr: "" }),
       },
       npm: async (args) => (order.push(`npm ${args.join(" ")}`), 0),
+      // npm's dist-tags are read under the prefix of the install updated, as the install itself is.
+      distTags: async (under) => (tagsUnder.push(under), { latest: "1.14.0" }),
       refreshWaker: async (args, under) => (order.push(`new synap under ${under}: ${args.join(" ")}`), 0),
       say: (l) => said.push(l),
       warn: (l) => said.push(`warn: ${l}`),
     });
     expect(code).toBe(0);
-    expect(order).toEqual([`npm install -g --prefix ${t.brew.prefix} @synap-core/cli@latest`, `new synap under ${t.brew.prefix}: waker install`]);
+    expect(tagsUnder).toEqual([t.brew.prefix]);
+    expect(order).toEqual([`npm install -g --prefix ${t.brew.prefix} @synap-core/cli@1.14.0`, `new synap under ${t.brew.prefix}: waker install`]);
     expect(said.join("\n")).toContain(`Updating the synap the waker's service runs, ${t.brew.bin} (1.13.2)`);
     expect(said.join("\n")).toContain(
       `warn: This synap, ${t.nvm.bin} (1.13.1), is another install than the one the waker's service runs; it is not updated. Keep the one the waker's service runs and remove this one: npm uninstall -g --prefix ${t.nvm.prefix} @synap-core/cli`
     );
+  });
+
+  it("the service's synap has no readable version: nothing installed, never this process's own version in its place", async () => {
+    const t = twoInstalls();
+    fs.writeFileSync(path.join(t.brew.prefix, "lib", "node_modules", "@synap-core", "cli", "package.json"), "{not json");
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "installs-update-"));
+    fs.mkdirSync(path.dirname(plistPathFor(home, WAKER_LABEL)), { recursive: true });
+    fs.writeFileSync(
+      plistPathFor(home, WAKER_LABEL),
+      renderPlist(buildWakerServiceSpec({}, { home, nodePath: "/opt/homebrew/bin/node", synapPath: t.brew.bin }))
+    );
+    const order: string[] = [];
+    const said: string[] = [];
+    const code = await runUpdate({
+      synapPath: t.nvm.bin,
+      // This process (nvm's) has a version; it is not the one updated.
+      ownVersion: "1.13.1",
+      service: { home, uid: 501, platform: "darwin", launchctl: async () => ({ code: 0, stdout: "", stderr: "" }) },
+      npm: async (args) => (order.push(`npm ${args.join(" ")}`), 0),
+      distTags: async () => ({ latest: "1.14.0" }),
+      refreshWaker: async () => 0,
+      installedVersion: async () => null,
+      say: (l) => said.push(l),
+      warn: (l) => said.push(`warn: ${l}`),
+    });
+    expect(code).toBe(1);
+    expect(order).toEqual([]);
+    expect(said).toContain("warn: Nothing was updated: cannot tell which version is here: run `synap update --channel latest`.");
   });
 });

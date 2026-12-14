@@ -13,7 +13,7 @@ import { describe, expect, it } from "vitest";
 import { CliOutdatedError, cliOutdatedOf } from "../src/lib/cli-outdated.js";
 import { claimRun } from "../src/commands/worker-claim.js";
 import { createWaker, fetchWakeList, liveCliUpdate, runWakerLoop, UPDATE_WAIT_MAX_MS, type WakeList } from "../src/commands/waker.js";
-import { AUTO_UPDATE_EVERY_MS, autoUpdateFile, CLI_LATEST, runAutoUpdate, runUpdate, runUpdateLocked } from "../src/commands/update.js";
+import { AUTO_UPDATE_EVERY_MS, autoUpdateFile, CLI_PACKAGE, runAutoUpdate, runUpdate, runUpdateLocked } from "../src/commands/update.js";
 import { liveRunsHere } from "../src/commands/worker-state.js";
 import { THIS_PROCESS } from "../src/lib/process-group.js";
 import type { ServiceDeps } from "../src/commands/worker-service.js";
@@ -212,7 +212,8 @@ describe("an update never stops work running on this computer", () => {
     const ctx = liveCliUpdate(() => {}, {
       liveRuns: () => ({ runs: live-- > 0 ? ["a/s1"] : [], unreadable: [] }),
       sleep: async (ms) => void slept.push(ms),
-      update: async () => (order.push("update"), 0),
+      // The update plans to install, then waits in `beforeInstall`.
+      update: async (_i, _w, _c, before) => ((await before?.()) ? (order.push("update"), 0) : 1),
     });
     expect(await ctx.update(async () => {})).toEqual({ code: 0, warnings: [] });
     expect(slept).toHaveLength(2);
@@ -226,7 +227,7 @@ describe("an update never stops work running on this computer", () => {
     const ctx = liveCliUpdate(() => {}, {
       liveRuns: () => (looks++, { runs: ["a/s1"], unreadable: [] }),
       sleep: async () => void (looks === 2 && stop.abort("stopped")),
-      update: async () => ((updated = true), 0),
+      update: async (_i, _w, _c, before) => ((await before?.()) ? ((updated = true), 0) : 1),
     });
     const r = await ctx.update(async () => {}, { signal: stop.signal });
     expect(r.code).toBe(1);
@@ -235,7 +236,11 @@ describe("an update never stops work running on this computer", () => {
   });
 
   it("an agent state that cannot be read is named in what the job reports", async () => {
-    const ctx = liveCliUpdate(() => {}, { liveRuns: () => ({ runs: [], unreadable: ["b"] }), sleep: async () => {}, update: async () => 0 });
+    const ctx = liveCliUpdate(() => {}, {
+      liveRuns: () => ({ runs: [], unreadable: ["b"] }),
+      sleep: async () => {},
+      update: async (_i, _w, _c, before) => ((await before?.()) ? 0 : 1),
+    });
     const r = await ctx.update(async () => {});
     expect(r.code).toBe(1);
     expect(r.warnings.join(" ")).toMatch(/Not updated: the state of agent b cannot be read/);
@@ -247,7 +252,7 @@ describe("an update never stops work running on this computer", () => {
     const ctx = liveCliUpdate(() => {}, {
       liveRuns: () => ({ runs: ["a/s1"], unreadable: [] }),
       sleep: async (ms) => void (waited += ms),
-      update: async () => ((updated = true), 0),
+      update: async (_i, _w, _c, before) => ((await before?.()) ? ((updated = true), 0) : 1),
     });
     const r = await ctx.update(async () => {});
     expect(r.code).toBe(1);
@@ -271,6 +276,8 @@ describe("runUpdateLocked: one update at a time in a process", () => {
         inFlight--;
         return 0;
       },
+      distTags: async () => ({ latest: "1.14.0" }),
+      ownVersion: "1.13.1",
       refreshWaker: async () => 0,
       say: () => {},
       warn: () => {},
@@ -302,14 +309,16 @@ describe("runUpdate tells who waits on it once npm installed, BEFORE the waker r
       synapPath,
       service: m.service,
       npm: async (args) => (m.order.push(`npm ${args.join(" ")}`), 0),
+      distTags: async () => ({ latest: "1.14.0" }),
       refreshWaker: async () => (m.order.push("refresh"), 0),
-      installedVersion: async () => "1.14.0",
+      // Before npm: the version updated; after: the one npm installed.
+      installedVersion: async () => (m.order.some((o) => o.startsWith("npm")) ? "1.14.0" : "1.13.1"),
       onInstalled: async (v) => void m.order.push(`installed ${v}`),
       say: () => {},
       warn: () => {},
     });
     expect(code).toBe(0);
-    expect(m.order.slice(0, 2)).toEqual([`npm install -g ${CLI_LATEST}`, "installed 1.14.0"]);
+    expect(m.order.slice(0, 2)).toEqual([`npm install -g ${CLI_PACKAGE}@1.14.0`, "installed 1.14.0"]);
     expect(m.order.indexOf("installed 1.14.0")).toBeLessThan(m.order.findIndex((o) => o === "refresh" || o.startsWith("launchctl")));
   });
 
@@ -320,6 +329,8 @@ describe("runUpdate tells who waits on it once npm installed, BEFORE the waker r
       synapPath,
       service: m.service,
       npm: async () => 1,
+      distTags: async () => ({ latest: "1.14.0" }),
+      ownVersion: "1.13.1",
       refreshWaker: async () => 0,
       onInstalled: async () => void (called = true),
       say: () => {},
@@ -394,8 +405,8 @@ describe("the cli_update host job", () => {
 
   it("an install that failed is reported failed with npm's words", async () => {
     const order: string[] = [];
-    await runJob(job, deps(order, { update: async () => ({ code: 1, warnings: ["npm install -g @synap-core/cli@latest failed (exit 243)"] }) }));
-    expect(order.at(-1)).toBe("finish failed: npm install -g @synap-core/cli@latest failed (exit 243)");
+    await runJob(job, deps(order, { update: async () => ({ code: 1, warnings: ["npm install -g @synap-core/cli@1.14.0 failed (exit 243)"] }) }));
+    expect(order.at(-1)).toBe("finish failed: npm install -g @synap-core/cli@1.14.0 failed (exit 243)");
   });
 
   it("a runner that does not update synap finishes it failed, with the command to run by hand", async () => {

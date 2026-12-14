@@ -312,10 +312,12 @@ Never: a merge, an enqueue, --force, a push to main, HUSKY=0. A private repo (no
 
 program
   .command("update")
-  .description("Install the newest synap (npm install -g) and restart this computer's waker on it")
-  .action(async () => {
+  .description("Install the newest synap (npm install -g) and restart this computer's waker on it; never an older version than the one installed")
+  .option("--channel <channel>", "Install npm's latest (stable) or next (prerelease) version of synap. Default: latest, or the newer of latest and next when this synap is a prerelease")
+  .option("--allow-downgrade", "With --channel: install that version even when it is older than the one installed")
+  .action(async (opts: { channel?: string; allowDowngrade?: boolean }) => {
     const { update } = await import("./commands/update.js");
-    await update();
+    await update(opts);
   });
 
 program

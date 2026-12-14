@@ -11,7 +11,7 @@ import { spawnSync } from "child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "path";
-import { CLI_LATEST, runUpdate } from "../src/commands/update.js";
+import { CLI_PACKAGE, runUpdate } from "../src/commands/update.js";
 import { buildWakerServiceSpec, renderWakerUnit, WAKER_LABEL, WAKER_UNIT, wakerUnitPath } from "../src/commands/waker.js";
 import { plistPathFor, renderPlist, type ServiceDeps } from "../src/commands/worker-service.js";
 
@@ -20,6 +20,9 @@ const CLI = path.join(ROOT, "src/index.ts");
 const GLOBAL_SYNAP = "/usr/local/lib/node_modules/@synap-core/cli/dist/index.js";
 
 const WORKER = "live.synap.worker-reviewer";
+/** npm's latest in these tests; the synap updated is this one (its path is not there), so its own version, older, is the version here. */
+const LATEST = "1.14.0";
+const CLI_LATEST = `${CLI_PACKAGE}@${LATEST}`;
 
 function mac(o: { installed?: boolean; running?: boolean; worker?: boolean } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "update-mac-"));
@@ -53,6 +56,9 @@ function update(
     synapPath: over.synapPath ?? GLOBAL_SYNAP,
     service,
     npm: async (args) => (order.push(`npm ${args.join(" ")}`), over.npmExit === undefined ? 0 : over.npmExit),
+    distTags: async () => ({ latest: LATEST }),
+    // This synap is the one updated (no install says its version here): its own, older version.
+    ownVersion: "1.0.0",
     refreshWaker: async (args) => (order.push(`new synap: ${args.join(" ")}`), over.refreshExit === undefined ? 0 : over.refreshExit),
     ...(over.run ? { run: over.run } : {}),
     say: (l) => said.push(l),

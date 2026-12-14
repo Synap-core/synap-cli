@@ -864,10 +864,23 @@
         "path": "synap update",
         "name": "update",
         "usage": "[options]",
-        "description": "Install the newest synap (npm install -g) and restart this computer's waker on it",
+        "description": "Install the newest synap (npm install -g) and restart this computer's waker on it; never an older version than the one installed",
         "hidden": false,
         "arguments": [],
-        "options": [],
+        "options": [
+          {
+            "flags": "--channel <channel>",
+            "long": "--channel",
+            "description": "Install npm's latest (stable) or next (prerelease) version of synap. Default: latest, or the newer of latest and next when this synap is a prerelease",
+            "takesValue": "required"
+          },
+          {
+            "flags": "--allow-downgrade",
+            "long": "--allow-downgrade",
+            "description": "With --channel: install that version even when it is older than the one installed",
+            "takesValue": "none"
+          }
+        ],
         "subcommands": []
       },
       {

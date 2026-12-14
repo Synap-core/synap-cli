@@ -6,7 +6,9 @@
  * restarted, which ends this process. So the job is finished `done`
  * ("installed <v>, restarting") as soon as npm has installed it, BEFORE the
  * restart; the pod confirms it by the version the restarted waker's next poll
- * sends. A failed install finishes `failed` with npm's words.
+ * sends. A failed install finishes `failed` with npm's words. Nothing newer
+ * than the synap here (`synap update` never installs an older one): finished
+ * `done` with the update's line, nothing restarted.
  */
 
 import {
@@ -28,8 +30,12 @@ export interface CliUpdateContext {
    */
   update(
     onInstalled: (version: string | null) => Promise<void>,
-    /** `signal`: the job was stopped, its lease lost, or the runner is stopping; looked at while it waits for running work. */
-    run?: { signal?: AbortSignal }
+    run?: {
+      /** The job was stopped, its lease lost, or the runner is stopping; looked at while it waits for running work. */
+      signal?: AbortSignal;
+      /** Nothing newer exists: nothing installed, nothing restarted (the version here, and the line said). */
+      onCurrent?: (version: string | null, line: string) => Promise<void>;
+    }
   ): Promise<{ code: number; warnings: string[] }>;
 }
 
@@ -79,7 +85,12 @@ export async function runCliUpdateJob(
       async (version) => {
         await finish("done", true, cliUpdateDoneText(version), version ? { installed: version } : undefined);
       },
-      { signal: d.signal }
+      {
+        signal: d.signal,
+        onCurrent: async (version, line) => {
+          await finish("done", true, line, version ? { installed: version } : undefined);
+        },
+      }
     );
     if (!sent.body && d.signal?.aborted) {
       const why = d.signal.reason;
