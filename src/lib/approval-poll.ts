@@ -31,11 +31,6 @@ export interface PollForApprovalOptions<T> {
    */
   readErrorBodies?: boolean;
   /**
-   * With `readErrorBodies`: the 4xx statuses that are still transient (e.g.
-   * 429, a throttle), retried like a 5xx instead of read as an answer.
-   */
-  transientStatuses?: readonly number[];
-  /**
    * The delay before the next poll, given the parsed response and the current
    * delay — RFC 8628 §3.5 `slow_down` widens it for the rest of the wait.
    * Default: unchanged.
@@ -101,12 +96,7 @@ export async function pollForApproval<T>(
       tick(null);
       continue; // network blip — retry
     }
-    const readable =
-      res.ok ||
-      (opts.readErrorBodies === true &&
-        res.status >= 400 &&
-        res.status < 500 &&
-        !(opts.transientStatuses ?? []).includes(res.status));
+    const readable = res.ok || (opts.readErrorBodies === true && res.status >= 400 && res.status < 500);
     if (!readable) {
       tick(null);
       continue; // transient (throttle/5xx) — retry
