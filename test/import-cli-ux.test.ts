@@ -264,6 +264,25 @@ describe("re-import feedback", () => {
     expect(readReimport(undefined)).toBeNull();
   });
 
+  it("a large preview runs without the AI step and says so; a small one reads with it", async () => {
+    notes(30);
+    h.state.analyzeResponse = { operations: [{ op: "create_entity" }], sessionId: SESSION };
+    await run({ dryRun: true });
+    const big = h.hubPost.mock.calls.find((c) => c[0] === "/import/analyze")!;
+    expect(((big as unknown[])[1] as { aiStructure?: boolean }).aiStructure).toBe(false);
+    expect(all()).toContain("Preview without the AI step");
+
+    h.hubPost.mockClear();
+    rmSync(dir, { recursive: true, force: true });
+    dir = mkdtempSync(join(tmpdir(), "synap-import-ux-"));
+    stdout = [];
+    notes(5);
+    await run({ dryRun: true });
+    const small = h.hubPost.mock.calls.find((c) => c[0] === "/import/analyze")!;
+    expect(((small as unknown[])[1] as { aiStructure?: boolean }).aiStructure).toBe(true);
+    expect(all()).not.toContain("Preview without the AI step");
+  });
+
   it("a first import of a folder is not a re-import (dogfood 14 Dec: it said 'nothing changed')", () => {
     // What the pod sends the first time a folder is imported.
     expect(readReimport({ files: 12, new: 11, unchanged: 0, changed: 0, moved: 0, missing: 0, deletedInPod: 0 })).toBeNull();

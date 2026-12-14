@@ -223,6 +223,20 @@ const IMPORT_APPLY_TIMEOUT_MS = 120_000;
  */
 export const CORPUS_THRESHOLD = 3;
 
+/**
+ * The most notes a `--dry-run` reads WITH the AI step. The preview is the
+ * synchronous door: the AI reads about one note every few seconds, so 239
+ * notes ran past the 300 s wait and the preview showed nothing (dogfood,
+ * 14 Dec 2026). Above it the preview is the fixed reading (files, folders,
+ * tags, links, homes) and says so; the import itself reads every note.
+ */
+export const DRY_RUN_AI_MAX_NOTES = 25;
+
+/** Does a batch preview run the AI step? A real import always does. */
+export function previewReadsWithAi(args: { dryRun?: boolean; fileCount: number; source: string }): boolean {
+  return !args.dryRun || args.source === "csv" || args.fileCount <= DRY_RUN_AI_MAX_NOTES;
+}
+
 /** Gap between corpus-job polls. 12 req/min — well under the hub RPM budget. */
 const CORPUS_POLL_INTERVAL_MS = 5_000;
 /** Heartbeat cadence for the human progress line (poll ticks are quieter). */
@@ -969,6 +983,8 @@ export interface ItemOutcome {
   batch?: {
     source: ImportSource;
     fileCount: number;
+    /** A large `--dry-run` previewed without the AI step (DRY_RUN_AI_MAX_NOTES). */
+    previewWithoutAi?: boolean;
     proposalId?: string | null;
     sessionId?: string | null;
     analyze?: ImportAnalyzeResult;
@@ -2125,11 +2141,12 @@ async function processBatchImport(
     );
   }
 
+  const withAi = previewReadsWithAi({ dryRun: opts.dryRun, fileCount: mappedItems.length, source });
   const analyzeBody: Record<string, unknown> = {
     userId,
     source,
     items: wireItems(mappedItems),
-    aiStructure: true,
+    aiStructure: withAi,
     // --dry-run must not file a durable import.graph proposal (inbox spam).
     // Interactive / --yes still create a real proposal for HITL apply.
     ...(opts.dryRun ? { previewOnly: true } : {}),
@@ -2141,6 +2158,13 @@ async function processBatchImport(
 
   if (!opts.json) {
     log.info(`Reading ${mappedItems.length} ${source === "csv" ? "CSV file" : "note"}${mappedItems.length !== 1 ? "s" : ""}…`);
+    if (!withAi) {
+      log.dim(
+        `  Preview without the AI step: it reads at most ${DRY_RUN_AI_MAX_NOTES} notes in a preview. ` +
+          `This shows the files, folders, tags, links and spaces; the import itself reads every note on your pod, ` +
+          `and nothing is written before you review it.`
+      );
+    }
     if (homeMapPlaced > 0) {
       log.dim(
         `  home-map: ${homeMapPlaced} file${homeMapPlaced !== 1 ? "s" : ""} sent with their space`
@@ -2166,6 +2190,7 @@ async function processBatchImport(
   const batchMeta = {
     source,
     fileCount: mappedItems.length,
+    ...(withAi ? {} : { previewWithoutAi: true }),
     proposalId: analyzeRes.proposalId ?? null,
     sessionId: analyzeRes.sessionId ?? sessionId ?? null,
     analyze: analyzeRes,
