@@ -285,6 +285,11 @@ describe("createDeviceReporter", () => {
       const fetchImpl = ok();
       await createDeviceReporter({ reporter, collect: async () => manifest, fetchImpl: fetchImpl as never }).report("https://x", "k", {});
       expect(bodyOf(fetchImpl, 0).reporter).toBe(reporter);
+      // The call names its program, as the process's other calls do.
+      const [, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+      expect((init.headers as Record<string, string>)["X-Synap-Client"]).toMatch(
+        new RegExp(`^synap-${reporter}/\\S+$`)
+      );
     }
   });
 

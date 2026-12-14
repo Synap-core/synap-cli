@@ -28,6 +28,7 @@ import { createMcpClient } from "./mcp-call.js";
 import { fetchWakeList } from "../commands/waker.js";
 import { runMcpConfig, RUN_MCP_SERVER } from "../commands/worker-run-report.js";
 import { pollForApproval } from "./approval-poll.js";
+import { createHostHub } from "./host/wire.js";
 
 const VERSION = (
   JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string }
@@ -39,6 +40,20 @@ afterEach(() => {
 });
 
 describe("X-Synap-Client", () => {
+  it("the host runner's lease sends synap-host/<version>", async () => {
+    const seen: Record<string, string>[] = [];
+    const fetchImpl = (async (_u: string, init: RequestInit) => {
+      seen.push(init.headers as Record<string, string>);
+      return new Response(JSON.stringify({ job: null }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    await createHostHub({ podUrl: "https://pod.example", apiKey: "k" }, fetchImpl as never).lease();
+    expect(seen).toHaveLength(1);
+    expect(seen[0]![CLIENT_HEADER]).toBe(`synap-host/${VERSION}`);
+  });
+
   it("names the package version; an unusable version says unknown", () => {
     expect(VERSION).toMatch(/^\d+\.\d+\.\d+/);
     expect(clientHeader("synap-cli")).toEqual({ [CLIENT_HEADER]: `synap-cli/${VERSION}` });

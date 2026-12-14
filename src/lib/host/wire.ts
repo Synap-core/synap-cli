@@ -16,6 +16,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { HubConfig } from "../hub-client.js";
+import { clientHeader } from "../conversation-headers.js";
 import type { ReadConfinement } from "./confine.js";
 
 /**
@@ -583,7 +584,8 @@ export function createHostHub(
     }
     const res = await fetchImpl(`${base}${path}`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${cfg.apiKey}`, "Content-Type": "application/json" },
+      // Names the host runner (`synap-host/<v>`): the pod counts calls per client.
+      headers: { Authorization: `Bearer ${cfg.apiKey}`, "Content-Type": "application/json", ...clientHeader("synap-host") },
       body: payload,
       signal: AbortSignal.timeout(30_000),
     });
