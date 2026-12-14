@@ -489,9 +489,15 @@ export async function mcpUiSetup(
  * stdout IS the protocol — nothing but JSON-RPC may be written to it.
  */
 export async function mcpBridge(opts: { url?: string }): Promise<void> {
-  const { modelHandoffPath, parentWatch, runMcpBridge } = await import("../lib/mcp-bridge.js");
+  const { bridgeKeyFromEnv, modelHandoffPath, parentWatch, runMcpBridge } = await import("../lib/mcp-bridge.js");
   const { claudeCodeProcess, mcpBridgeHeaders } = await import("../lib/conversation-headers.js");
-  const fromEnv = process.env.SYNAP_MCP_API_KEY || process.env.SYNAP_HUB_API_KEY;
+  let fromEnv: string | undefined;
+  try {
+    fromEnv = bridgeKeyFromEnv(process.env);
+  } catch (e) {
+    process.stderr.write(`[synap mcp bridge] cannot read the pod key: ${(e as Error).message} — run \`synap mcp use-bridge\`\n`);
+    process.exit(1);
+  }
   const cfg = fromEnv && opts.url ? null : await resolveHubConfig();
   const apiKey = fromEnv || cfg?.apiKey;
   const url = opts.url || (cfg ? buildMcpUrl(cfg.podUrl) : undefined);

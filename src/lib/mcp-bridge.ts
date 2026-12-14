@@ -57,6 +57,24 @@ import {
 type JsonRpcId = string | number;
 type JsonRpcMessage = { jsonrpc?: string; id?: JsonRpcId | null; method?: string; result?: unknown };
 
+/**
+ * The key the bridge sends, from its environment. `SYNAP_MCP_API_KEY_FILE` (a
+ * 0600 file `synap connect` writes) comes first: the key is then in no command
+ * line and in no process environment (finding 27c553bf). `SYNAP_MCP_API_KEY`
+ * is kept for registrations made before the file existed. A named file that
+ * cannot be read, or is empty, is an error, never a fall back to the inherited
+ * `SYNAP_HUB_API_KEY` (which may be another identity's key).
+ */
+export function bridgeKeyFromEnv(env: NodeJS.ProcessEnv): string | undefined {
+  const file = env.SYNAP_MCP_API_KEY_FILE;
+  if (file) {
+    const key = fs.readFileSync(file, "utf8").trim();
+    if (!key) throw new Error(`SYNAP_MCP_API_KEY_FILE ${file} is empty`);
+    return key;
+  }
+  return env.SYNAP_MCP_API_KEY || env.SYNAP_HUB_API_KEY || undefined;
+}
+
 export interface McpBridgeOptions {
   url: string;
   apiKey: string;

@@ -12,6 +12,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import {
+  bridgeKeyFromEnv,
   modelHandoffPath,
   modelHandoffReader,
   parentWatch,
@@ -418,5 +419,29 @@ describe("an orphaned bridge exits (dogfood 13 Dec 2026: ~50 bridges, the oldest
     expect(parentWatch(1, { ppid: () => 1, alive: () => true })()).toBe(false);
     // The live default reads this very process's parent: alive.
     expect(parentWatch(process.ppid)()).toBe(false);
+  });
+});
+
+describe("bridgeKeyFromEnv", () => {
+  const dir = () => fs.mkdtempSync(path.join(os.tmpdir(), "synap-bridge-key-"));
+
+  it("reads the key file before any env key, so the key needs no env", () => {
+    const file = path.join(dir(), "k.key");
+    fs.writeFileSync(file, "from_file\n");
+    expect(bridgeKeyFromEnv({ SYNAP_MCP_API_KEY_FILE: file, SYNAP_MCP_API_KEY: "a", SYNAP_HUB_API_KEY: "b" })).toBe("from_file");
+  });
+
+  it("a named file that is missing or empty fails, never falls back to the inherited key", () => {
+    const d = dir();
+    expect(() => bridgeKeyFromEnv({ SYNAP_MCP_API_KEY_FILE: path.join(d, "missing"), SYNAP_HUB_API_KEY: "b" })).toThrow();
+    const empty = path.join(d, "empty");
+    fs.writeFileSync(empty, "\n");
+    expect(() => bridgeKeyFromEnv({ SYNAP_MCP_API_KEY_FILE: empty, SYNAP_HUB_API_KEY: "b" })).toThrow(/empty/);
+  });
+
+  it("keeps the env keys for registrations made before the file", () => {
+    expect(bridgeKeyFromEnv({ SYNAP_MCP_API_KEY: "a", SYNAP_HUB_API_KEY: "b" })).toBe("a");
+    expect(bridgeKeyFromEnv({ SYNAP_HUB_API_KEY: "b" })).toBe("b");
+    expect(bridgeKeyFromEnv({})).toBeUndefined();
   });
 });
