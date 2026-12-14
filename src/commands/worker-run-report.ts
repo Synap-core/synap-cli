@@ -20,6 +20,9 @@ import {
   workerRunnerHeader,
 } from "../lib/conversation-headers.js";
 import type { RunRecord } from "./worker-state.js";
+import { maskSecrets } from "../lib/host/logs.js";
+import { redactSecrets } from "../lib/host/tool.js";
+import { safeText } from "../lib/term.js";
 
 /**
  * The pod MCP server every run gets, under this name, carrying the WORKER
@@ -208,6 +211,33 @@ export function deadRunSentence(rec: Pick<RunRecord, "result" | "exitCode" | "ex
   const why = (rec.result ?? "").replace(/\s+/g, " ").trim();
   const line = why ? `${how}: ${why}` : how;
   return line.length > 300 ? `${line.slice(0, 299)}…` : line;
+}
+
+// eslint-disable-next-line no-control-regex
+const ANSI = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+
+/**
+ * A program run's output as it may reach the room or the record: terminal
+ * escape sequences removed, the run's OWN secrets (its GitHub token, broker
+ * pass, account token) masked exactly, then anything shaped like a credential
+ * (`redactSecrets`). Line breaks are kept: a verdict line is read from it.
+ */
+export function scrubRunOutput(text: string, secrets: readonly string[]): string {
+  return redactSecrets(maskSecrets(text.replace(ANSI, ""), secrets));
+}
+
+/** The last `max` characters of scrubbed output, on one line with no control characters. */
+export function outputTail(text: string, max: number): string {
+  return safeText(text).replace(/\s+/g, " ").trim().slice(-max);
+}
+
+/**
+ * A run's result with the worktrees it KEPT (unpushed work) named FIRST, so
+ * the 300-character room line (`deadRunSentence`) cuts the output, never them.
+ */
+export function withKeptTrees(result: string | undefined, kept: readonly string[] | undefined): string | undefined {
+  if (!kept?.length) return result;
+  return `KEPT (unpushed work): ${kept.join("; ")}${result ? ` · ${result}` : ""}`;
 }
 
 /**

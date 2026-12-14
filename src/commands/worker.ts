@@ -86,11 +86,14 @@ import { ensureTreeFolder, sweepTreeFolder, treeFolderFor, type GitFn } from "./
 import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS, ENDED_SAY_AFTER_MS, parseInterval } from "./worker-timeouts.js";
 import {
   noVerdictLine,
+  outputTail,
   pendingSettle,
   RUN_MCP_SERVER,
   runEndHeaders,
   runMcpConfig,
+  scrubRunOutput,
   verdictRoomLine,
+  withKeptTrees,
   workerRunHeaders,
 } from "./worker-run-report.js";
 import { endedOnLimit, failureReason, foldRunEvent, workerVerdict, type LimitHit, type RunEnd } from "./worker-run-stream.js";
@@ -204,6 +207,13 @@ const signalRun = (child: ChildProcess, sig: NodeJS.Signals): void => signalChil
 
 /** How much of a program run's output is kept to read its verdict from. */
 const PROGRAM_OUTPUT_KEEP = 64 * 1024;
+/**
+ * How much of a program run's last output (stdout and stderr, as they came)
+ * its record keeps as the reason when it said no verdict: short enough that
+ * the room line (`deadRunSentence`, at most 300 characters) keeps its END,
+ * where a program says why it stopped.
+ */
+const PROGRAM_TAIL_CHARS = 240;
 
 
 /**
@@ -1447,7 +1457,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
    * A run of a PROGRAM engine (`worker-engine.ts`): the template's argv with
    * `{prompt}` filled, spawned in the run's folder, stopped after the run
    * timeout. Its stdout and stderr go to the run log; its verdict is its
-   * `WORKER-RESULT:` line, else the tail of what it printed, and it ends
+   * `WORKER-RESULT:` line, else the tail of what it printed on either stream, and it ends
    * through the same `settle` as a Claude run. No conversation is kept, so a
    * finished program run is not resumed by follow-ups.
    */
@@ -1460,7 +1470,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     workDir: string | undefined,
     treeDir: string | undefined,
     baseEnv: NodeJS.ProcessEnv,
-    what: string
+    what: string,
+    secrets: readonly string[]
   ): boolean => {
     if (engine.kind !== "program") throw new Error("launchProgram runs a program engine only");
     let args: string[];
@@ -1491,6 +1502,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     const child = spawn(engine.programPath, args, {
       cwd: runCwd,
       env: stripWakeEnv(baseEnv, engine.wake.envStrip),
+      // stdin closed: a program that reads "additional input from stdin" (codex exec) gets EOF, never a wait.
       stdio: ["ignore", "pipe", "pipe"],
       detached: OWN_GROUP,
     });
@@ -1499,13 +1511,18 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     save();
     log(`${what} ${protocol} session ${item.id} with ${engine.program} (pid ${child.pid})${workDir ? ` in ${workDir}` : ""}${treeDir ? ` in ${treeDir}` : ""}`);
 
+    // `printed` (stdout) is where a verdict is read; `said` is both streams as they came, the
+    // reason a run with no verdict ended (a program often says why it stopped on stderr only).
     let printed = "";
-    const keep = (chunk: Buffer) => {
+    let said = "";
+    const keep = (chunk: Buffer, stdout: boolean) => {
       out.write(chunk);
-      printed = (printed + chunk.toString("utf8")).slice(-PROGRAM_OUTPUT_KEEP);
+      const text = chunk.toString("utf8");
+      if (stdout) printed = (printed + text).slice(-PROGRAM_OUTPUT_KEEP);
+      said = (said + text).slice(-PROGRAM_OUTPUT_KEEP);
     };
-    child.stdout?.on("data", keep);
-    child.stderr?.on("data", (chunk: Buffer) => out.write(chunk));
+    child.stdout?.on("data", (chunk: Buffer) => keep(chunk, true));
+    child.stderr?.on("data", (chunk: Buffer) => keep(chunk, false));
     let startError: string | undefined;
     child.on("error", (err) => {
       startError = err.message;
@@ -1529,23 +1546,23 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         record.exitSignal = signal ?? undefined;
         record.finishedAt = iso();
         const stopped = timed.stopped();
+        // Nothing it printed reaches the room or the record unscrubbed (escapes, its own secrets, credential shapes).
+        const out = scrubRunOutput(printed, secrets);
         // A verdict printed before the stop is kept: not a clean exit, so a `done` is heard as failed (verdictForExit).
-        const verdict = workerVerdict(printed);
-        record.result =
-          stopped ??
-          (startError
-            ? `${engine.program} did not start: ${startError}`
-            : (verdict ?? (printed.trim() ? printed.trim().slice(-300) : undefined)));
+        const verdict = workerVerdict(out);
         const exitedOk = code === 0 && !stopped;
+        // A clean exit is judged on stdout; a failure says why, often on stderr only.
+        const tail = exitedOk ? outputTail(out, PROGRAM_TAIL_CHARS) : outputTail(scrubRunOutput(said, secrets), PROGRAM_TAIL_CHARS);
+        record.result = stopped ?? (startError ? `${engine.program} did not start: ${startError}` : (verdict ?? (tail || undefined)));
         record.status = exitedOk ? "done" : "failed";
         revokePass(item.id);
         const superseded = supersededEnd(record);
-        if (record.keptTrees) record.result = `${record.result ?? ""} · KEPT (unpushed work): ${record.keptTrees.join("; ")}`.trim();
+        record.result = withKeptTrees(record.result, record.keptTrees);
         save();
         log(`session ${item.id} finished — exit ${code}${record.result ? ` · ${record.result}` : ""}`);
         // A program that ended cleanly without a verdict line still owes the room what it said.
         if (superseded) await settle(record, undefined, false);
-        else await settle(record, verdict ?? (exitedOk ? noVerdictLine(engine.program, printed) : undefined), exitedOk);
+        else await settle(record, verdict ?? (exitedOk ? noVerdictLine(engine.program, out) : undefined), exitedOk);
       };
       const p = finish()
         .catch((err) => log(`session ${item.id}: finishing failed: ${(err as Error).message}`))
@@ -1667,7 +1684,10 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       ghToken && githubRun ? { ...githubRun, token: ghToken, pass } : undefined
     );
 
-    if (engine.kind === "program") return launchProgram(item, record, prompt, protocol, runCwd, workDir, treeDir, env, what);
+    if (engine.kind === "program") {
+      const secrets = [ghToken, pass, account?.token].filter((s): s is string => !!s);
+      return launchProgram(item, record, prompt, protocol, runCwd, workDir, treeDir, env, what, secrets);
+    }
 
     if (design) {
       // `claude --bg` is the mode that has the Artifact tool.

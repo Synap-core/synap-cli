@@ -472,7 +472,7 @@ export function redactSecrets(text: string): string {
   return text
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]+/gi, "$1[redacted]")
     .replace(/\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_?KEY)[A-Z0-9_]*)\s*([=:])\s*\S+/gi, "$1$2[redacted]")
-    .replace(/\b(sk|hf|ghp|gho|xox[bp])[-_][A-Za-z0-9_-]{12,}/g, "[redacted]");
+    .replace(/\b(sk|hf|ghp|gho|ghs|github_pat|xox[bp])[-_][A-Za-z0-9_-]{12,}/g, "[redacted]");
 }
 
 /** What a check found, in the CLI's own words for the person (the pod derives its health from the report). */
