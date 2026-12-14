@@ -2347,7 +2347,7 @@ export async function importJobStatus(
 ): Promise<void> {
   try {
     if (!UUID_RE.test(jobId)) {
-      console.error(chalk.red(`'${jobId}' is not a job id — pass the UUID printed when the import was enqueued.`));
+      console.error(chalk.red(`'${jobId}' is not an import id — pass the id \`synap import\` printed in its "Check on it later" line.`));
       process.exit(1);
     }
     const cfg = await resolveHubConfig(opts);
@@ -2390,23 +2390,25 @@ export async function importJobStatus(
 
     const runUrl = res.sessionId ? runUrlFor(cfg.podUrl, res.sessionId) : null;
     const phase = corpusPhase(state) ?? "not known yet";
+    const waitingNow = state === "created" || state === "retry";
     log.heading(`Import ${jobId}`);
-    log.info(`  ${phase}`);
+    // A waiting run says its phase with the pod's reason, below.
+    if (!waitingNow) log.info(`  ${phase}`);
     if (runUrl) log.info(`  run: ${runUrl}`);
     if (res.createdOn) log.dim(`  sent:     ${res.createdOn}`);
     if (res.startedOn) log.dim(`  started:  ${res.startedOn}`);
     if (res.completedOn) log.dim(`  finished: ${res.completedOn}`);
-    if (state === "created" || state === "retry") {
+    if (waitingNow) {
       // One read: the pod's own wait when it sends it, else the age of the job.
       const waitedSec =
         res.waiting?.sinceSeconds ??
         (res.createdOn ? (Date.now() - Date.parse(res.createdOn)) / 1000 : NaN);
       const { lines } = corpusPollLines(
-        { lastPhase: phase, waitingReason: null },
+        { lastPhase: null, waitingReason: null },
         res,
         Number.isFinite(waitedSec) ? waitedSec * 1000 : 0
       );
-      for (const line of lines) log.warn(`  ${line}`);
+      for (const line of lines) log.info(`  ${line}`);
     }
     if (state === "active" && typeof res.progress?.filesProcessed === "number") {
       log.info(`  ${res.progress.filesProcessed} of ${res.progress.filesTotal ?? "?"} read so far`);
