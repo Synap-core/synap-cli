@@ -224,18 +224,15 @@ const IMPORT_APPLY_TIMEOUT_MS = 120_000;
 export const CORPUS_THRESHOLD = 3;
 
 /**
- * The most notes a `--dry-run` reads WITH the AI step. The preview is the
- * synchronous door: the AI reads about one note every few seconds, so 239
- * notes ran past the 300 s wait and the preview showed nothing (dogfood,
- * 14 Dec 2026). Above it the preview is the fixed reading (files, folders,
- * tags, links, homes) and says so; the import itself reads every note.
+ * Does a batch of files go through the AI step? Never: the pod reads an
+ * import deterministically unless the caller opts in (decision D4, the
+ * `aiStructure` default of both doors), and the background door the CLI uses
+ * from 3 files on never opts in. The synchronous door (a preview, 1-2 files)
+ * used to opt in, so `--dry-run` showed an AI breakdown the import never made
+ * (12 notes previewed as 57 records, imported as 12) and a 239-note preview
+ * ran past its 300 s wait (dogfood, 14 Dec 2026). One reading for both doors.
  */
-export const DRY_RUN_AI_MAX_NOTES = 25;
-
-/** Does a batch preview run the AI step? A real import always does. */
-export function previewReadsWithAi(args: { dryRun?: boolean; fileCount: number; source: string }): boolean {
-  return !args.dryRun || args.source === "csv" || args.fileCount <= DRY_RUN_AI_MAX_NOTES;
-}
+export const BATCH_READS_WITH_AI = false;
 
 /** Gap between corpus-job polls. 12 req/min — well under the hub RPM budget. */
 const CORPUS_POLL_INTERVAL_MS = 5_000;
@@ -983,8 +980,6 @@ export interface ItemOutcome {
   batch?: {
     source: ImportSource;
     fileCount: number;
-    /** A large `--dry-run` previewed without the AI step (DRY_RUN_AI_MAX_NOTES). */
-    previewWithoutAi?: boolean;
     proposalId?: string | null;
     sessionId?: string | null;
     analyze?: ImportAnalyzeResult;
@@ -1836,18 +1831,34 @@ export function corpusHeartbeatLine(
 }
 
 /** Poll a corpus job to completion. Returns the last observed status. */
+/**
+ * The pod's refusal to show a job (a 4xx body: `{ error }` and no `state`),
+ * as its reason; null for a job answer. A refusal is not "still waiting".
+ */
+export function corpusPollRefusal(d: unknown): string | null {
+  if (!d || typeof d !== "object") return null;
+  const r = d as { state?: unknown; error?: unknown };
+  if (typeof r.state === "string") return null;
+  return typeof r.error === "string" && r.error ? r.error : null;
+}
+
 async function pollCorpusJob(
   jobId: string,
   cfg: HubConfig,
   userId: string,
   itemCount: number,
   quiet: boolean
-): Promise<{ status: CorpusJobStatus | null; timedOut: boolean; waitedMs: number }> {
+): Promise<{ status: CorpusJobStatus | null; timedOut: boolean; waitedMs: number; unreadable?: string }> {
   const timeoutMs = corpusPollTimeoutMs(itemCount);
   const url = new URL(`${cfg.podUrl}/api/hub/import/corpus-job/${jobId}`);
   url.searchParams.set("userId", userId);
 
-  let lastState = "created";
+  // Unknown until the pod answers: never say "waiting for a worker" from a
+  // poll that read nothing (a refused poll printed it for 10 minutes while the
+  // run had finished in 30 s, dogfood 14 Dec 2026).
+  let lastState = "unknown";
+  // The pod refused to show this job (a 4xx with its reason): stop polling.
+  let unreadable: string | undefined;
   // The last full answer: a failed job's reason is in its `output`.
   let lastStatus = null as CorpusJobStatus | null;
   let lastProgressAt = 0;
@@ -1863,8 +1874,15 @@ async function pollCorpusJob(
       headers: { Authorization: `Bearer ${cfg.apiKey}` },
       intervalMs: CORPUS_POLL_INTERVAL_MS,
       timeoutMs,
+      readErrorBodies: true,
+      transientStatuses: [408, 425, 429],
       isApproved: (d) => (d as CorpusJobStatus)?.state === "completed",
       isRejected: (d) => {
+        const refusal = corpusPollRefusal(d);
+        if (refusal) {
+          unreadable = refusal;
+          return true;
+        }
         const state = String((d as CorpusJobStatus)?.state ?? "");
         // Record the terminal answer here too, not only in onTick: the rejected
         // path throws, and the catch below reports it. Reading it only from
@@ -1879,6 +1897,7 @@ async function pollCorpusJob(
       rejectedError: "corpus import job did not complete",
       timeoutError: "__corpus_timeout__",
       onTick: ({ data, elapsedMs }) => {
+        if (corpusPollRefusal(data)) return;
         const status = data as CorpusJobStatus | null;
         if (status?.state) {
           lastState = status.state;
@@ -1903,6 +1922,7 @@ async function pollCorpusJob(
   } catch (e) {
     const waitedMs = Date.now() - startedAt;
     const seen: CorpusJobStatus = { ...(lastStatus ?? {}), jobId, state: lastState };
+    if (unreadable) return { status: seen, timedOut: false, waitedMs, unreadable };
     if ((e as Error).message === "__corpus_timeout__") {
       return { status: seen, timedOut: true, waitedMs };
     }
@@ -2012,13 +2032,34 @@ async function processCorpusImport(
     for (const line of corpusRunLines(jobId, runUrl)) log.info(`  ${line}`);
   }
 
-  const { status, timedOut, waitedMs } = await pollCorpusJob(
+  const { status, timedOut, waitedMs, unreadable } = await pollCorpusJob(
     jobId,
     cfg,
     userId,
     itemCount,
     Boolean(opts.json)
   );
+  if (unreadable) {
+    if (!opts.json) {
+      log.warn(`  Your pod does not show this run's progress to this key: ${unreadable}`);
+      log.info(
+        `  The import was accepted and runs on your pod; follow it on the run page${runUrl ? "" : " in pod admin"}.`
+      );
+    }
+    return {
+      label,
+      status: "queued",
+      workspaceId: finalWs,
+      projectId: null,
+      batch: {
+        source,
+        fileCount: itemCount,
+        proposalId: null,
+        sessionId: runSessionId,
+        corpus: { jobId, itemCount, state: "unknown", timedOut: false, waitedMs, sessionId: runSessionId, runUrl },
+      },
+    };
+  }
   const state = status?.state ?? "unknown";
   const corpus = { jobId, itemCount, state, timedOut, waitedMs, sessionId: runSessionId, runUrl };
   const batchMeta = {
@@ -2141,12 +2182,11 @@ async function processBatchImport(
     );
   }
 
-  const withAi = previewReadsWithAi({ dryRun: opts.dryRun, fileCount: mappedItems.length, source });
   const analyzeBody: Record<string, unknown> = {
     userId,
     source,
     items: wireItems(mappedItems),
-    aiStructure: withAi,
+    aiStructure: BATCH_READS_WITH_AI,
     // --dry-run must not file a durable import.graph proposal (inbox spam).
     // Interactive / --yes still create a real proposal for HITL apply.
     ...(opts.dryRun ? { previewOnly: true } : {}),
@@ -2158,13 +2198,6 @@ async function processBatchImport(
 
   if (!opts.json) {
     log.info(`Reading ${mappedItems.length} ${source === "csv" ? "CSV file" : "note"}${mappedItems.length !== 1 ? "s" : ""}…`);
-    if (!withAi) {
-      log.dim(
-        `  Preview without the AI step: it reads at most ${DRY_RUN_AI_MAX_NOTES} notes in a preview. ` +
-          `This shows the files, folders, tags, links and spaces; the import itself reads every note on your pod, ` +
-          `and nothing is written before you review it.`
-      );
-    }
     if (homeMapPlaced > 0) {
       log.dim(
         `  home-map: ${homeMapPlaced} file${homeMapPlaced !== 1 ? "s" : ""} sent with their space`
@@ -2190,7 +2223,6 @@ async function processBatchImport(
   const batchMeta = {
     source,
     fileCount: mappedItems.length,
-    ...(withAi ? {} : { previewWithoutAi: true }),
     proposalId: analyzeRes.proposalId ?? null,
     sessionId: analyzeRes.sessionId ?? sessionId ?? null,
     analyze: analyzeRes,

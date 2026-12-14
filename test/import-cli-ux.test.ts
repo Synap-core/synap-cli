@@ -23,7 +23,7 @@ const h = vi.hoisted(() => {
     analyzeResponse: {} as Record<string, unknown>,
     /** What the poll answers last: the final job status. */
     finalStatus: {} as Record<string, unknown>,
-    pollKind: "completed" as "completed" | "dead",
+    pollKind: "completed" as "completed" | "dead" | "refused",
     questions: [] as string[],
     answer: "y",
   };
@@ -57,6 +57,13 @@ vi.mock("../src/lib/hub-client.js", () => ({
 
 vi.mock("../src/lib/approval-poll.js", () => ({
   pollForApproval: vi.fn(async (opts: any) => {
+    if (h.state.pollKind === "refused") {
+      // What a key the corpus-job door refuses gets back on every poll.
+      const refusal = { error: "This door does not support scoped keys yet" };
+      opts.onTick?.({ data: refusal, elapsedMs: 5_000 });
+      if (opts.isRejected(refusal)) throw new Error(opts.rejectedError);
+      throw new Error("__corpus_timeout__");
+    }
     const data = { jobId: JOB, ...h.state.finalStatus };
     opts.onTick?.({ data: { jobId: JOB, state: "created" }, elapsedMs: 1_000 });
     opts.onTick?.({ data: { jobId: JOB, state: "active" }, elapsedMs: 40_000 });
@@ -264,23 +271,23 @@ describe("re-import feedback", () => {
     expect(readReimport(undefined)).toBeNull();
   });
 
-  it("a large preview runs without the AI step and says so; a small one reads with it", async () => {
+  it("a preview reads the files the way the import does: no AI step (decision D4)", async () => {
+    // The background door the import takes from 3 files on never opts in to
+    // the AI; the preview used to, and showed 57 records for 12 notes.
     notes(30);
     h.state.analyzeResponse = { operations: [{ op: "create_entity" }], sessionId: SESSION };
     await run({ dryRun: true });
-    const big = h.hubPost.mock.calls.find((c) => c[0] === "/import/analyze")!;
-    expect(((big as unknown[])[1] as { aiStructure?: boolean }).aiStructure).toBe(false);
-    expect(all()).toContain("Preview without the AI step");
+    const preview = h.hubPost.mock.calls.find((c) => c[0] === "/import/analyze")!;
+    expect(((preview as unknown[])[1] as { aiStructure?: boolean }).aiStructure).toBe(false);
+  });
 
-    h.hubPost.mockClear();
-    rmSync(dir, { recursive: true, force: true });
-    dir = mkdtempSync(join(tmpdir(), "synap-import-ux-"));
-    stdout = [];
-    notes(5);
-    await run({ dryRun: true });
-    const small = h.hubPost.mock.calls.find((c) => c[0] === "/import/analyze")!;
-    expect(((small as unknown[])[1] as { aiStructure?: boolean }).aiStructure).toBe(true);
-    expect(all()).not.toContain("Preview without the AI step");
+  it("a poll the pod refuses says so, never 'waiting for a worker' (dogfood 14 Dec)", async () => {
+    notes(3);
+    h.state.pollKind = "refused";
+    await run({ yes: true });
+    const text = all();
+    expect(text).toContain("does not show this run's progress to this key");
+    expect(text).not.toContain("waiting for a worker");
   });
 
   it("a first import of a folder is not a re-import (dogfood 14 Dec: it said 'nothing changed')", () => {
