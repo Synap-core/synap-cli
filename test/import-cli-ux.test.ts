@@ -23,7 +23,7 @@ const h = vi.hoisted(() => {
     analyzeResponse: {} as Record<string, unknown>,
     /** What the poll answers last: the final job status. */
     finalStatus: {} as Record<string, unknown>,
-    pollKind: "completed" as "completed" | "dead",
+    pollKind: "completed" as "completed" | "dead" | "refused",
     questions: [] as string[],
     answer: "y",
   };
@@ -57,6 +57,13 @@ vi.mock("../src/lib/hub-client.js", () => ({
 
 vi.mock("../src/lib/approval-poll.js", () => ({
   pollForApproval: vi.fn(async (opts: any) => {
+    if (h.state.pollKind === "refused") {
+      // What a key the corpus-job door refuses gets back on every poll.
+      const refusal = { error: "This door does not support scoped keys yet" };
+      opts.onTick?.({ data: refusal, elapsedMs: 5_000 });
+      if (opts.isRejected(refusal)) throw new Error(opts.rejectedError);
+      throw new Error("__corpus_timeout__");
+    }
     const data = { jobId: JOB, ...h.state.finalStatus };
     opts.onTick?.({ data: { jobId: JOB, state: "created" }, elapsedMs: 1_000 });
     opts.onTick?.({ data: { jobId: JOB, state: "active" }, elapsedMs: 40_000 });
@@ -264,6 +271,37 @@ describe("re-import feedback", () => {
     expect(readReimport(undefined)).toBeNull();
   });
 
+  it("a preview reads the files the way the import does: no AI step (decision D4)", async () => {
+    // The background door the import takes from 3 files on never opts in to
+    // the AI; the preview used to, and showed 57 records for 12 notes.
+    notes(30);
+    h.state.analyzeResponse = { operations: [{ op: "create_entity" }], sessionId: SESSION };
+    await run({ dryRun: true });
+    const preview = h.hubPost.mock.calls.find((c) => c[0] === "/import/analyze")!;
+    expect(((preview as unknown[])[1] as { aiStructure?: boolean }).aiStructure).toBe(false);
+  });
+
+  it("a poll the pod refuses says so, never 'waiting for a worker' (dogfood 14 Dec)", async () => {
+    notes(3);
+    h.state.pollKind = "refused";
+    await run({ yes: true });
+    const text = all();
+    expect(text).toContain("does not show this run's progress to this key");
+    expect(text).not.toContain("waiting for a worker");
+  });
+
+  it("a first import of a folder is not a re-import (dogfood 14 Dec: it said 'nothing changed')", () => {
+    // What the pod sends the first time a folder is imported.
+    expect(readReimport({ files: 12, new: 11, unchanged: 0, changed: 0, moved: 0, missing: 0, deletedInPod: 0 })).toBeNull();
+  });
+
+  it("says new, moved and deleted-in-pod files too", () => {
+    const c = readReimport({ files: 14, new: 2, unchanged: 9, changed: 1, moved: 1, missing: 1, deletedInPod: 1 })!;
+    expect(reimportLine(c)).toBe(
+      "re-import: 2 new · 1 changed · 1 moved · 1 missing from the folder · 1 deleted in your pod (not re-created)"
+    );
+  });
+
   it("a background re-run prints the line with the run link", async () => {
     notes(3);
     h.state.finalStatus = {
@@ -290,6 +328,7 @@ describe("re-import feedback", () => {
     };
     await run({ dryRun: true });
     const text = all();
+    expect(text).toContain("2 files previewed (dry run, nothing written)");
     expect(text).toContain("re-import: 2 changed");
     expect(text).toContain(`run: ${RUN}`);
   });

@@ -223,6 +223,17 @@ const IMPORT_APPLY_TIMEOUT_MS = 120_000;
  */
 export const CORPUS_THRESHOLD = 3;
 
+/**
+ * Does a batch of files go through the AI step? Never: the pod reads an
+ * import deterministically unless the caller opts in (decision D4, the
+ * `aiStructure` default of both doors), and the background door the CLI uses
+ * from 3 files on never opts in. The synchronous door (a preview, 1-2 files)
+ * used to opt in, so `--dry-run` showed an AI breakdown the import never made
+ * (12 notes previewed as 57 records, imported as 12) and a 239-note preview
+ * ran past its 300 s wait (dogfood, 14 Dec 2026). One reading for both doors.
+ */
+export const BATCH_READS_WITH_AI = false;
+
 /** Gap between corpus-job polls. 12 req/min — well under the hub RPM budget. */
 const CORPUS_POLL_INTERVAL_MS = 5_000;
 /** Heartbeat cadence for the human progress line (poll ticks are quieter). */
@@ -1556,30 +1567,52 @@ export interface ReimportCounts {
   /** Imported before, absent from the folder now (never deleted). */
   missing: number;
   unchanged: number;
+  /** Files seen for the first time in this folder's imports. */
+  new: number;
+  /** Files found at another path than last time (re-pointed, not duplicated). */
+  moved: number;
+  /** Imported before, deleted in the pod since: not re-created. */
+  deletedInPod: number;
 }
 
 /**
  * The pod's re-import summary (`reimport` on the analyze answer and on the
  * finished run's output) as counts; null when the run was not a re-import.
+ * The pod sends the summary on EVERY import of a folder: one in which no file
+ * was imported before (nothing unchanged, changed, moved, missing or deleted)
+ * is a first import, not a re-import.
  */
 export function readReimport(raw: unknown): ReimportCounts | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
   const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
-  return {
+  const counts: ReimportCounts = {
     changed: n(r.changed),
     keptPodEdit: n(r.conflicts),
     missing: n(r.missing),
     unchanged: n(r.unchanged),
+    new: n(r.new),
+    moved: n(r.moved),
+    deletedInPod: n(r.deletedInPod),
   };
+  const seenBefore =
+    counts.unchanged + counts.changed + counts.moved + counts.missing + counts.deletedInPod;
+  if (seenBefore === 0 && counts.new > 0) return null;
+  return counts;
 }
 
-/** "re-import: 12 changed · 2 kept your pod edit · 5 missing from the folder", zero parts left out. */
+/**
+ * "re-import: 3 new · 12 changed · 2 kept your pod edit · 1 moved · 5 missing
+ * from the folder · 1 deleted in your pod", zero parts left out.
+ */
 export function reimportLine(c: ReimportCounts): string {
   const parts: string[] = [];
+  if (c.new > 0) parts.push(`${c.new} new`);
   if (c.changed > 0) parts.push(`${c.changed} changed`);
   if (c.keptPodEdit > 0) parts.push(`${c.keptPodEdit} kept your pod edit`);
+  if (c.moved > 0) parts.push(`${c.moved} moved`);
   if (c.missing > 0) parts.push(`${c.missing} missing from the folder`);
+  if (c.deletedInPod > 0) parts.push(`${c.deletedInPod} deleted in your pod (not re-created)`);
   return `re-import: ${parts.join(" · ") || "nothing changed since the last import"}`;
 }
 
@@ -1798,18 +1831,34 @@ export function corpusHeartbeatLine(
 }
 
 /** Poll a corpus job to completion. Returns the last observed status. */
+/**
+ * The pod's refusal to show a job (a 4xx body: `{ error }` and no `state`),
+ * as its reason; null for a job answer. A refusal is not "still waiting".
+ */
+export function corpusPollRefusal(d: unknown): string | null {
+  if (!d || typeof d !== "object") return null;
+  const r = d as { state?: unknown; error?: unknown };
+  if (typeof r.state === "string") return null;
+  return typeof r.error === "string" && r.error ? r.error : null;
+}
+
 async function pollCorpusJob(
   jobId: string,
   cfg: HubConfig,
   userId: string,
   itemCount: number,
   quiet: boolean
-): Promise<{ status: CorpusJobStatus | null; timedOut: boolean; waitedMs: number }> {
+): Promise<{ status: CorpusJobStatus | null; timedOut: boolean; waitedMs: number; unreadable?: string }> {
   const timeoutMs = corpusPollTimeoutMs(itemCount);
   const url = new URL(`${cfg.podUrl}/api/hub/import/corpus-job/${jobId}`);
   url.searchParams.set("userId", userId);
 
-  let lastState = "created";
+  // Unknown until the pod answers: never say "waiting for a worker" from a
+  // poll that read nothing (a refused poll printed it for 10 minutes while the
+  // run had finished in 30 s, dogfood 14 Dec 2026).
+  let lastState = "unknown";
+  // The pod refused to show this job (a 4xx with its reason): stop polling.
+  let unreadable: string | undefined;
   // The last full answer: a failed job's reason is in its `output`.
   let lastStatus = null as CorpusJobStatus | null;
   let lastProgressAt = 0;
@@ -1825,8 +1874,15 @@ async function pollCorpusJob(
       headers: { Authorization: `Bearer ${cfg.apiKey}` },
       intervalMs: CORPUS_POLL_INTERVAL_MS,
       timeoutMs,
+      readErrorBodies: true,
+      transientStatuses: [408, 425, 429],
       isApproved: (d) => (d as CorpusJobStatus)?.state === "completed",
       isRejected: (d) => {
+        const refusal = corpusPollRefusal(d);
+        if (refusal) {
+          unreadable = refusal;
+          return true;
+        }
         const state = String((d as CorpusJobStatus)?.state ?? "");
         // Record the terminal answer here too, not only in onTick: the rejected
         // path throws, and the catch below reports it. Reading it only from
@@ -1841,6 +1897,7 @@ async function pollCorpusJob(
       rejectedError: "corpus import job did not complete",
       timeoutError: "__corpus_timeout__",
       onTick: ({ data, elapsedMs }) => {
+        if (corpusPollRefusal(data)) return;
         const status = data as CorpusJobStatus | null;
         if (status?.state) {
           lastState = status.state;
@@ -1865,6 +1922,7 @@ async function pollCorpusJob(
   } catch (e) {
     const waitedMs = Date.now() - startedAt;
     const seen: CorpusJobStatus = { ...(lastStatus ?? {}), jobId, state: lastState };
+    if (unreadable) return { status: seen, timedOut: false, waitedMs, unreadable };
     if ((e as Error).message === "__corpus_timeout__") {
       return { status: seen, timedOut: true, waitedMs };
     }
@@ -1974,13 +2032,34 @@ async function processCorpusImport(
     for (const line of corpusRunLines(jobId, runUrl)) log.info(`  ${line}`);
   }
 
-  const { status, timedOut, waitedMs } = await pollCorpusJob(
+  const { status, timedOut, waitedMs, unreadable } = await pollCorpusJob(
     jobId,
     cfg,
     userId,
     itemCount,
     Boolean(opts.json)
   );
+  if (unreadable) {
+    if (!opts.json) {
+      log.warn(`  Your pod does not show this run's progress to this key: ${unreadable}`);
+      log.info(
+        `  The import was accepted and runs on your pod; follow it on the run page${runUrl ? "" : " in pod admin"}.`
+      );
+    }
+    return {
+      label,
+      status: "queued",
+      workspaceId: finalWs,
+      projectId: null,
+      batch: {
+        source,
+        fileCount: itemCount,
+        proposalId: null,
+        sessionId: runSessionId,
+        corpus: { jobId, itemCount, state: "unknown", timedOut: false, waitedMs, sessionId: runSessionId, runUrl },
+      },
+    };
+  }
   const state = status?.state ?? "unknown";
   const corpus = { jobId, itemCount, state, timedOut, waitedMs, sessionId: runSessionId, runUrl };
   const batchMeta = {
@@ -2107,7 +2186,7 @@ async function processBatchImport(
     userId,
     source,
     items: wireItems(mappedItems),
-    aiStructure: true,
+    aiStructure: BATCH_READS_WITH_AI,
     // --dry-run must not file a durable import.graph proposal (inbox spam).
     // Interactive / --yes still create a real proposal for HITL apply.
     ...(opts.dryRun ? { previewOnly: true } : {}),
@@ -2544,8 +2623,11 @@ export function importSummaryLines(
   if (created) parts.push(`${created} created`);
   const queued = count((o) => o.status === "queued");
   if (queued) parts.push(`${queued} still running on your pod`);
-  const previewed = count((o) => o.status === "dry-run");
-  if (previewed) parts.push(`${previewed} previewed (dry run)`);
+  // Files, not outcomes: a batch outcome stands for every file it read.
+  const previewed = outcomes
+    .filter((o) => o.status === "dry-run")
+    .reduce((n, o) => n + (o.batch?.fileCount ?? 1), 0);
+  if (previewed) parts.push(`${previewed} file${previewed !== 1 ? "s" : ""} previewed (dry run, nothing written)`);
   const empty = count((o) => o.status === "empty");
   if (empty) parts.push(`${empty} read, nothing to create`);
   const skipped = count((o) => o.status === "skipped");
