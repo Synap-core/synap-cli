@@ -12,6 +12,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createWorker } from "../src/commands/worker.js";
+import { deadRunSentence, scrubRunOutput, withKeptTrees } from "../src/commands/worker-run-report.js";
 import {
   checkEnginePin,
   enginePinPath,
@@ -55,7 +56,22 @@ const FAKE = `#!/usr/bin/env node
 const fs = require("fs");
 fs.appendFileSync(process.env.SYNAP_FAKE_RUN_LOG, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), strip: process.env.SYNAP_FAKE_STRIP ?? null }) + "\\n");
 const mode = process.env.SYNAP_FAKE_MODE;
+if (process.env.SYNAP_FAKE_STDERR) process.stderr.write(process.env.SYNAP_FAKE_STDERR + "\\n");
 if (mode === "hang") { setTimeout(() => {}, 60000); return; }
+if (mode === "stdin") {
+  // As codex exec does: read stdin to its end before working. An open stdin is a run that never starts.
+  process.stderr.write("Reading additional input from stdin...\\n");
+  process.stdin.resume();
+  process.stdin.on("end", () => process.stdout.write("WORKER-RESULT: done — stdin was closed\\n"));
+  return;
+}
+if (mode === "untrusted") {
+  // As codex-cli 0.167.0 did in an untrusted folder: nothing on stdout, the reason on stderr, exit 1.
+  if (process.env.SYNAP_FAKE_NOISE) process.stderr.write("noise ".repeat(200) + "\\n");
+  process.stderr.write("Reading additional input from stdin...\\nNot inside a trusted directory and --skip-git-repo-check was not specified.\\n");
+  process.exitCode = 1;
+  return;
+}
 if (mode === "grandchild") {
   // What it started holds its stdout open: only a stop that reaches the group ends the run.
   const g = require("child_process").spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: ["ignore", "inherit", "inherit"] });
@@ -190,6 +206,52 @@ describe("a program engine runs end to end", () => {
     expect(posts[0].content).toMatch(/^Result: failed — the run exited 3 without a verdict/);
   });
 
+  it("runs with stdin closed: a program that reads stdin to its end (codex exec) is not left waiting", async () => {
+    vi.stubEnv("SYNAP_FAKE_MODE", "stdin");
+    const { w, posts } = await runOnce(programEngine(hermesBin()), { runTimeout: "3s" });
+    expect(w.state.runs[SID]).toMatchObject({ status: "done", exitCode: 0, result: "done — stdin was closed" });
+    expect(posts.map((p) => p.content)).toEqual(["Result: done — stdin was closed"]);
+  }, 15_000);
+
+  it("a failed run with no verdict tells the room the end of what it said, stderr included", async () => {
+    vi.stubEnv("SYNAP_FAKE_MODE", "untrusted");
+    const { w, posts } = await runOnce(programEngine(hermesBin()));
+    expect(w.state.runs[SID]).toMatchObject({ status: "failed", exitCode: 1 });
+    expect(posts).toHaveLength(1);
+    expect(posts[0].content).toBe(
+      "Result: failed — the run exited 1 without a verdict: Reading additional input from stdin... Not inside a trusted directory and --skip-git-repo-check was not specified."
+    );
+  });
+
+  it("a long failure keeps the END of what it said in the room line", async () => {
+    vi.stubEnv("SYNAP_FAKE_MODE", "untrusted");
+    vi.stubEnv("SYNAP_FAKE_NOISE", "1");
+    const { posts } = await runOnce(programEngine(hermesBin()));
+    const line = String(posts[0].content);
+    expect(line.length).toBeLessThanOrEqual("Result: failed — ".length + 300);
+    expect(line).toMatch(/--skip-git-repo-check was not specified\.$/);
+  });
+
+  it("a failure's output reaches the room scrubbed: GitHub tokens redacted, terminal escapes gone", async () => {
+    vi.stubEnv("SYNAP_FAKE_MODE", "untrusted");
+    vi.stubEnv("SYNAP_FAKE_STDERR", "\x1b[31merror:\x1b[0m push refused for ghs_ABCDEFGHIJKLMNOPQRSTUVWX and github_pat_11ABCDEFGHIJKLMNOPQRSTUV");
+    const { w, posts } = await runOnce(programEngine(hermesBin()));
+    const line = String(posts[0].content);
+    expect(line).toContain("error: push refused for [redacted] and [redacted]");
+    expect(line).not.toMatch(/ghs_|github_pat_/);
+    expect(line).not.toMatch(/\x1b|\[31m|\[0m/);
+    expect(w.state.runs[SID].result).not.toMatch(/ghs_|github_pat_|\x1b/);
+  });
+
+  it("a clean exit's record keeps what it printed on stdout, not its stderr noise", async () => {
+    vi.stubEnv("SYNAP_FAKE_MODE", "prose");
+    vi.stubEnv("SYNAP_FAKE_STDERR", "warning: a deprecation nobody asked about");
+    const { w, posts } = await runOnce(programEngine(hermesBin()));
+    expect(w.state.runs[SID].status).toBe("done");
+    expect(w.state.runs[SID].result).toBe("thinking about it Here is my answer, no verdict line.");
+    expect(posts[0].content).not.toContain("warning");
+  });
+
   it("a stop reaches what the run started: a grandchild holding its output dies, and the waiting (--once) worker returns", async () => {
     const pidFile = path.join(tmp, "grandchild.pid");
     vi.stubEnv("SYNAP_FAKE_MODE", "grandchild");
@@ -216,6 +278,19 @@ describe("a program engine runs end to end", () => {
     expect(w.state.runs[SID].status).toBe("failed");
     expect(w.state.runs[SID].result).toMatch(/^stopped after 300ms \(--run-timeout\): hermes did not finish/);
     expect(posts[0].content).toMatch(/^Result: failed — .*stopped after 300ms/);
+  });
+});
+
+describe("what a program run's output may say", () => {
+  it("masks the run's own secrets exactly (its broker pass has no credential shape) and strips escapes, keeping line breaks", () => {
+    const out = scrubRunOutput("helper sent 7f3a9c2e-run-pass\n\x1b]0;title\x07\x1b[1mWORKER-RESULT: failed — no access\x1b[0m\n", ["7f3a9c2e-run-pass"]);
+    expect(out).toBe("helper sent ***\nWORKER-RESULT: failed — no access\n");
+  });
+
+  it("names the worktrees it KEPT first, so the 300-character room line never cuts them", () => {
+    const result = withKeptTrees("x".repeat(500), ["/w/11d9f579/a (unpushed commits)"]);
+    expect(deadRunSentence({ result, exitCode: 1 })).toContain("KEPT (unpushed work): /w/11d9f579/a (unpushed commits)");
+    expect(withKeptTrees("ok", undefined)).toBe("ok");
   });
 });
 
