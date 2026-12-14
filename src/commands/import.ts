@@ -53,8 +53,9 @@
  */
 
 import chalk from "chalk";
-import { readFileSync, statSync, readdirSync, existsSync, type Dirent } from "node:fs";
+import { readFileSync, statSync, readdirSync, existsSync, realpathSync, type Dirent } from "node:fs";
 import { extname, basename, join, relative } from "node:path";
+import { createHash } from "node:crypto";
 import * as readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { log } from "../utils/logger.js";
@@ -123,6 +124,12 @@ export interface ImportOpts {
    * matches workspace names in path segments.
    */
   homeMap?: string;
+  /**
+   * Stable identity of the import root (`--source-id`). Sent on the analyze
+   * and enqueue-corpus requests so a re-run of the same folder updates the
+   * same entities instead of duplicating them. Default: derived per folder.
+   */
+  sourceId?: string;
   /** Adapter name: "superwhisper" enables paired store-first path. */
   source?: string;
   /** Skip AI structure; store corpus units (Superwhisper). */
@@ -230,6 +237,51 @@ const CORPUS_MIN_WAIT_MS = 10 * 60_000;
  * job keeps running server-side and the CLI prints how to re-poll.
  */
 const CORPUS_MAX_WAIT_MS = 2 * 60 * 60_000;
+
+/** The pod's `sourceRootId` shape (analyze + enqueue-corpus). */
+export const SOURCE_ROOT_ID_RE = /^[A-Za-z0-9._:-]{1,200}$/;
+
+/** Throws a person-readable error when `--source-id` is not a valid id. */
+export function validateSourceId(id: string): string {
+  if (!SOURCE_ROOT_ID_RE.test(id)) {
+    throw new Error(
+      `Invalid --source-id '${id}'. Use 1-200 characters from letters, digits, '.', '_', ':' and '-'.`
+    );
+  }
+  return id;
+}
+
+/**
+ * Default id of an import root: `dir:` + 16 hex of sha256(realpath). Nothing is
+ * written into the person's folder. Stable while the folder stays where it is;
+ * moving or renaming it changes the id (pass `--source-id` to keep identity).
+ */
+export function deriveSourceRootId(dir: string): string {
+  const canonical = realpathSync(dir);
+  return `dir:${createHash("sha256").update(canonical).digest("hex").slice(0, 16)}`;
+}
+
+/**
+ * The id this run sends: `--source-id` when given; else, for exactly ONE
+ * directory input (whose item paths are relative to that root), the derived id.
+ * Several inputs or a lone file have no single root whose relative paths are
+ * stable, so they send none (the pod then keeps its old per-run behaviour).
+ */
+export function resolveSourceRootId(
+  inputs: string[],
+  explicit?: string
+): string | undefined {
+  if (explicit !== undefined) return validateSourceId(explicit);
+  if (inputs.length !== 1) return undefined;
+  const only = inputs[0];
+  if (URL_RE.test(only) || !existsSync(only)) return undefined;
+  try {
+    if (!statSync(only).isDirectory()) return undefined;
+    return deriveSourceRootId(only);
+  } catch {
+    return undefined;
+  }
+}
 
 type ImportSource = "obsidian" | "markdown" | "csv";
 
@@ -1630,7 +1682,8 @@ async function processCorpusImport(
   userId: string,
   workspaceId: string | undefined,
   projOverride: string | undefined,
-  sessionId: string | undefined
+  sessionId: string | undefined,
+  sourceRootId?: string
 ): Promise<ItemOutcome> {
   const label = `corpus:${source} (${mappedItems.length} files)`;
   const itemCount = mappedItems.length;
@@ -1662,6 +1715,7 @@ async function processCorpusImport(
     source,
     items: wireItems(mappedItems),
     ...(workspaceId ? { workspaceId } : {}),
+    ...(sourceRootId ? { sourceRootId } : {}),
   };
   // The whole corpus is ONE request: over the door's cap it is a 413 after the
   // upload. Refuse it here, before any byte is sent (the caller reports it).
@@ -1824,7 +1878,8 @@ async function processBatchImport(
   projOverride: string | undefined,
   sessionId: string | undefined,
   rl: readline.Interface | undefined,
-  homeMap: ResolvedHomeMapEntry[] = []
+  homeMap: ResolvedHomeMapEntry[] = [],
+  sourceRootId?: string
 ): Promise<ItemOutcome> {
   // --home-map: each matching item carries its own space (`workspaceId`).
   const mappedItems = applyHomeMapToBatchItems(batchItems, homeMap);
@@ -1856,7 +1911,8 @@ async function processBatchImport(
       userId,
       workspaceId,
       projOverride,
-      sessionId
+      sessionId,
+      sourceRootId
     );
   }
 
@@ -1871,6 +1927,7 @@ async function processBatchImport(
     ...(workspaceId ? { workspaceId } : {}),
     ...(projOverride ? { projectId: projOverride } : {}),
     ...(sessionId ? { sessionId } : {}),
+    ...(sourceRootId ? { sourceRootId } : {}),
   };
 
   if (!opts.json) {
@@ -2228,6 +2285,14 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
       process.exit(1);
     }
 
+    let sourceRootId: string | undefined;
+    try {
+      sourceRootId = resolveSourceRootId(inputs, opts.sourceId);
+    } catch (e) {
+      console.error(chalk.red((e as Error).message));
+      process.exit(1);
+    }
+
     const cfg = await resolveHubConfig(opts);
     const userId = await resolveUserId(cfg);
 
@@ -2331,6 +2396,8 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
       );
     }
 
+    // Only the batch doors (analyze / enqueue-corpus) carry the id.
+    const sentSourceRootId = batchGroups.length > 0 ? sourceRootId : undefined;
     const outcomes: ItemOutcome[] = [];
     // One shared readline for all interactive confirmations (human, non-json).
     const interactive = !opts.json && !opts.dryRun && !opts.yes;
@@ -2348,7 +2415,8 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
               projOverride,
               sessionId,
               rl,
-              homeMap
+              homeMap,
+              sourceRootId
             )
           );
         } catch (e) {
@@ -2425,6 +2493,7 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
           {
             imported: outcomes,
             truncated,
+            ...(sentSourceRootId ? { sourceRootId: sentSourceRootId } : {}),
             ...(batchOutcome?.batch?.analyze ? { analyze: batchOutcome.batch.analyze } : {}),
             ...(batchOutcome?.batch?.apply ? { apply: batchOutcome.batch.apply } : {}),
             // Background corpus path: a script needs the jobId + final state to
@@ -2450,6 +2519,14 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
       const failed = outcomes.filter((o) => o.status === "failed");
       log.blank();
       log.heading("Import summary");
+      if (sentSourceRootId) {
+        log.info(`  source id: ${sentSourceRootId}`);
+        log.dim(
+          "  A re-run with the same id updates the same entities. If you move or rename the folder, pass --source-id " +
+            sentSourceRootId +
+            " to keep them."
+        );
+      }
       const proposed = outcomes.filter((o) => o.status === "proposed").length;
       const degraded = outcomes.filter((o) => o.status === "degraded").length;
       const queued = outcomes.filter((o) => o.status === "queued").length;
