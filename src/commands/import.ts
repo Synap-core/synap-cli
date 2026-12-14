@@ -71,7 +71,7 @@ import {
 } from "../lib/hub-client.js";
 import { unwrapList } from "../lib/unwrapList.js";
 import { pollForApproval } from "../lib/approval-poll.js";
-import { FLOW, renderNextSteps } from "../lib/next-steps.js";
+import { FLOW } from "../lib/next-steps.js";
 import {
   fetchEffectiveIdentity,
   isAgentReviewRejection,
@@ -118,10 +118,9 @@ export interface ImportOpts {
   podUrl?: string;
   apiKey?: string;
   /**
-   * Preferred-home map: comma-separated `pathSubstring=workspaceNameOrId`.
-   * Matched paths (case-insensitive substring) are rewritten so the first
-   * path segment is the resolved workspace **name** — backend deep structure
-   * matches workspace names in path segments.
+   * Preferred-home map: comma-separated `folder=workspaceNameOrId`. A file
+   * whose path holds that folder as whole segments (case-insensitive, see
+   * homeForPath) is sent with that space as its own `workspaceId`.
    */
   homeMap?: string;
   /**
@@ -257,7 +256,9 @@ export function validateSourceId(id: string): string {
  * moving or renaming it changes the id (pass `--source-id` to keep identity).
  */
 export function deriveSourceRootId(dir: string): string {
-  const canonical = realpathSync(dir);
+  // `.native` returns the folder's on-disk casing: on a case-insensitive disk
+  // (macOS) `~/notes` and `~/Notes` are one folder and must be one id.
+  const canonical = realpathSync.native(dir);
   return `dir:${createHash("sha256").update(canonical).digest("hex").slice(0, 16)}`;
 }
 
@@ -269,7 +270,13 @@ export function deriveSourceRootId(dir: string): string {
  */
 export function resolveSourceRootId(
   inputs: string[],
-  explicit?: string
+  explicit?: string,
+  /**
+   * Told when the folder exists but could not be read (stat or realpath
+   * failed): the run then sends no id, and the person must hear why, since a
+   * re-run will not update the same entities.
+   */
+  onUnreadable?: (message: string) => void
 ): string | undefined {
   if (explicit !== undefined) return validateSourceId(explicit);
   if (inputs.length !== 1) return undefined;
@@ -278,7 +285,11 @@ export function resolveSourceRootId(
   try {
     if (!statSync(only).isDirectory()) return undefined;
     return deriveSourceRootId(only);
-  } catch {
+  } catch (e) {
+    onUnreadable?.(
+      `Could not read the folder ${only} (${(e as Error).message}), so this import has no source id: ` +
+        `a later import of it will not update the same entries. Pass --source-id <id> to give it one.`
+    );
     return undefined;
   }
 }
@@ -392,8 +403,8 @@ export function binaryLane(size: number, mimeType: string): BinaryLane {
     return {
       lane: "skip",
       reason:
-        `${formatBytes(size)} is too big for the capture door (${formatBytes(POD_BODY_MAX_BYTES)} request cap), ` +
-        `and the pod's file store does not accept ${mimeType}`,
+        `${formatBytes(size)} is too big to send for reading (${formatBytes(POD_BODY_MAX_BYTES)} request cap), ` +
+        `and the pod does not accept ${mimeType} files to keep whole`,
     };
   }
   return { lane: "store-first" };
@@ -663,19 +674,43 @@ async function resolveHomeMap(
   return resolveHomeMapPairs(pairs, unwrapList<Record<string, unknown>>(res, ["workspaces"]));
 }
 
+/** A folder's leading order number, as in a PARA vault: "5. Projects", "01 - Inbox". */
+const ORDER_PREFIX_RE = /^\d{1,3}\s*[.)_-]\s*/;
+
+/** Path segments, lower-cased, `\` or `/` separated, empty ones dropped. */
+function segmentsOf(path: string): string[] {
+  return path
+    .toLowerCase()
+    .split(/[\\/]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/** One path segment against one key segment: equal, or equal once its order number is dropped. */
+function segmentMatches(segment: string, key: string): boolean {
+  return segment === key || segment.replace(ORDER_PREFIX_RE, "") === key;
+}
+
 /**
- * The home-map entry for `path`: the first pair whose pathSubstring the path
- * contains (case-insensitive), else undefined.
+ * The home-map entry for `path`: the first pair whose key is a run of WHOLE
+ * path segments (case-insensitive; "Projects" or "Areas/Health"), else
+ * undefined. A segment also matches without its order number ("5. Projects"
+ * matches "Projects"). Never a substring: "Posts" does not match "Reposts/".
  */
 export function homeForPath(
   path: string,
   map: ResolvedHomeMapEntry[]
 ): ResolvedHomeMapEntry | undefined {
   if (map.length === 0 || !path) return undefined;
-  const lower = path.toLowerCase();
-  return map.find(
-    ({ pathSubstring }) => pathSubstring && lower.includes(pathSubstring.toLowerCase())
-  );
+  const segs = segmentsOf(path);
+  return map.find(({ pathSubstring }) => {
+    const key = segmentsOf(pathSubstring);
+    if (key.length === 0 || key.length > segs.length) return false;
+    for (let i = 0; i + key.length <= segs.length; i++) {
+      if (key.every((k, j) => segmentMatches(segs[i + j], k))) return true;
+    }
+    return false;
+  });
 }
 
 /** Give each batch item its home-map space (paths are never rewritten). */
@@ -763,7 +798,7 @@ function renderProposals(result: StructureResult): void {
     log.dim("No entity proposals extracted.");
     return;
   }
-  log.heading("Proposed entities");
+  log.heading("Would create");
   const typeW = Math.min(18, Math.max(6, ...proposals.map((p) => p.profileSlug.length)));
   const titleW = Math.min(48, Math.max(10, ...proposals.map((p) => p.title.length)));
   console.log(
@@ -865,7 +900,7 @@ function renderBatchAnalyze(result: ImportAnalyzeResult, fileCount: number, sour
     }
     if (result.proposalId) {
       log.dim(
-        `  proposal ${result.proposalId} stores quality+ops — refuse in UI, re-import with upgrades, apply when score looks good`
+        `  proposal ${result.proposalId} holds this report: decline it, re-import with the upgrades, or approve it when the score looks good`
       );
     }
   }
@@ -928,6 +963,8 @@ export interface ItemOutcome {
    * cannot approve, so its import stops at the proposal.
    */
   reviewUrl?: string;
+  /** A re-import of the same folder: what changed since the last import. */
+  reimport?: ReimportCounts;
   /** Present for the multi-file /import/* batch path. */
   batch?: {
     source: ImportSource;
@@ -1088,8 +1125,15 @@ async function processItem(
   wsOverride: string | undefined,
   projOverride: string | undefined,
   sessionId: string | undefined,
-  rl: readline.Interface | undefined
+  rl: readline.Interface | undefined,
+  /**
+   * An attachment the person already said yes to (asked ONCE for all of
+   * them): no per-item prompt and no per-item table; the caller prints one
+   * line per attachment.
+   */
+  attachment = false
 ): Promise<ItemOutcome> {
+  const verbose = !opts.json && !attachment;
   // 1. Structure — workspace hint = pin (the file's --home-map space, else
   // --workspace) ?? the saved default space (the AI may still re-route). This
   // door has no per-item routing and fences a space-limited key on the space
@@ -1124,14 +1168,14 @@ async function processItem(
   // capture` and the browser) — report it honestly instead of materializing the
   // raw stand-in and counting it as a successful import.
   if (isDegraded(structureRes)) {
-    if (!opts.json) {
+    if (verbose) {
       log.heading(`▸ ${item.label}`);
       log.warn(`  ${degradedMessage(structureRes)}`);
     }
     return degradedOutcome(item.label, structureRes, wsTarget, projTarget);
   }
 
-  if (!opts.json) {
+  if (verbose) {
     log.heading(`▸ ${item.label}`);
     renderProposals(structureRes);
     renderRouting(structureRes, wsOverride, projOverride);
@@ -1152,8 +1196,9 @@ async function processItem(
     };
   }
 
-  // 2. Confirm (skipped with --yes or in --json mode).
-  let confirmed = Boolean(opts.yes);
+  // 2. Confirm (skipped with --yes, in --json mode, or for an attachment the
+  //    person already said yes to).
+  let confirmed = Boolean(opts.yes) || attachment;
   if (!confirmed && !opts.json && rl) {
     const answer = await rl.question(
       chalk.bold(`  Create ${proposals.length} entr${proposals.length !== 1 ? "ies" : "y"} from this item? [y/N] `)
@@ -1214,9 +1259,9 @@ async function processItem(
   const outcome = readCaptureExecute(executeRes);
 
   if (outcome.proposed) {
-    if (!opts.json) {
+    if (verbose) {
       log.heading(`▸ ${item.label}`);
-      log.info(`  Proposed — under review, not yet stored.`);
+      log.info(`  Waiting for your review — nothing is created until it is approved.`);
       if (outcome.proposalId) log.dim(`    proposal: ${outcome.proposalId}`);
       if (outcome.reviewUrl) log.dim(`    review: ${outcome.reviewUrl}`);
     }
@@ -1230,7 +1275,7 @@ async function processItem(
   // it with — a pending suggestion is reported separately, below.
   const finalWorkspaceId = wsTarget;
 
-  if (!opts.json) {
+  if (verbose) {
     const report: LaneReport = {
       lane: "work",
       workspaceId: finalWorkspaceId ?? undefined,
@@ -1281,23 +1326,25 @@ async function processStoreFirstFiles(
   opts: ImportOpts,
   cfg: HubConfig,
   wsOverride: string | undefined,
-  rl: readline.Interface | undefined
+  rl: readline.Interface | undefined,
+  /** The person already said yes (the one attachments question). */
+  preconfirmed = false
 ): Promise<ItemOutcome[]> {
   const n = items.length;
   if (!opts.json) {
-    log.heading(`▸ ${n} large file${n !== 1 ? "s" : ""} (over the capture door's ${formatBytes(POD_BODY_MAX_BYTES)} request cap)`);
+    log.heading(`▸ ${n} large file${n !== 1 ? "s" : ""} (over the ${formatBytes(POD_BODY_MAX_BYTES)} a file can be sent for reading)`);
     log.info(
-      `  Each is stored whole as a file entity, uploaded straight to storage. ` +
-        `No text is extracted from ${n !== 1 ? "them" : "it"} (only the capture door extracts, and it cannot take a file this big).`
+      `  Each is kept whole as a file in your pod. ` +
+        `Nothing is read from ${n !== 1 ? "them" : "it"}: ${n !== 1 ? "they are" : "it is"} too big to read.`
     );
     for (const it of items) log.dim(`    ${it.label} · ${formatBytes(it.file.size)}`);
   }
   if (opts.dryRun) {
     return items.map((it) => ({ label: it.label, status: "dry-run" as const, entities: 1, workspaceId: wsOverride ?? null }));
   }
-  let confirmed = Boolean(opts.yes);
+  let confirmed = Boolean(opts.yes) || preconfirmed;
   if (!confirmed && !opts.json && rl) {
-    const answer = await rl.question(chalk.bold(`  Store ${n} large file${n !== 1 ? "s" : ""}? [y/N] `));
+    const answer = await rl.question(chalk.bold(`  Bring in ${n} large file${n !== 1 ? "s" : ""}? [y/N] `));
     confirmed = answer.trim().toLowerCase() === "y";
   }
   if (!confirmed) {
@@ -1319,16 +1366,16 @@ async function processStoreFirstFiles(
           if (!opts.json) log.warn(`  ${r.label}: entity created, but the pod did not attach the file (${r.fileSkippedReason})`);
           return { ...base, status: "degraded", entities: 1, entityId: r.entityId, degradedReason: `file_not_attached:${r.fileSkippedReason}` };
         }
-        if (!opts.json) log.success(`  ${r.label}: stored as a file entity`);
+        if (!opts.json) log.success(`  ${r.label}: created as a file`);
         return { ...base, status: "stored", entities: 1, entityId: r.entityId };
       case "proposed": {
         const reviewUrl = r.proposalId ? proposalWebLink(cfg.podUrl, r.proposalId) : undefined;
-        if (!opts.json) log.info(`  ${r.label}: proposed — waiting for review${reviewUrl ? ` (${reviewUrl})` : ""}`);
+        if (!opts.json) log.info(`  ${r.label}: waiting for your review${reviewUrl ? ` (${reviewUrl})` : ""}`);
         return { ...base, status: "proposed", entities: 0, ...(reviewUrl ? { reviewUrl } : {}) };
       }
       case "running":
         if (!opts.json) {
-          log.info(`  ${r.label}: still being stored by job ${r.jobId} on the pod — nothing is lost`);
+          log.info(`  ${r.label}: still being brought in on your pod — nothing is lost`);
           if (r.note) log.dim(`    ${r.note}`);
         }
         return { ...base, status: "queued", jobId: r.jobId };
@@ -1370,6 +1417,8 @@ export interface CorpusJobOutput {
   filesFailed?: number;
   qualityScore?: number;
   findings?: Array<{ id?: string; severity?: string; message?: string }>;
+  /** A re-run of a source root: what changed since the last import (see readReimport). */
+  reimport?: Record<string, unknown>;
 }
 
 /** Wire shape from GET /import/corpus-job/{jobId}. */
@@ -1388,8 +1437,19 @@ interface CorpusJobStatus {
   /**
    * Absent on a pod older than the worker that returns its result, and on any
    * unfinished job. Absence is UNKNOWN — never read it as "nothing failed".
+   * On a failed job it is the pod's error (`{ message }`), read by
+   * corpusFailureReason.
    */
   output?: CorpusJobOutput | null;
+  /** The run's session (its pod-admin page). Absent on older pods. */
+  sessionId?: string | null;
+  /** How far the run is, as its session records it. Absent on older pods. */
+  progress?: {
+    state?: string;
+    filesTotal?: number;
+    filesProcessed?: number | null;
+    filesFailed?: number | null;
+  } | null;
 }
 
 /** What a completed corpus job actually did, once the wire value is judged. */
@@ -1440,11 +1500,27 @@ export function corpusCompletionOutcome(
 
 /** The message shown when the pod cannot tell us what happened per file. */
 export const CORPUS_OUTCOME_UNAVAILABLE =
-  "file-level outcome unavailable from this pod — it did not report how many files were structured or dropped. " +
-  "This is NOT a confirmation that every file landed: open the import.graph proposal and read quality.counts.";
+  "Your pod did not say how many files it read or how many failed. " +
+  "This is NOT a confirmation that every file was brought in: check the run page before you approve.";
 
 /**
- * Human lines for a completed corpus run's file-level outcome.
+ * The `files:` line: what was brought in, read and failed, zero parts left out.
+ * `itemCount` is what this run sent (unknown on the `--job-status` re-poll).
+ */
+export function corpusFilesLine(
+  itemCount: number | undefined,
+  filesProcessed: number | null | undefined,
+  filesFailed: number | null | undefined
+): string {
+  const parts: string[] = [];
+  if (typeof itemCount === "number") parts.push(`${itemCount} brought in`);
+  if (typeof filesProcessed === "number" && filesProcessed > 0) parts.push(`${filesProcessed} read`);
+  if (typeof filesFailed === "number" && filesFailed > 0) parts.push(`${filesFailed} failed`);
+  return `files: ${parts.join(" · ") || "none read"}`;
+}
+
+/**
+ * Human lines for a completed run's file-level outcome.
  *
  * Exported so the run summary, the `--job-status` re-poll and the tests all read
  * the SAME judgement — a second copy is how "0 failed" survived on one path.
@@ -1456,14 +1532,12 @@ export function corpusOutcomeLines(
   const outcome = readCorpusFileOutcome(output);
   if (!outcome.known) return [CORPUS_OUTCOME_UNAVAILABLE];
 
-  const processed = outcome.filesProcessed ?? "?";
-  const total = typeof itemCount === "number" ? ` of ${itemCount}` : "";
-  const lines = [
-    `files: ${processed}${total} structured · ${outcome.filesFailed} failed`,
-  ];
+  const lines = [corpusFilesLine(itemCount, outcome.filesProcessed, outcome.filesFailed)];
   if (outcome.filesFailed > 0) {
+    const n = outcome.filesFailed;
     lines.push(
-      `${outcome.filesFailed} file(s) produced NOTHING and are absent from the proposal — re-import them alone once the cause below is addressed.`
+      `${n} file${n !== 1 ? "s" : ""} failed: nothing was made from ${n !== 1 ? "them" : "it"}. ` +
+        `Re-import ${n !== 1 ? "them" : "it"} alone once the cause below is fixed.`
     );
   }
   for (const f of (output?.findings ?? []).slice(0, 8)) {
@@ -1471,6 +1545,85 @@ export function corpusOutcomeLines(
     lines.push(`[${(f.severity ?? "info").toUpperCase()}] ${f.message}`);
   }
   return lines;
+}
+
+/** What a re-import of the same folder found, as a person reads it. */
+export interface ReimportCounts {
+  /** Files that changed in the folder since the last import. */
+  changed: number;
+  /** Fields left as they are because they were edited in the pod too. */
+  keptPodEdit: number;
+  /** Imported before, absent from the folder now (never deleted). */
+  missing: number;
+  unchanged: number;
+}
+
+/**
+ * The pod's re-import summary (`reimport` on the analyze answer and on the
+ * finished run's output) as counts; null when the run was not a re-import.
+ */
+export function readReimport(raw: unknown): ReimportCounts | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+  return {
+    changed: n(r.changed),
+    keptPodEdit: n(r.conflicts),
+    missing: n(r.missing),
+    unchanged: n(r.unchanged),
+  };
+}
+
+/** "re-import: 12 changed · 2 kept your pod edit · 5 missing from the folder", zero parts left out. */
+export function reimportLine(c: ReimportCounts): string {
+  const parts: string[] = [];
+  if (c.changed > 0) parts.push(`${c.changed} changed`);
+  if (c.keptPodEdit > 0) parts.push(`${c.keptPodEdit} kept your pod edit`);
+  if (c.missing > 0) parts.push(`${c.missing} missing from the folder`);
+  return `re-import: ${parts.join(" · ") || "nothing changed since the last import"}`;
+}
+
+/**
+ * What a person reads for a job state: "waiting for a worker", "reading",
+ * "finished", "failed". Never the queue's own state word.
+ */
+export function corpusPhase(state: string | null | undefined): string | null {
+  switch (state) {
+    case "created":
+    case "retry":
+      return "waiting for a worker";
+    case "active":
+      return "reading";
+    case "completed":
+      return "finished";
+    case "failed":
+    case "cancelled":
+    case "expired":
+      return "failed";
+    default:
+      return null;
+  }
+}
+
+/**
+ * Why a run that did not finish failed, from what the pod recorded: the
+ * error it stored on the job (`{ message }`), else what its state means.
+ */
+export function corpusFailureReason(state: string, output: unknown): string {
+  if (typeof output === "string" && output.trim()) return output.trim();
+  if (output && typeof output === "object") {
+    const o = output as Record<string, unknown>;
+    for (const key of ["message", "error", "reason"]) {
+      const v = o[key];
+      if (typeof v === "string" && v.trim()) return v.trim();
+      if (v && typeof v === "object" && typeof (v as { message?: unknown }).message === "string") {
+        return String((v as { message: string }).message).trim();
+      }
+    }
+  }
+  if (state === "expired") return "it ran past the pod's time limit";
+  if (state === "cancelled") return "it was cancelled";
+  return "the pod did not say why";
 }
 
 /** pg-boss states that mean "this job is over and it did not succeed". */
@@ -1517,18 +1670,16 @@ function humanDuration(ms: number): string {
 /**
  * What we print when the wait window elapses.
  *
- * The job is STILL RUNNING — pg-boss holds it, the worker keeps chunking, and
- * the governed `import.graph` proposal will still be written. Saying "failed"
- * (or exiting non-zero) here would send a user to re-run a 257-file import that
- * is already half-done. So: state plainly that nothing was lost, and give the
- * exact command to re-poll.
+ * The import is STILL RUNNING on the pod and will still be filed for review.
+ * Saying "failed" (or exiting non-zero) here would send a person to re-run a
+ * 257-file import that is already half-done. So: say plainly that nothing was
+ * lost, and give the exact command to check on it.
  */
 export function corpusTimeoutLines(jobId: string, waitedMs: number): string[] {
   return [
     `Still running after ${humanDuration(waitedMs)} — this is not a failure.`,
-    `The job is queued on the pod and keeps going after this command exits; nothing was lost and nothing was imported twice.`,
-    `Re-check it with:  synap import --job-status ${jobId}`,
-    `Or watch the review inbox — the finished import lands there as ONE import.graph proposal:  synap proposals list`,
+    `The import keeps going on your pod after this command exits; nothing was lost and nothing is brought in twice.`,
+    `Next: synap import --job-status ${jobId}`,
   ];
 }
 
@@ -1544,60 +1695,106 @@ export function runUrlFor(podUrl: string, sessionId: string): string {
     : podOpenUrl(podUrl, sessionId);
 }
 
-/** The run lines printed right after the enqueue (human output). */
+/** The first line of a background import, printed as it is sent. */
+export function corpusSendLine(itemCount: number, source: ImportSource): string {
+  const noun = source === "csv" ? "CSV file" : "note";
+  return (
+    `Sending ${itemCount} ${noun}${itemCount !== 1 ? "s" : ""} to your pod. ` +
+    `The import runs there; you can close this terminal.`
+  );
+}
+
+/** The lines printed right after the pod accepted the import: the run link FIRST. */
 export function corpusRunLines(jobId: string, runUrl: string | null): string[] {
   return [
     ...(runUrl ? [`run: ${runUrl}`] : []),
-    `The import runs on the pod: closing this terminal does not stop it.` +
-      (runUrl ? " Follow it at the link above," : "") +
-      ` or re-check it with:  synap import --job-status ${jobId}`,
+    `Check on it later:  synap import --job-status ${jobId}`,
   ];
 }
 
-/** How long a job may wait in `created` before the poller says so. */
+/**
+ * The `Next:` of a finished import that waits for review, with the REAL
+ * proposal id (never a `<id>` placeholder). With a run page, the review starts
+ * there (its link is printed once, just above).
+ */
+export function corpusNextLines(
+  podUrl: string,
+  proposalId: string | null,
+  runUrl: string | null
+): string[] {
+  if (proposalId) {
+    return runUrl
+      ? [`Next: review and approve it on the run page (or: synap open proposal ${proposalId})`]
+      : [`Next: review and approve it: ${proposalWebLink(podUrl, proposalId)} (or: synap open proposal ${proposalId})`];
+  }
+  return [runUrl ? "Next: review it on the run page" : "Next: synap proposals list"];
+}
+
+/** How long a job may wait for a worker before the poller says so again. */
 export const CORPUS_WAITING_NOTICE_MS = 2 * 60_000;
 
 /** What the poller has already said, so it never says it twice. */
 export interface CorpusPollMemory {
-  lastState: string | null;
+  /** The phase last printed (corpusPhase), null before the first. */
+  lastPhase: string | null;
   /** The waiting reason already reported (one line per distinct reason). */
   waitingReason: string | null;
 }
 
 /**
- * The lines one poll adds: a state change (`created → active`), and — while
- * the job sits in `created` past CORPUS_WAITING_NOTICE_MS — ONE line saying it
- * was not picked up and why. The wait is the pod's own `waiting.sinceSeconds`
- * when it sends it, else `localElapsedMs` (time since the enqueue returned).
- * Pure, so the tests pin exactly what a person sees.
+ * The lines one poll adds: a phase change ("waiting for a worker", with the
+ * pod's reason when it sends one; "reading"), and — while the run still waits
+ * past CORPUS_WAITING_NOTICE_MS — ONE line per distinct reason. The wait is
+ * the pod's own `waiting.sinceSeconds` when it sends it, else
+ * `localElapsedMs` (time since the pod accepted the import). "finished" and
+ * "failed" are said by the summary, never here. Pure, so the tests pin
+ * exactly what a person sees.
  */
 export function corpusPollLines(
   memory: CorpusPollMemory,
   status: CorpusJobStatus | null,
   localElapsedMs: number
 ): { lines: string[]; memory: CorpusPollMemory } {
-  const state = status?.state;
-  if (!state) return { lines: [], memory };
+  const phase = corpusPhase(status?.state);
+  if (!phase || phase === "finished" || phase === "failed") return { lines: [], memory };
   const lines: string[] = [];
   const next = { ...memory };
-  if (state !== memory.lastState) {
-    lines.push(`state: ${memory.lastState ? `${memory.lastState} → ` : ""}${state}`);
-    next.lastState = state;
+  const waiting = phase === "waiting for a worker";
+  const podReason = waiting ? status?.waiting?.reason?.trim() || null : null;
+  if (phase !== memory.lastPhase) {
+    lines.push(podReason ? `${phase}: ${podReason}` : phase);
+    next.lastPhase = phase;
+    if (podReason) next.waitingReason = podReason;
   }
-  if (state === "created") {
+  if (waiting) {
     const waitedMs =
       typeof status?.waiting?.sinceSeconds === "number"
         ? status.waiting.sinceSeconds * 1000
         : localElapsedMs;
-    const reason = status?.waiting?.reason?.trim() || "the pod did not say why";
-    if (waitedMs >= CORPUS_WAITING_NOTICE_MS && reason !== memory.waitingReason) {
-      lines.push(
-        `not picked up by a worker for ${Math.floor(waitedMs / 60_000)} min: ${reason}`
-      );
+    const reason = podReason ?? "the pod did not say why";
+    if (waitedMs >= CORPUS_WAITING_NOTICE_MS && reason !== next.waitingReason) {
+      lines.push(`still waiting for a worker after ${Math.floor(waitedMs / 60_000)} min: ${reason}`);
       next.waitingReason = reason;
     }
   }
   return { lines, memory: next };
+}
+
+/**
+ * The periodic heartbeat: phase, files read so far when the pod reports
+ * them, time so far and how long this terminal waits.
+ */
+export function corpusHeartbeatLine(
+  phase: string,
+  status: CorpusJobStatus | null,
+  itemCount: number,
+  elapsedMs: number,
+  timeoutMs: number
+): string {
+  const read = status?.progress?.filesProcessed;
+  const total = status?.progress?.filesTotal || itemCount;
+  const progress = typeof read === "number" ? ` · ${read} of ${total} read` : "";
+  return `… ${phase}${progress} · ${humanDuration(elapsedMs)} so far (this terminal waits up to ${humanDuration(timeoutMs)})`;
 }
 
 /** Poll a corpus job to completion. Returns the last observed status. */
@@ -1613,9 +1810,11 @@ async function pollCorpusJob(
   url.searchParams.set("userId", userId);
 
   let lastState = "created";
+  // The last full answer: a failed job's reason is in its `output`.
+  let lastStatus = null as CorpusJobStatus | null;
   let lastProgressAt = 0;
   let lastHeartbeat: string | null = null;
-  let memory: CorpusPollMemory = { lastState: null, waitingReason: null };
+  let memory: CorpusPollMemory = { lastPhase: null, waitingReason: null };
   const startedAt = Date.now();
 
   try {
@@ -1629,10 +1828,13 @@ async function pollCorpusJob(
       isApproved: (d) => (d as CorpusJobStatus)?.state === "completed",
       isRejected: (d) => {
         const state = String((d as CorpusJobStatus)?.state ?? "");
-        // Record the terminal state here too, not only in onTick: the rejected
-        // path throws, and the catch below reports `lastState`. Reading it only
-        // from onTick would make a failed job report the state BEFORE it failed.
-        if (state) lastState = state;
+        // Record the terminal answer here too, not only in onTick: the rejected
+        // path throws, and the catch below reports it. Reading it only from
+        // onTick would report the state BEFORE the job failed, without its reason.
+        if (state) {
+          lastState = state;
+          lastStatus = d as CorpusJobStatus;
+        }
         return CORPUS_DEAD_STATES.has(state);
       },
       onApproved: (d) => d as CorpusJobStatus,
@@ -1640,14 +1842,19 @@ async function pollCorpusJob(
       timeoutError: "__corpus_timeout__",
       onTick: ({ data, elapsedMs }) => {
         const status = data as CorpusJobStatus | null;
-        if (status?.state) lastState = status.state;
+        if (status?.state) {
+          lastState = status.state;
+          lastStatus = status;
+        }
         if (quiet) return;
         const step = corpusPollLines(memory, status, elapsedMs);
         memory = step.memory;
         for (const line of step.lines) log.info(`  ${line}`);
         if (elapsedMs - lastProgressAt < CORPUS_PROGRESS_EVERY_MS) return;
         lastProgressAt = elapsedMs;
-        const heartbeat = `  … ${lastState} · ${humanDuration(elapsedMs)} elapsed (waiting up to ${humanDuration(timeoutMs)})`;
+        const phase = corpusPhase(lastState);
+        if (!phase || phase === "finished" || phase === "failed") return;
+        const heartbeat = corpusHeartbeatLine(phase, status, itemCount, elapsedMs, timeoutMs);
         // Minutes round: two ticks can read the same — never print it twice.
         if (heartbeat === lastHeartbeat) return;
         lastHeartbeat = heartbeat;
@@ -1657,22 +1864,24 @@ async function pollCorpusJob(
     return { status, timedOut: false, waitedMs: Date.now() - startedAt };
   } catch (e) {
     const waitedMs = Date.now() - startedAt;
+    const seen: CorpusJobStatus = { ...(lastStatus ?? {}), jobId, state: lastState };
     if ((e as Error).message === "__corpus_timeout__") {
-      return { status: { jobId, state: lastState }, timedOut: true, waitedMs };
+      return { status: seen, timedOut: true, waitedMs };
     }
     // Rejected: the job reached a terminal non-success state. Report the state
-    // we actually saw rather than a generic "failed".
-    return { status: { jobId, state: lastState }, timedOut: false, waitedMs };
+    // (and the output, which holds the reason) we actually saw.
+    return { status: seen, timedOut: false, waitedMs };
   }
 }
 
 /**
- * Enqueue a text corpus on the background door and wait for the worker.
+ * Send a text corpus to the background import and wait for the worker.
  *
  * The door is ADDITIVE onto the same `ImportOrchestrator.analyzeLarge` that
  * `/import/analyze` reaches — chunking, cross-chunk dedup and the single
  * governed `import.graph` proposal all live server-side. This function only
- * posts, polls, and reports.
+ * posts, polls, and reports; the final summary (importSummaryLines) says how
+ * it ended, once.
  */
 async function processCorpusImport(
   mappedItems: BatchTextItem[],
@@ -1697,16 +1906,8 @@ async function processCorpusImport(
       .filter(Boolean)
       .join(" and ");
     log.warn(
-      `  ${dropped} ${projOverride && sessionId ? "do" : "does"} not apply to the background corpus import — ` +
-        `the pod's enqueue payload carries only userId, workspaceId, source and items. ` +
-        `Set the project/session on the resulting proposal when you review it.`
-    );
-  }
-
-  if (!opts.json) {
-    log.info(
-      `Enqueuing ${itemCount} text file${itemCount !== 1 ? "s" : ""} on the background corpus door ` +
-        `(source=${source}) — the synchronous /import/analyze door times out at this size.`
+      `  ${dropped} ${projOverride && sessionId ? "do" : "does"} not apply to an import this size ` +
+        `(${CORPUS_THRESHOLD} or more notes). Set the project when you review it.`
     );
   }
 
@@ -1727,6 +1928,8 @@ async function processCorpusImport(
     CORPUS_BODY_MAX_BYTES
   );
 
+  if (!opts.json) log.info(corpusSendLine(itemCount, source));
+
   const enqueueRes = (await hubPost(
     "/import/enqueue-corpus",
     enqueueBody,
@@ -1744,11 +1947,11 @@ async function processCorpusImport(
   // told "queued", so nothing failed — but we cannot poll a job we cannot name.
   if (!jobId) {
     if (!opts.json) {
-      log.warn(
-        "  The pod accepted the corpus but returned no job id — it is running, but this command cannot follow it."
-      );
       if (runUrl) log.info(`  run: ${runUrl}`);
-      log.dim("  Watch for the import.graph proposal with:  synap proposals list");
+      log.warn(
+        "  Your pod accepted the import but gave no way to follow it from here. It is running; " +
+          "when it finishes it waits for your review."
+      );
     }
     return {
       label,
@@ -1765,9 +1968,10 @@ async function processCorpusImport(
     };
   }
 
+  // The run link FIRST: it is where the person follows the import once the
+  // terminal is closed.
   if (!opts.json) {
     for (const line of corpusRunLines(jobId, runUrl)) log.info(`  ${line}`);
-    log.dim(`  job ${jobId} · polling every ${CORPUS_POLL_INTERVAL_MS / 1000}s`);
   }
 
   const { status, timedOut, waitedMs } = await pollCorpusJob(
@@ -1788,22 +1992,19 @@ async function processCorpusImport(
   };
 
   if (timedOut) {
-    if (!opts.json) {
-      log.blank();
-      for (const line of corpusTimeoutLines(jobId, waitedMs)) log.info(`  ${line}`);
-    }
     return { label, status: "queued", workspaceId: finalWs, projectId: null, batch: batchMeta };
   }
 
   if (state !== "completed") {
+    const reason = corpusFailureReason(state, status?.output);
     if (!opts.json) {
-      log.error(`  corpus job ${jobId} ended in state "${state}" — nothing was imported.`);
-      log.hint("Check the pod's job logs, then re-run the import.");
+      log.error(`  The import failed on your pod: ${reason}. Nothing was created.`);
+      log.hint("Fix the cause, then run the same import again.");
     }
     return {
       label,
       status: "failed",
-      error: `corpus job ended in state "${state}"`,
+      error: `the import failed on your pod: ${reason}`,
       workspaceId: finalWs,
       projectId: null,
       batch: batchMeta,
@@ -1811,14 +2012,12 @@ async function processCorpusImport(
   }
 
   // Completed. The result is a PENDING governed proposal — not stored entities.
-  // Say exactly that; "created N entities" here would be a lie.
   //
   // And "completed" is NOT "every file landed": the pod structures each file
   // separately and records `filesFailed` on the proposal. Read that number here
   // or the run reports success over an unknown amount of loss.
   const output = status?.output ?? null;
   const fileOutcome = readCorpusFileOutcome(output);
-  const lostFiles = fileOutcome.known && fileOutcome.filesFailed > 0;
   const corpusFull = {
     ...corpus,
     outcomeKnown: fileOutcome.known,
@@ -1833,25 +2032,12 @@ async function processCorpusImport(
     corpus: corpusFull,
   };
 
-  if (!opts.json) {
-    const headline = `  Corpus import finished in ${humanDuration(waitedMs)}${
-      lostFiles ? " with FILES MISSING" : ""
-    } — ONE import.graph proposal is waiting for review.`;
-    if (lostFiles) log.warn(headline);
-    else log.success(headline);
-    for (const line of corpusOutcomeLines(output, itemCount)) {
-      if (fileOutcome.known && !lostFiles) log.dim(`  ${line}`);
-      else log.warn(`  ${line}`);
-    }
-    log.dim("  Nothing is in the graph yet: approving the proposal is what materializes it.");
-    renderNextSteps(FLOW.afterCorpusImport());
-  }
-
   // Files dropped → `degraded`, the existing non-zero outcome (importExitCode);
   // otherwise `proposed`, the same meaning the capture path already carries.
   // The judgement lives in corpusCompletionOutcome so the tests exercise the
   // real decision rather than a copy of it.
   const completion = corpusCompletionOutcome(output);
+  const reimport = readReimport(output?.reimport);
 
   return {
     label,
@@ -1863,6 +2049,7 @@ async function processCorpusImport(
     relations: 0,
     workspaceId: finalWs,
     projectId: null,
+    ...(reimport ? { reimport } : {}),
     batch: fullBatchMeta,
   };
 }
@@ -1931,9 +2118,7 @@ async function processBatchImport(
   };
 
   if (!opts.json) {
-    log.info(
-      `Analyzing ${mappedItems.length} text file${mappedItems.length !== 1 ? "s" : ""} via /import/analyze (source=${source})…`
-    );
+    log.info(`Reading ${mappedItems.length} ${source === "csv" ? "CSV file" : "note"}${mappedItems.length !== 1 ? "s" : ""}…`);
     if (homeMapPlaced > 0) {
       log.dim(
         `  home-map: ${homeMapPlaced} file${homeMapPlaced !== 1 ? "s" : ""} sent with their space`
@@ -1954,6 +2139,8 @@ async function processBatchImport(
   )) as ImportAnalyzeResult;
 
   const ops = analyzeRes.operations ?? [];
+  const reimport = readReimport(analyzeRes.reimport);
+  const reimportField = reimport ? { reimport } : {};
   const batchMeta = {
     source,
     fileCount: mappedItems.length,
@@ -1972,6 +2159,7 @@ async function processBatchImport(
       status: "empty",
       workspaceId: analyzeRes.workspaceId ?? workspaceId ?? null,
       projectId: projOverride ?? null,
+      ...reimportField,
       batch: batchMeta,
     };
   }
@@ -1985,6 +2173,7 @@ async function processBatchImport(
       relations: ops.filter((o) => (o as { op?: string }).op === "create_relation").length,
       workspaceId: analyzeRes.workspaceId ?? workspaceId ?? null,
       projectId: projOverride ?? null,
+      ...reimportField,
       batch: batchMeta,
     };
   }
@@ -2022,6 +2211,7 @@ async function processBatchImport(
     return proposedForReview(label, filedProposalId, cfg, opts, {
       workspaceId: analyzeRes.workspaceId ?? workspaceId ?? null,
       projectId: projOverride ?? null,
+      ...reimportField,
       batch: batchMeta,
     });
   }
@@ -2059,6 +2249,7 @@ async function processBatchImport(
       return proposedForReview(label, filedProposalId, cfg, opts, {
         workspaceId: analyzeRes.workspaceId ?? workspaceId ?? null,
         projectId: projOverride ?? null,
+        ...reimportField,
         batch: batchMeta,
       });
     }
@@ -2097,6 +2288,7 @@ async function processBatchImport(
     relations: linked,
     workspaceId: finalWs,
     projectId: projOverride ?? null,
+    ...reimportField,
     batch: { ...batchMeta, apply: applyRes },
   };
 }
@@ -2121,11 +2313,11 @@ function proposedForReview(
   proposalId: string,
   cfg: HubConfig,
   opts: ImportOpts,
-  rest: Pick<ItemOutcome, "workspaceId" | "projectId" | "batch">
+  rest: Pick<ItemOutcome, "workspaceId" | "projectId" | "batch" | "reimport">
 ): ItemOutcome {
   const reviewUrl = proposalWebLink(cfg.podUrl, proposalId);
   if (!opts.json) {
-    log.info("  Proposed — waiting for your approval. Nothing is stored until a person approves it.");
+    log.info("  Waiting for your review — nothing is created until a person approves it.");
     log.dim(`    proposal: ${proposalId}`);
     log.dim(`    review: ${reviewUrl}`);
     log.dim(`    or run: synap open proposal ${proposalId}`);
@@ -2155,7 +2347,7 @@ export async function importJobStatus(
 ): Promise<void> {
   try {
     if (!UUID_RE.test(jobId)) {
-      console.error(chalk.red(`'${jobId}' is not a job id — pass the UUID printed when the import was enqueued.`));
+      console.error(chalk.red(`'${jobId}' is not an import id — pass the id \`synap import\` printed in its "Check on it later" line.`));
       process.exit(1);
     }
     const cfg = await resolveHubConfig(opts);
@@ -2196,48 +2388,210 @@ export async function importJobStatus(
       return;
     }
 
-    log.heading(`Corpus import job ${jobId}`);
-    log.info(`  state: ${state}`);
-    if (res.createdOn) log.dim(`  created:   ${res.createdOn}`);
-    if (res.startedOn) log.dim(`  started:   ${res.startedOn}`);
-    if (res.completedOn) log.dim(`  completed: ${res.completedOn}`);
-    if (state === "created") {
+    const runUrl = res.sessionId ? runUrlFor(cfg.podUrl, res.sessionId) : null;
+    const phase = corpusPhase(state) ?? "not known yet";
+    const waitingNow = state === "created" || state === "retry";
+    log.heading(`Import ${jobId}`);
+    // A waiting run says its phase with the pod's reason, below.
+    if (!waitingNow) log.info(`  ${phase}`);
+    if (runUrl) log.info(`  run: ${runUrl}`);
+    if (res.createdOn) log.dim(`  sent:     ${res.createdOn}`);
+    if (res.startedOn) log.dim(`  started:  ${res.startedOn}`);
+    if (res.completedOn) log.dim(`  finished: ${res.completedOn}`);
+    if (waitingNow) {
       // One read: the pod's own wait when it sends it, else the age of the job.
       const waitedSec =
         res.waiting?.sinceSeconds ??
         (res.createdOn ? (Date.now() - Date.parse(res.createdOn)) / 1000 : NaN);
       const { lines } = corpusPollLines(
-        { lastState: "created", waitingReason: null },
+        { lastPhase: null, waitingReason: null },
         res,
         Number.isFinite(waitedSec) ? waitedSec * 1000 : 0
       );
-      for (const line of lines) log.warn(`  ${line}`);
+      for (const line of lines) log.info(`  ${line}`);
+    }
+    if (state === "active" && typeof res.progress?.filesProcessed === "number") {
+      log.info(`  ${res.progress.filesProcessed} of ${res.progress.filesTotal ?? "?"} read so far`);
     }
 
     if (state === "completed") {
-      if (lostFiles) {
-        log.warn("  Finished with FILES MISSING — ONE import.graph proposal is waiting for review.");
-      } else {
-        log.success("  Finished — ONE import.graph proposal is waiting for review.");
-      }
+      if (lostFiles) log.warn("  Some files failed. The rest is waiting for your review.");
+      else log.success("  Waiting for your review.");
       for (const line of corpusOutcomeLines(output)) {
         if (fileOutcome.known && !lostFiles) log.dim(`  ${line}`);
         else log.warn(`  ${line}`);
       }
-      renderNextSteps(FLOW.afterCorpusImport());
+      const reimport = readReimport(output?.reimport);
+      if (reimport) log.info(`  ${reimportLine(reimport)}`);
+      for (const line of corpusNextLines(cfg.podUrl, output?.proposalId ?? null, runUrl)) log.info(`  ${line}`);
       // A run that lost files is not a success on the re-poll path either.
       if (lostFiles) process.exit(1);
       return;
     }
     if (CORPUS_DEAD_STATES.has(state)) {
-      log.error(`  The job ended in state "${state}" — nothing was imported.`);
+      log.error(`  The import failed on your pod: ${corpusFailureReason(state, res.output)}. Nothing was created.`);
       process.exit(1);
     }
-    log.info("  Still running — nothing was lost. Re-run this command later.");
+    log.info("  Still running — nothing was lost. Run this command again later.");
   } catch (e) {
     renderHubError(e);
     process.exit(1);
   }
+}
+
+/** One line per attachment once it ran (attachments run without a table each). */
+export function attachmentLine(o: ItemOutcome): string | null {
+  switch (o.status) {
+    case "stored":
+      return `${o.label}: ${o.entities ?? 0} created`;
+    case "proposed":
+      return `${o.label}: waiting for your review`;
+    case "empty":
+      return `${o.label}: read, nothing to create`;
+    case "dry-run":
+      return `${o.label}: would create ${o.entities ?? 0} (dry run)`;
+    case "degraded":
+      return `${o.label}: failed — ${degradedMessage({ degraded: true, degradedReason: o.degradedReason } as StructureResult)}`;
+    default:
+      // skipped / failed already said their line where they happened.
+      return null;
+  }
+}
+
+// ─── the final summary ──────────────────────────────────────────────────────────
+
+/** Rows of a list (skipped, failed) the summary shows before "+N more". */
+export const SUMMARY_LIST_CAP = 10;
+
+export interface SummaryLine {
+  level: "info" | "warn" | "dim";
+  text: string;
+}
+
+/** A person's name for an outcome: a batch is "the import of N notes", never its machine label. */
+function displayLabel(o: ItemOutcome): string {
+  if (o.batch) {
+    const noun = o.batch.source === "csv" ? "CSV file" : "note";
+    return `the import of ${o.batch.fileCount} ${noun}${o.batch.fileCount !== 1 ? "s" : ""}`;
+  }
+  return o.label;
+}
+
+function cappedList(rows: string[]): string[] {
+  if (rows.length <= SUMMARY_LIST_CAP) return rows;
+  return [
+    ...rows.slice(0, SUMMARY_LIST_CAP),
+    `+${rows.length - SUMMARY_LIST_CAP} more (run with --json for the full list)`,
+  ];
+}
+
+/**
+ * The run's ONE summary: what was brought in, read, waits for your review,
+ * was created, skipped or failed (zero parts left out); the `files:` and
+ * `run:` lines once; a re-import's changes; and a `Next:` with the real id.
+ * Pure, so the tests pin exactly what a person reads.
+ */
+export function importSummaryLines(
+  outcomes: ItemOutcome[],
+  ctx: { podUrl: string; sourceRootId?: string; attachmentsDeclined?: number }
+): SummaryLine[] {
+  const lines: SummaryLine[] = [];
+  const info = (text: string) => lines.push({ level: "info", text });
+  const warn = (text: string) => lines.push({ level: "warn", text });
+  const dim = (text: string) => lines.push({ level: "dim", text });
+
+  if (ctx.sourceRootId) {
+    info(`source id: ${ctx.sourceRootId}`);
+    dim(
+      `A re-run with the same id updates the same entries. If you move or rename the folder, ` +
+        `pass --source-id ${ctx.sourceRootId} to keep them.`
+    );
+  }
+
+  const corpusOutcome = outcomes.find((o) => o.batch?.corpus);
+  const corpus = corpusOutcome?.batch?.corpus;
+  const corpusLost = (corpus?.filesFailed ?? 0) > 0;
+
+  // files: — the background import's file-level truth, once (a failed run
+  // brought nothing in: its reason is in the failed list below).
+  if (corpus && !CORPUS_DEAD_STATES.has(corpus.state)) {
+    const line = corpusFilesLine(corpus.itemCount, corpus.filesProcessed, corpus.filesFailed);
+    if (corpusLost) warn(line);
+    else info(line);
+    if (corpus.state === "completed" && !corpus.outcomeKnown) warn(CORPUS_OUTCOME_UNAVAILABLE);
+    if (corpusLost) {
+      for (const l of corpusOutcomeLines(
+        { filesProcessed: corpus.filesProcessed ?? undefined, filesFailed: corpus.filesFailed ?? 0, findings: corpus.findings },
+        corpus.itemCount
+      ).slice(1)) {
+        warn(l);
+      }
+    }
+  }
+
+  // The status line, in the shared words, zero parts left out. A background
+  // import that lost files still waits for review (its files line says what
+  // failed); a per-file item that could not be read is "failed".
+  const count = (pred: (o: ItemOutcome) => boolean) => outcomes.filter(pred).length;
+  const isFailed = (o: ItemOutcome) =>
+    o.status === "failed" || (o.status === "degraded" && !o.batch?.corpus);
+  const waiting = count((o) => o.status === "proposed" || (o.status === "degraded" && !!o.batch?.corpus));
+  const created = outcomes
+    .filter((o) => o.status === "stored")
+    .reduce((n, o) => n + (o.entities ?? 0), 0);
+  const parts: string[] = [];
+  if (waiting) parts.push(`${waiting} waiting for your review`);
+  if (created) parts.push(`${created} created`);
+  const queued = count((o) => o.status === "queued");
+  if (queued) parts.push(`${queued} still running on your pod`);
+  const previewed = count((o) => o.status === "dry-run");
+  if (previewed) parts.push(`${previewed} previewed (dry run)`);
+  const empty = count((o) => o.status === "empty");
+  if (empty) parts.push(`${empty} read, nothing to create`);
+  const skipped = count((o) => o.status === "skipped");
+  if (skipped) parts.push(`${skipped} skipped`);
+  const failed = outcomes.filter(isFailed);
+  if (failed.length) parts.push(`${failed.length} failed`);
+  if (parts.length) info(parts.join(" · "));
+
+  for (const o of outcomes) {
+    if (o.reimport) info(reimportLine(o.reimport));
+  }
+  if (ctx.attachmentsDeclined) {
+    const n = ctx.attachmentsDeclined;
+    dim(`${n} attachment${n !== 1 ? "s" : ""} not imported (you said no; --yes imports them)`);
+  }
+
+  const skippedRows = outcomes
+    .filter((o) => o.status === "skipped" && o.skipReason)
+    .map((o) => `– ${displayLabel(o)}: skipped — ${o.skipReason}`);
+  for (const row of cappedList(skippedRows)) dim(row);
+  const failedRows = failed.map(
+    (o) =>
+      `✗ ${displayLabel(o)}: ${
+        o.error ??
+        (o.degradedReason
+          ? degradedMessage({ degraded: true, degradedReason: o.degradedReason } as StructureResult)
+          : "unknown error")
+      }`
+  );
+  for (const row of cappedList(failedRows)) dim(row);
+
+  // run: — once. The background run's page, else the import session of a
+  // synchronous batch.
+  const batchSession = outcomes.find((o) => o.batch?.analyze?.sessionId)?.batch?.analyze?.sessionId;
+  const runUrl =
+    corpus?.runUrl ?? (typeof batchSession === "string" ? runUrlFor(ctx.podUrl, batchSession) : null);
+  if (runUrl) info(`run: ${runUrl}`);
+
+  if (corpus && corpus.jobId) {
+    if (corpus.timedOut) {
+      for (const l of corpusTimeoutLines(corpus.jobId, corpus.waitedMs)) info(l);
+    } else if (corpus.state === "completed") {
+      for (const l of corpusNextLines(ctx.podUrl, corpus.proposalId ?? null, runUrl)) info(l);
+    }
+  }
+  return lines;
 }
 
 // ─── command entrypoint ─────────────────────────────────────────────────────────
@@ -2287,7 +2641,11 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
 
     let sourceRootId: string | undefined;
     try {
-      sourceRootId = resolveSourceRootId(inputs, opts.sourceId);
+      sourceRootId = resolveSourceRootId(inputs, opts.sourceId, (message) => {
+        // A folder that exists but cannot be read is said, never swallowed.
+        if (!opts.json) log.warn(message);
+        else console.error(message);
+      });
     } catch (e) {
       console.error(chalk.red((e as Error).message));
       process.exit(1);
@@ -2312,8 +2670,8 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
 
     if (dirTruncated && !opts.json) {
       log.warn(
-        `A directory exceeded ${DIR_FILE_CAP} files — only the first ${DIR_FILE_CAP} were taken ` +
-          `(sync /import/analyze max). Narrow the path, split the import, or use a smaller folder.`
+        `A folder holds more than ${DIR_FILE_CAP} files — only the first ${DIR_FILE_CAP} were taken. ` +
+          `Import it in parts (one sub-folder per run).`
       );
     }
 
@@ -2322,7 +2680,7 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
       if (opts.json) {
         console.log(JSON.stringify({ imported: skipped, failures, truncated }, null, 2));
       } else {
-        log.warn("No importable items found.");
+        log.warn("Nothing to import here.");
         for (const f of failures) log.dim(`  ✗ ${f.label}: ${f.error}`);
         for (const s of notSent) log.dim(`  – ${s.label}: skipped — ${s.reason}`);
       }
@@ -2350,7 +2708,7 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
     }
     if (opts.keepRaw && !opts.json && captureItems.length > 1) {
       log.dim(
-        `--keep-raw: importing ${captureItems.length} items one by one (the batch door cannot keep originals).`
+        `--keep-raw: importing ${captureItems.length} items one by one (originals are kept one file at a time).`
       );
     }
 
@@ -2360,8 +2718,8 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
       truncated = true;
       if (!opts.json) {
         log.warn(
-          `Batch has ${batchFileItems.length} text files — truncating to ${GLOBAL_BATCH_CAP} ` +
-            `(sync /import/analyze max). Split the import or narrow the paths.`
+          `${batchFileItems.length} notes found — only the first ${GLOBAL_BATCH_CAP} are taken. ` +
+            `Import them in parts or narrow the paths.`
         );
       }
       batchFileItems.length = GLOBAL_BATCH_CAP;
@@ -2373,36 +2731,119 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
     );
     captureItems.push(...grouped.single);
 
+    // Attachments: binaries (images, PDFs, audio…) next to notes, or several
+    // of them. Asked about ONCE, then run without a prompt each. A lone binary
+    // keeps its own preview and prompt.
+    const binaryCapture = captureItems.filter(
+      (i): i is ImportItem & { kind: "file" } => i.kind === "file" && i.file.encoding === "base64"
+    );
+    const attachmentCount = binaryCapture.length + storeFirstItems.length;
+    const attachmentMode =
+      attachmentCount > 0 && (batchGroups.length > 0 || attachmentCount > 1);
+    const otherCapture = attachmentMode
+      ? captureItems.filter((i) => !(i.kind === "file" && i.file.encoding === "base64"))
+      : captureItems;
+
     if (!opts.json) {
       const parts: string[] = [];
       for (const group of batchGroups) {
-        parts.push(
-          `${group.length} ${sourceForBatchItems(group) === "csv" ? "CSV" : "text"} file${group.length !== 1 ? "s" : ""} (batch import)`
-        );
+        const csv = sourceForBatchItems(group) === "csv";
+        parts.push(`${group.length} ${csv ? "CSV file" : "note"}${group.length !== 1 ? "s" : ""}`);
       }
-      if (captureItems.length > 0) {
-        parts.push(
-          `${captureItems.length} item${captureItems.length !== 1 ? "s" : ""} (capture pipeline)`
-        );
+      if (attachmentMode) {
+        parts.push(`${attachmentCount} attachment${attachmentCount !== 1 ? "s" : ""}`);
       }
-      if (storeFirstItems.length > 0) {
-        parts.push(
-          `${storeFirstItems.length} large file${storeFirstItems.length !== 1 ? "s" : ""} (stored whole)`
-        );
-      }
-      log.info(
-        `Importing ${parts.join(" + ") || `${items.length} item${items.length !== 1 ? "s" : ""}`}` +
-          `${opts.dryRun ? " (dry run)" : ""}…`
-      );
+      const others = otherCapture.length + (attachmentMode ? 0 : storeFirstItems.length);
+      if (others > 0) parts.push(`${others} other item${others !== 1 ? "s" : ""}`);
+      log.info(`Importing ${parts.join(" + ")}${opts.dryRun ? " (dry run)" : ""}.`);
     }
+
+    // One shared readline for all interactive confirmations (human, non-json).
+    const interactive = !opts.json && !opts.dryRun && !opts.yes;
+    const rl = interactive ? readline.createInterface({ input, output }) : undefined;
 
     // Only the batch doors (analyze / enqueue-corpus) carry the id.
     const sentSourceRootId = batchGroups.length > 0 ? sourceRootId : undefined;
     const outcomes: ItemOutcome[] = [];
-    // One shared readline for all interactive confirmations (human, non-json).
-    const interactive = !opts.json && !opts.dryRun && !opts.yes;
-    const rl = interactive ? readline.createInterface({ input, output }) : undefined;
+    let attachmentsDeclined = 0;
     try {
+      // The attachments question, ONCE and before anything is sent: the
+      // person can then leave while the notes import. Default no when nobody
+      // can answer; --yes is yes; a dry run previews them.
+      let attachmentsYes = Boolean(opts.yes) || Boolean(opts.dryRun);
+      if (attachmentMode && !attachmentsYes && rl) {
+        const also = batchGroups.length > 0 ? "Also import" : "Import";
+        const answer = await rl.question(
+          chalk.bold(`${also} ${attachmentCount} attachment${attachmentCount !== 1 ? "s" : ""} (images, PDFs)? [y/N] `)
+        );
+        attachmentsYes = answer.trim().toLowerCase() === "y";
+      }
+
+      // Per-item capture (a lone file, URLs, kept-raw text): its own preview + prompt.
+      const captureOne = async (item: CaptureItem, attachment: boolean): Promise<ItemOutcome> => {
+        try {
+          return await processItem(
+            item,
+            opts,
+            cfg,
+            userId,
+            // A file's --home-map space is its pin, else --workspace.
+            (item.kind === "file" ? homeForPath(item.path, homeMap)?.workspaceId : undefined) ??
+              wsOverride,
+            projOverride,
+            sessionId,
+            rl,
+            attachment
+          );
+        } catch (e) {
+          // Never abort the whole run on one bad item — collect + continue.
+          if (e instanceof BodyTooLargeError) {
+            // Refused BEFORE sending: skipped, with the reason.
+            if (!opts.json) log.warn(`  ${item.label}: skipped — ${e.message}`);
+            return { label: item.label, status: "skipped", skipReason: e.message };
+          }
+          const error = payloadTooLargeMessage(e, "this item") ?? (e as Error).message;
+          if (!opts.json) log.error(`  ${item.label}: ${error}`);
+          return { label: item.label, status: "failed", error };
+        }
+      };
+
+      for (const item of otherCapture) outcomes.push(await captureOne(item, false));
+
+      if (attachmentMode && !attachmentsYes) {
+        attachmentsDeclined = attachmentCount;
+        for (const it of [...binaryCapture, ...storeFirstItems]) {
+          outcomes.push({ label: it.label, status: "skipped", workspaceId: wsOverride ?? null });
+        }
+      } else if (attachmentMode) {
+        if (!opts.json && binaryCapture.length > 0) {
+          log.heading(`▸ ${binaryCapture.length} attachment${binaryCapture.length !== 1 ? "s" : ""}`);
+        }
+        for (const [i, item] of binaryCapture.entries()) {
+          const o = await captureOne(item, true);
+          outcomes.push(o);
+          if (!opts.json) {
+            const line = attachmentLine(o);
+            if (line) log.info(`  ${i + 1}/${binaryCapture.length} ${line}`);
+          }
+        }
+      }
+
+      if (storeFirstItems.length > 0 && !(attachmentMode && !attachmentsYes)) {
+        try {
+          outcomes.push(
+            ...(await processStoreFirstFiles(storeFirstItems, opts, cfg, wsOverride, rl, attachmentMode))
+          );
+        } catch (e) {
+          const error = (e as Error).message;
+          if (!opts.json) log.error(`  large files: ${error}`);
+          for (const it of storeFirstItems) outcomes.push({ label: it.label, status: "failed", error });
+        }
+      }
+
+      // The notes last: the background import is the one that tells the
+      // person they may close the terminal, so nothing may be left to send
+      // from here after it.
       for (const batchCandidates of batchGroups) {
         try {
           outcomes.push(
@@ -2425,55 +2866,15 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
           const homeless = needsAHomeLines(e);
           if (!opts.json) {
             if (homeless) {
-              log.error(`  batch import: ${homeless[0]}`);
+              log.error(`  ${homeless[0]}`);
               for (const line of homeless.slice(1)) log.dim(`  ${line}`);
-            } else log.error(`  batch import: ${error}`);
+            } else log.error(`  ${error}`);
           }
           outcomes.push({
             label: `batch (${batchCandidates.length} files)`,
             status: "failed",
             error,
           });
-        }
-      }
-
-      for (const item of captureItems) {
-        try {
-          outcomes.push(
-            await processItem(
-              item,
-              opts,
-              cfg,
-              userId,
-              // A file's --home-map space is its pin, else --workspace.
-              (item.kind === "file" ? homeForPath(item.path, homeMap)?.workspaceId : undefined) ??
-                wsOverride,
-              projOverride,
-              sessionId,
-              rl
-            )
-          );
-        } catch (e) {
-          // Never abort the whole run on one bad item — collect + continue.
-          if (e instanceof BodyTooLargeError) {
-            // Refused BEFORE sending: skipped, with the reason.
-            if (!opts.json) log.warn(`  ${item.label}: skipped — ${e.message}`);
-            outcomes.push({ label: item.label, status: "skipped", skipReason: e.message });
-            continue;
-          }
-          const error = payloadTooLargeMessage(e, "this item") ?? (e as Error).message;
-          if (!opts.json) log.error(`  ${item.label}: ${error}`);
-          outcomes.push({ label: item.label, status: "failed", error });
-        }
-      }
-
-      if (storeFirstItems.length > 0) {
-        try {
-          outcomes.push(...(await processStoreFirstFiles(storeFirstItems, opts, cfg, wsOverride, rl)));
-        } catch (e) {
-          const error = (e as Error).message;
-          if (!opts.json) log.error(`  large files: ${error}`);
-          for (const it of storeFirstItems) outcomes.push({ label: it.label, status: "failed", error });
         }
       }
     } finally {
@@ -2514,61 +2915,16 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
         )
       );
     } else {
-      const stored = outcomes.filter((o) => o.status === "stored");
-      const totalEntities = stored.reduce((n, o) => n + (o.entities ?? 0), 0);
-      const failed = outcomes.filter((o) => o.status === "failed");
       log.blank();
       log.heading("Import summary");
-      if (sentSourceRootId) {
-        log.info(`  source id: ${sentSourceRootId}`);
-        log.dim(
-          "  A re-run with the same id updates the same entities. If you move or rename the folder, pass --source-id " +
-            sentSourceRootId +
-            " to keep them."
-        );
-      }
-      const proposed = outcomes.filter((o) => o.status === "proposed").length;
-      const degraded = outcomes.filter((o) => o.status === "degraded").length;
-      const queued = outcomes.filter((o) => o.status === "queued").length;
-
-      // Background corpus path: ONE outcome represents ONE JOB covering N files.
-      // So this line's counters are denominated in JOBS, and the file-level truth
-      // is a separate line below.
-      const corpusMeta = outcomes.find((o) => o.batch?.corpus)?.batch?.corpus;
-      const corpusLost = (corpusMeta?.filesFailed ?? 0) > 0;
-      // A lone corpus outcome is a job; mixed with per-file outcomes, each is an item.
-      const noun = corpusMeta && outcomes.length === 1 ? "job" : "item";
-      log.info(
-        `${outcomes.length} ${noun}${outcomes.length !== 1 ? "s" : ""} · ` +
-          `${stored.length} stored (${totalEntities} entit${totalEntities !== 1 ? "ies" : "y"}) · ` +
-          (proposed ? `${proposed} proposed · ` : "") +
-          (queued ? `${queued} still running · ` : "") +
-          `${outcomes.filter((o) => o.status === "dry-run").length} dry-run · ` +
-          `${outcomes.filter((o) => o.status === "skipped").length} skipped · ` +
-          `${outcomes.filter((o) => o.status === "empty").length} empty · ` +
-          (degraded ? `${degraded} degraded · ` : "") +
-          // A corpus run that LOST files expresses that loss one line below, in
-          // files. Printing "0 failed" here too — same word, different
-          // denominator, three lines apart — restates the exact sentence this
-          // whole wave existed to delete. Job-level failure is already carried
-          // by `degraded`, so the counter is dropped rather than qualified.
-          (corpusLost ? "" : `${failed.length} failed`)
-      );
-      for (const f of failed) log.dim(`  ✗ ${f.label}: ${f.error ?? "unknown error"}`);
-      // Every file that was not sent, with why (a declined prompt has no reason).
-      for (const o of outcomes) {
-        if (o.status === "skipped" && o.skipReason) log.dim(`  – ${o.label}: skipped — ${o.skipReason}`);
-      }
-      if (corpusMeta?.runUrl) log.info(`  run: ${corpusMeta.runUrl}`);
-
-      if (corpusMeta && !corpusMeta.timedOut) {
-        if (corpusMeta.outcomeKnown) {
-          const line = `files: ${corpusMeta.filesProcessed ?? "?"} of ${corpusMeta.itemCount} structured · ${corpusMeta.filesFailed ?? 0} failed`;
-          if (corpusLost) log.warn(`  ${line}`);
-          else log.info(`  ${line}`);
-        } else if (corpusMeta.state === "completed") {
-          log.warn(`  ${CORPUS_OUTCOME_UNAVAILABLE}`);
-        }
+      for (const line of importSummaryLines(outcomes, {
+        podUrl: cfg.podUrl,
+        sourceRootId: sentSourceRootId,
+        attachmentsDeclined,
+      })) {
+        if (line.level === "warn") log.warn(`  ${line.text}`);
+        else if (line.level === "dim") log.dim(line.text);
+        else log.info(`  ${line.text}`);
       }
     }
 

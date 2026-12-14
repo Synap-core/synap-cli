@@ -1824,7 +1824,7 @@
           {
             "flags": "--home-map <pairs>",
             "long": "--home-map",
-            "description": "Multi-home map: pathSubstring=workspaceNameOrId pairs (e.g. \"Projects=Builder,Posts=Content OS\"). Each matching batch file is sent with that space as its own workspace (checked against your key's grant). No product defaults.",
+            "description": "Multi-home map: folder=workspaceNameOrId pairs (e.g. \"Projects=Builder,Posts=Content OS\"). A file under that folder (whole folder names, case-insensitive; \"5. Projects\" matches \"Projects\", \"Reposts\" does not match \"Posts\") is sent with that space as its own workspace (checked against your key's grant). No product defaults.",
             "takesValue": "required"
           },
           {
@@ -1842,7 +1842,7 @@
           {
             "flags": "--yes",
             "long": "--yes",
-            "description": "Skip confirmation / auto-confirm store-first",
+            "description": "Skip confirmation (also imports a folder's attachments without asking)",
             "takesValue": "none"
           },
           {
