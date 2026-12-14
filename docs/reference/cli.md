@@ -1061,6 +1061,7 @@ Import files, folders, or URLs into the pod (AI capture pipeline, or Superwhispe
 | `--limit <n>` | Max Superwhisper units to process |  |
 | `--concurrency <n>` | Parallel unit uploads (1–4) |  |
 | `--no-resume` | Ignore local import ledger (re-import all) |  |
+| `--no-ai` | Read each file as one note, nothing drawn out of it (default: the AI structures the notes into records, documents and links) |  |
 | `--job-status <jobId>` | Re-poll a background import started by an earlier run (no waiting); with --source superwhisper, a bulk store-first job |  |
 
 ## `synap upload`
