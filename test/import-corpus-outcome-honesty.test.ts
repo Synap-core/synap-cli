@@ -94,8 +94,8 @@ describe("exit code — the run that lost files must exit non-zero", () => {
 describe("corpusOutcomeLines — the human/report surface", () => {
   it("states processed and failed counts", () => {
     const lines = corpusOutcomeLines(LOSSY, 3);
-    expect(lines[0]).toBe("files: 1 of 3 structured · 2 failed");
-    expect(lines.join("\n")).toContain("produced NOTHING");
+    expect(lines[0]).toBe("files: 3 brought in · 1 read · 2 failed");
+    expect(lines.join("\n")).toContain("nothing was made from them");
     // The proposal's own finding names the cause — surface it, don't restate it.
     expect(lines.join("\n")).toContain(
       "2 file(s) failed deep structure (timeouts/empty)"
@@ -105,7 +105,7 @@ describe("corpusOutcomeLines — the human/report surface", () => {
   it("degrades honestly when the pod reported no outcome", () => {
     expect(corpusOutcomeLines(null)).toEqual([CORPUS_OUTCOME_UNAVAILABLE]);
     expect(CORPUS_OUTCOME_UNAVAILABLE).toContain(
-      "file-level outcome unavailable from this pod"
+      "did not say how many files it read or how many failed"
     );
     // It must not read as a pass.
     expect(CORPUS_OUTCOME_UNAVAILABLE).toContain("NOT a confirmation");
@@ -113,6 +113,7 @@ describe("corpusOutcomeLines — the human/report surface", () => {
 
   it("says nothing alarming on a clean run", () => {
     const lines = corpusOutcomeLines(CLEAN, 3);
-    expect(lines).toEqual(["files: 3 of 3 structured · 0 failed"]);
+    // Zero parts are left out: no "0 failed".
+    expect(lines).toEqual(["files: 3 brought in · 3 read"]);
   });
 });

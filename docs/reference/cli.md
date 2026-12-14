@@ -1040,10 +1040,10 @@ Import files, folders, or URLs into the pod (AI capture pipeline, or Superwhispe
 |---|---|---|
 | `--workspace <id\|name>` | Import into this space (a folder or batch import never falls back to the saved default space; a single file or URL still does) |  |
 | `--project <id\|name>` | Override AI project routing |  |
-| `--home-map <pairs>` | Multi-home map: pathSubstring=workspaceNameOrId pairs (e.g. "Projects=Builder,Posts=Content OS"). Each matching batch file is sent with that space as its own workspace (checked against your key's grant). No product defaults. |  |
+| `--home-map <pairs>` | Multi-home map: folder=workspaceNameOrId pairs (e.g. "Projects=Builder,Posts=Content OS"). A file under that folder (whole folder names, case-insensitive; "5. Projects" matches "Projects", "Reposts" does not match "Posts") is sent with that space as its own workspace (checked against your key's grant). No product defaults. |  |
 | `--source-id <id>` | Stable identity of the imported folder (1-200 of A-Za-z0-9._:-). Default: derived from the folder's absolute path, so re-importing the same folder updates the same entities. Pass the same id if you move or rename the folder. |  |
 | `--dry-run` | Preview only — do not write |  |
-| `--yes` | Skip confirmation / auto-confirm store-first |  |
+| `--yes` | Skip confirmation (also imports a folder's attachments without asking) |  |
 | `--session` | Link created entities to the active session |  |
 | `--json` | Output as JSON |  |
 | `--pod-url <url>` | Pod URL override |  |

@@ -41,12 +41,26 @@ describe("homeForPath", () => {
     expect(homeForPath("misc/note.md", map)).toBeUndefined();
   });
 
-  it("uses first matching pair", () => {
+  it("uses the first pair whose whole folder matches", () => {
     const overlapping = [
       { pathSubstring: "Project", workspaceId: "ws-short", workspaceName: "Short" },
       { pathSubstring: "Projects", workspaceId: "ws-builder", workspaceName: "Builder" },
+      { pathSubstring: "Projects", workspaceId: "ws-later", workspaceName: "Later" },
     ];
-    // "Projects" contains "Project" — first match wins.
-    expect(homeForPath("Projects/x.md", overlapping)?.workspaceId).toBe("ws-short");
+    // "Project" is not the folder "Projects": whole segments only.
+    expect(homeForPath("Projects/x.md", overlapping)?.workspaceId).toBe("ws-builder");
+  });
+
+  it("never matches inside a folder name", () => {
+    expect(homeForPath("Reposts/x.md", map)).toBeUndefined();
+    expect(homeForPath("blog/Posts-old/x.md", map)).toBeUndefined();
+    expect(homeForPath("blog/posts/x.md", map)?.workspaceId).toBe("ws-content");
+  });
+
+  it("a key of several folders matches them in order", () => {
+    const m = [{ pathSubstring: "Areas/Health", workspaceId: "ws-h", workspaceName: "Health" }];
+    expect(homeForPath("2. Areas/Health/run.md", m)?.workspaceId).toBe("ws-h");
+    expect(homeForPath("Health/Areas/run.md", m)).toBeUndefined();
+    expect(homeForPath("Areas/Healthy/run.md", m)).toBeUndefined();
   });
 });
