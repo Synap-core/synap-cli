@@ -110,5 +110,6 @@ runs it. Do not bump the version in a pull request.
 
 ## License
 
-By contributing, you agree that your contribution is licensed under the MIT
-license, as the package is (`license` in `package.json`).
+By contributing, you agree that your contribution is licensed under the
+Functional Source License (FSL-1.1-ALv2), as the package is (`license` in
+`package.json`, text in [LICENSE](LICENSE)).
