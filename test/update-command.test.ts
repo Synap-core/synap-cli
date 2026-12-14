@@ -20,7 +20,7 @@ const CLI = path.join(ROOT, "src/index.ts");
 const GLOBAL_SYNAP = "/usr/local/lib/node_modules/@synap-core/cli/dist/index.js";
 
 const WORKER = "live.synap.worker-reviewer";
-/** npm's latest in these tests; the synap updated has no readable version (its path is not there), so latest is installed. */
+/** npm's latest in these tests; the synap updated is this one (its path is not there), so its own version, older, is the version here. */
 const LATEST = "1.14.0";
 const CLI_LATEST = `${CLI_PACKAGE}@${LATEST}`;
 
@@ -57,6 +57,8 @@ function update(
     service,
     npm: async (args) => (order.push(`npm ${args.join(" ")}`), over.npmExit === undefined ? 0 : over.npmExit),
     distTags: async () => ({ latest: LATEST }),
+    // This synap is the one updated (no install says its version here): its own, older version.
+    ownVersion: "1.0.0",
     refreshWaker: async (args) => (order.push(`new synap: ${args.join(" ")}`), over.refreshExit === undefined ? 0 : over.refreshExit),
     ...(over.run ? { run: over.run } : {}),
     say: (l) => said.push(l),

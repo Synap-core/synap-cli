@@ -212,7 +212,8 @@ describe("an update never stops work running on this computer", () => {
     const ctx = liveCliUpdate(() => {}, {
       liveRuns: () => ({ runs: live-- > 0 ? ["a/s1"] : [], unreadable: [] }),
       sleep: async (ms) => void slept.push(ms),
-      update: async () => (order.push("update"), 0),
+      // The update plans to install, then waits in `beforeInstall`.
+      update: async (_i, _w, _c, before) => ((await before?.()) ? (order.push("update"), 0) : 1),
     });
     expect(await ctx.update(async () => {})).toEqual({ code: 0, warnings: [] });
     expect(slept).toHaveLength(2);
@@ -226,7 +227,7 @@ describe("an update never stops work running on this computer", () => {
     const ctx = liveCliUpdate(() => {}, {
       liveRuns: () => (looks++, { runs: ["a/s1"], unreadable: [] }),
       sleep: async () => void (looks === 2 && stop.abort("stopped")),
-      update: async () => ((updated = true), 0),
+      update: async (_i, _w, _c, before) => ((await before?.()) ? ((updated = true), 0) : 1),
     });
     const r = await ctx.update(async () => {}, { signal: stop.signal });
     expect(r.code).toBe(1);
@@ -235,7 +236,11 @@ describe("an update never stops work running on this computer", () => {
   });
 
   it("an agent state that cannot be read is named in what the job reports", async () => {
-    const ctx = liveCliUpdate(() => {}, { liveRuns: () => ({ runs: [], unreadable: ["b"] }), sleep: async () => {}, update: async () => 0 });
+    const ctx = liveCliUpdate(() => {}, {
+      liveRuns: () => ({ runs: [], unreadable: ["b"] }),
+      sleep: async () => {},
+      update: async (_i, _w, _c, before) => ((await before?.()) ? 0 : 1),
+    });
     const r = await ctx.update(async () => {});
     expect(r.code).toBe(1);
     expect(r.warnings.join(" ")).toMatch(/Not updated: the state of agent b cannot be read/);
@@ -247,7 +252,7 @@ describe("an update never stops work running on this computer", () => {
     const ctx = liveCliUpdate(() => {}, {
       liveRuns: () => ({ runs: ["a/s1"], unreadable: [] }),
       sleep: async (ms) => void (waited += ms),
-      update: async () => ((updated = true), 0),
+      update: async (_i, _w, _c, before) => ((await before?.()) ? ((updated = true), 0) : 1),
     });
     const r = await ctx.update(async () => {});
     expect(r.code).toBe(1);
@@ -272,6 +277,7 @@ describe("runUpdateLocked: one update at a time in a process", () => {
         return 0;
       },
       distTags: async () => ({ latest: "1.14.0" }),
+      ownVersion: "1.13.1",
       refreshWaker: async () => 0,
       say: () => {},
       warn: () => {},
@@ -324,6 +330,7 @@ describe("runUpdate tells who waits on it once npm installed, BEFORE the waker r
       service: m.service,
       npm: async () => 1,
       distTags: async () => ({ latest: "1.14.0" }),
+      ownVersion: "1.13.1",
       refreshWaker: async () => 0,
       onInstalled: async () => void (called = true),
       say: () => {},

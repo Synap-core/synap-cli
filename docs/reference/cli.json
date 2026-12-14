@@ -871,7 +871,7 @@
           {
             "flags": "--channel <channel>",
             "long": "--channel",
-            "description": "Install npm's latest (stable) or next (prerelease) version of synap, not the newest of the two",
+            "description": "Install npm's latest (stable) or next (prerelease) version of synap. Default: latest, or the newer of latest and next when this synap is a prerelease",
             "takesValue": "required"
           },
           {

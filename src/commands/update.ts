@@ -31,6 +31,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { log, banner } from "../utils/logger.js";
 import { writeSecretFile } from "../lib/atomic-file.js";
+import { cliBuild } from "../lib/cli-build.js";
 import { compareVersions, isPrerelease } from "../lib/cli-version.js";
 import type { RunCommand } from "./waker.js";
 import type { ServiceDeps } from "./worker-service.js";
@@ -54,8 +55,9 @@ export type UpdatePlan =
  * Which version `synap update` installs, and the one line that says why.
  * `current`: the version of the synap it updates (null: it cannot be read).
  * Without a channel: the higher of `latest` and, when `current` is a
- * prerelease (the `next` channel), `next`; never older than `current`. With a
- * channel: that channel's version, older than `current` only with
+ * prerelease (the `next` channel), `next`; never older than `current`, so an
+ * unreadable `current` installs nothing (`@latest` could be the downgrade).
+ * With a channel: that channel's version, older than `current` only with
  * `allowDowngrade`.
  */
 export function planUpdate(o: { current: string | null; tags: DistTags; channel?: UpdateChannel; allowDowngrade?: boolean }): UpdatePlan {
@@ -79,7 +81,8 @@ export function planUpdate(o: { current: string | null; tags: DistTags; channel?
     return { action: "install", version: want, line: `Installing the ${o.channel} version, ${want}${current ? ` (this computer has ${current})` : ""}.` };
   }
   if (!latest) return { action: "refuse", line: "Nothing was updated: npm names no latest version of synap." };
-  if (!current) return { action: "install", version: latest, line: `The version on this computer cannot be read: installing the latest version, ${latest}.` };
+  // Unreadable: whether latest is older cannot be told, so nothing is installed without a channel the person picks.
+  if (!current) return { action: "refuse", line: "Nothing was updated: cannot tell which version is here: run `synap update --channel latest`." };
   // A computer on next stays on next until latest passes it.
   const onNext = isPrerelease(current);
   const pick = onNext && next && (compareVersions(next, latest) ?? -1) > 0 ? next : latest;
@@ -118,6 +121,17 @@ export interface UpdateDeps {
   installedVersion?: (prefix?: string | null) => Promise<string | null>;
   /** npm's dist-tags of synap, read with the npm (and `prefix`) the update uses; throws when they cannot be read. */
   distTags: (prefix?: string | null) => Promise<DistTags>;
+  /**
+   * This process's own package version (null: it cannot be read): the version
+   * here when the synap updated is this one and its install does not say it.
+   */
+  ownVersion?: string | null;
+  /**
+   * Called once the plan is to install, before npm runs; false: nothing is
+   * installed (exit 1, the hook said why). The `cli_update` job waits here for
+   * the work running on this computer, so nothing newer answers at once.
+   */
+  beforeInstall?: (plan: { version: string; line: string }) => Promise<boolean>;
   /** `--channel`: install this channel's version (default: the newest, see {@link planUpdate}). */
   channel?: UpdateChannel;
   /** `--allow-downgrade`, with `channel`: that channel's version even when it is older. */
@@ -161,7 +175,9 @@ export async function runUpdate(d: UpdateDeps): Promise<number> {
     warn(`This synap, ${installName(self)}, is another install than the one the waker's service runs; it is not updated. Keep the one the waker's service runs and remove this one: ${removeInstallCommand(self)}`);
   }
   // Never an older synap than the one updated (finding b26a6b7a): its version against npm's dist-tags.
-  const current = target?.version ?? (d.installedVersion ? await d.installedVersion(prefix) : null);
+  // The synap updated is this one: this process's own version when its install does not say it; another one's is never guessed.
+  const targetIsSelf = !ofService || (self !== null && sameInstall(self, ofService));
+  const current = target?.version ?? (targetIsSelf ? (d.ownVersion ?? null) : null) ?? (d.installedVersion ? await d.installedVersion(prefix) : null);
   let tags: DistTags;
   try {
     tags = await d.distTags(prefix);
@@ -179,6 +195,7 @@ export async function runUpdate(d: UpdateDeps): Promise<number> {
     if (d.onCurrent) await d.onCurrent(current, plan.line);
     return 0;
   }
+  if (d.beforeInstall && !(await d.beforeInstall({ version: plan.version, line: plan.line }))) return 1;
   const args = ["install", "-g", ...(prefix ? ["--prefix", prefix] : []), `${CLI_PACKAGE}@${plan.version}`];
   say(ofService ? `Updating the synap the waker's service runs, ${installName(ofService)}: npm ${args.join(" ")}` : `Installing it: npm ${args.join(" ")}`);
   const code = await d.npm(args);
@@ -189,6 +206,7 @@ export async function runUpdate(d: UpdateDeps): Promise<number> {
   // What npm actually installed, read back; the version asked for when it cannot be read.
   const installed = (d.installedVersion ? await d.installedVersion(prefix) : null) ?? plan.version;
   say(`Installed synap ${installed}.`);
+  if (compareVersions(installed, plan.version) !== 0) warn(`npm installed synap ${installed}, not ${plan.version} as asked.`);
   if (d.onInstalled) await d.onInstalled(installed);
 
   if (wakerServiceFile(d.service.home, d.service.platform)) {
@@ -282,6 +300,8 @@ export async function liveUpdateDeps(): Promise<UpdateDeps> {
     service: ws.liveDeps(),
     npm: (args) => run("npm", args),
     distTags: npmDistTags,
+    // "unknown" (no package.json beside the build) is no version.
+    ownVersion: ((v) => (compareVersions(v, v) === null ? null : v))(cliBuild().version),
     // The synap npm just installed: `<npm prefix -g>/bin/synap` (Mac, Linux), never this process's own path.
     refreshWaker: async (args, under) => {
       const prefix = under ?? (await npmGlobalPrefix());

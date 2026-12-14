@@ -589,7 +589,7 @@ Install the newest synap (npm install -g) and restart this computer's waker on i
 
 | Option | Description | Default |
 |---|---|---|
-| `--channel <channel>` | Install npm's latest (stable) or next (prerelease) version of synap, not the newest of the two |  |
+| `--channel <channel>` | Install npm's latest (stable) or next (prerelease) version of synap. Default: latest, or the newer of latest and next when this synap is a prerelease |  |
 | `--allow-downgrade` | With --channel: install that version even when it is older than the one installed |  |
 
 ## `synap switch`

@@ -834,11 +834,15 @@ export function liveCliUpdate(
     /** The runs working on this computer now (`liveRunsHere` over the saved agents). */
     liveRuns?: () => { runs: string[]; unreadable: string[] };
     sleep?: (ms: number) => Promise<void>;
-    /** The update itself (default: `runUpdateLocked` on the live doors). */
+    /**
+     * The update itself (default: `runUpdateLocked` on the live doors). It plans first and calls
+     * `beforeInstall` only when the plan is to install: the wait for running work happens there.
+     */
     update?: (
       onInstalled: (version: string | null) => Promise<void>,
       warn: (line: string) => void,
-      onCurrent?: (version: string | null, line: string) => Promise<void>
+      onCurrent?: (version: string | null, line: string) => Promise<void>,
+      beforeInstall?: () => Promise<boolean>
     ) => Promise<number>;
   } = {}
 ): import("../lib/host/cli-update.js").CliUpdateContext {
@@ -849,8 +853,9 @@ export function liveCliUpdate(
         warnings.push(l);
         say(l);
       };
-      // The restart stops every run on this computer: the update waits for them to end (lead decision, plan d8d386c6 §2),
-      // looking every 30 s (and whether it was asked to stop), at most 30 min.
+      // The restart stops every run on this computer: once the plan is to install, the update waits for them to end
+      // (lead decision, plan d8d386c6 §2), looking every 30 s (and whether it was asked to stop), at most 30 min.
+      // Nothing newer: answered at once, however busy the computer is.
       const liveRuns = o.liveRuns ?? liveRunsOnThisComputer;
       // A stop ends the wait at once, not at the next look.
       const sleep =
@@ -860,29 +865,43 @@ export function liveCliUpdate(
             const t = setTimeout(r, ms);
             run.signal?.addEventListener("abort", () => (clearTimeout(t), r()), { once: true });
           }));
-      for (let waited = 0; ; waited += UPDATE_WAIT_POLL_MS) {
-        if (run.signal?.aborted) return { code: 1, warnings };
-        const live = liveRuns();
-        const why = liveRunsLine(live);
-        if (!why) break;
-        if (waited >= UPDATE_WAIT_MAX_MS) {
-          warn(
-            live.runs.length
-              ? "Not updated: work was still running on this computer after 30 minutes. Try again once it has finished."
-              : `Not updated: ${why}.`
-          );
-          return { code: 1, warnings };
+      const waitForRuns = async (): Promise<boolean> => {
+        for (let waited = 0; ; waited += UPDATE_WAIT_POLL_MS) {
+          if (run.signal?.aborted) return false;
+          const live = liveRuns();
+          const why = liveRunsLine(live);
+          if (!why) return true;
+          if (waited >= UPDATE_WAIT_MAX_MS) {
+            warn(
+              live.runs.length
+                ? "Not updated: work was still running on this computer after 30 minutes. Try again once it has finished."
+                : `Not updated: ${why}.`
+            );
+            return false;
+          }
+          if (waited === 0) say(`waiting before updating: ${why}`);
+          await sleep(UPDATE_WAIT_POLL_MS);
         }
-        if (waited === 0) say(`waiting before updating: ${why}`);
-        await sleep(UPDATE_WAIT_POLL_MS);
-      }
+      };
       const update =
         o.update ??
-        (async (installed: (version: string | null) => Promise<void>, w: (line: string) => void, current?: (version: string | null, line: string) => Promise<void>) => {
+        (async (
+          installed: (version: string | null) => Promise<void>,
+          w: (line: string) => void,
+          current?: (version: string | null, line: string) => Promise<void>,
+          before?: () => Promise<boolean>
+        ) => {
           const { liveUpdateDeps, runUpdateLocked } = await import("./update.js");
-          return runUpdateLocked({ ...(await liveUpdateDeps()), say, warn: w, onInstalled: installed, ...(current ? { onCurrent: current } : {}) });
+          return runUpdateLocked({
+            ...(await liveUpdateDeps()),
+            say,
+            warn: w,
+            onInstalled: installed,
+            ...(current ? { onCurrent: current } : {}),
+            ...(before ? { beforeInstall: before } : {}),
+          });
         });
-      return { code: await update(onInstalled, warn, run.onCurrent), warnings };
+      return { code: await update(onInstalled, warn, run.onCurrent, waitForRuns), warnings };
     },
   };
 }

@@ -67,9 +67,13 @@ describe("planUpdate: which version, and the line that says why", () => {
     expect(planUpdate({ current: LATEST_OLDER, tags: { latest: LATEST_OLDER, next: NEXT_NEWER } }).action).toBe("current");
   });
 
-  it("the version here cannot be read: latest, said", () => {
-    expect(planUpdate({ current: null, tags: { latest: LATEST_OLDER, next: NEXT_NEWER } })).toMatchObject({ action: "install", version: LATEST_OLDER });
-    expect(planUpdate({ current: "not-a-version", tags: { latest: LATEST_OLDER } }).line).toContain("cannot be read");
+  it("the version here cannot be read: nothing installed without a channel (latest could be older), said; --channel installs that channel", () => {
+    expect(planUpdate({ current: null, tags: { latest: LATEST_OLDER, next: NEXT_NEWER } })).toEqual({
+      action: "refuse",
+      line: "Nothing was updated: cannot tell which version is here: run `synap update --channel latest`.",
+    });
+    expect(planUpdate({ current: "not-a-version", tags: { latest: LATEST_OLDER } }).action).toBe("refuse");
+    expect(planUpdate({ current: null, channel: "latest", tags: { latest: LATEST_OLDER } })).toMatchObject({ action: "install", version: LATEST_OLDER });
   });
 
   it("--channel: that channel; older than here only with --allow-downgrade, said plainly", () => {
@@ -149,6 +153,43 @@ describe("runUpdate never installs an older synap", () => {
     expect(got).toEqual([NEXT_NEWER, NEXT_NEWER]);
   });
 
+  it("the version here cannot be read: this synap's own version when it is the one updated; else nothing installed, exit 1", async () => {
+    const own = update({ before: null, ownVersion: NEXT_NEWER });
+    expect(await own.done).toBe(0);
+    expect(own.order).toEqual([]);
+    expect(own.said.join("\n")).toContain(`Already on the newest: ${NEXT_NEWER}`);
+    const unread = update({ before: null });
+    expect(await unread.done).toBe(1);
+    expect(unread.order).toEqual([]);
+    expect(unread.calls).toEqual([]);
+    expect(unread.said).toContain("warn: Nothing was updated: cannot tell which version is here: run `synap update --channel latest`.");
+  });
+
+  it("npm installed another version than the one asked: said as a warning", async () => {
+    const u = update({ before: NEXT_HERE, after: "1.13.2-next.4" });
+    expect(await u.done).toBe(0);
+    expect(u.said).toContain(`warn: npm installed synap 1.13.2-next.4, not ${NEXT_NEWER} as asked.`);
+    const same = update({ before: NEXT_HERE, after: NEXT_NEWER });
+    expect(await same.done).toBe(0);
+    expect(same.said.join("\n")).not.toContain("as asked.");
+  });
+
+  it("beforeInstall runs only when the plan is to install, before npm; false: nothing installed or restarted, exit 1", async () => {
+    let asked = 0;
+    const current = update({ before: NEXT_NEWER, beforeInstall: async () => (asked++, true) });
+    expect(await current.done).toBe(0);
+    expect(asked).toBe(0);
+    const seen: string[] = [];
+    const go = update({ before: NEXT_HERE, beforeInstall: async (plan) => (seen.push(`before ${plan.version}, npm not yet: ${go.order.length === 0}`), true) });
+    expect(await go.done).toBe(0);
+    expect(seen).toEqual([`before ${NEXT_NEWER}, npm not yet: true`]);
+    expect(go.order[0]).toBe(`npm install -g ${CLI_PACKAGE}@${NEXT_NEWER}`);
+    const held = update({ before: NEXT_HERE, beforeInstall: async () => false });
+    expect(await held.done).toBe(1);
+    expect(held.order).toEqual([]);
+    expect(held.calls).toEqual([]);
+  });
+
   it("npm's dist-tags cannot be read: nothing installed, nothing restarted, exit 1", async () => {
     const u = update({
       before: NEXT_HERE,
@@ -213,5 +254,48 @@ describe("pod admin's Update now when nothing newer exists", () => {
     expect(body?.status).toBe("done");
     expect(order).toEqual([`finish done: ${line}`]);
     expect(outputs).toEqual([{ installed: NEXT_NEWER }]);
+  });
+
+  /** The job over the real `runUpdate` (fake doors); `log`: what happened, in order. */
+  function jobOverRealUpdate(o: { before: string; liveRuns: () => { runs: string[]; unreadable: string[] } }) {
+    const log: string[] = [];
+    const hub = {
+      lease: async () => null,
+      heartbeat: async () => ({ leaseExpiresAt: new Date(Date.now() + 600_000).toISOString(), stopRequested: false }),
+      finish: async (_j: unknown, body: { status: string; steps?: Array<{ detail?: string }> }) => (log.push(`finish ${body.status}: ${body.steps?.[0]?.detail}`), {}),
+      report: async () => ({}),
+      upload: async () => ({}),
+    };
+    const cliUpdate = liveCliUpdate(() => {}, {
+      liveRuns: () => (log.push("look"), o.liveRuns()),
+      sleep: async () => {},
+      update: (onInstalled, warn, onCurrent, beforeInstall) =>
+        update({
+          before: o.before,
+          distTags: async () => (log.push("tags"), { latest: LATEST_OLDER, next: NEXT_NEWER }),
+          npm: async () => (log.push("npm"), 0),
+          installedVersion: async () => (log.includes("npm") ? NEXT_NEWER : o.before),
+          onInstalled,
+          warn,
+          ...(onCurrent ? { onCurrent } : {}),
+          ...(beforeInstall ? { beforeInstall } : {}),
+        }).done,
+    });
+    return { log, run: () => runJob(job, { hub, log: () => {}, cliUpdate } as unknown as RunnerDeps) };
+  }
+
+  it("on a busy computer with nothing newer: done at once, the running work never waited for", async () => {
+    const j = jobOverRealUpdate({ before: NEXT_NEWER, liveRuns: () => ({ runs: ["a/s1"], unreadable: [] }) });
+    const body = await j.run();
+    expect(body?.status).toBe("done");
+    expect(j.log).toEqual(["tags", `finish done: Already on the newest: ${NEXT_NEWER} (latest is ${LATEST_OLDER}, next is ${NEXT_NEWER}). Nothing installed, nothing restarted.`]);
+  });
+
+  it("on a busy computer with something newer: plans first, then waits for the work, then installs", async () => {
+    let busy = 2;
+    const j = jobOverRealUpdate({ before: NEXT_HERE, liveRuns: () => ({ runs: busy-- > 0 ? ["a/s1"] : [], unreadable: [] }) });
+    const body = await j.run();
+    expect(body?.status).toBe("done");
+    expect(j.log.slice(0, 5)).toEqual(["tags", "look", "look", "look", "npm"]);
   });
 });
