@@ -26,7 +26,7 @@ Every command also accepts `-h, --help`.
 - [`synap whoami`](#synap-whoami) — Show key owner vs EFFECTIVE user (+ isAgent), scopes/workspace, and flag env-vs-surface key divergence
 - [`synap wait`](#synap-wait) — Wait for a devbox job, a PR's checks or merge, or an Actions run; the status line shows the wait
 - [`synap ship`](#synap-ship) — Ship this branch: refuse a wrong tree, follow a merged base, run pnpm preflight, push once, gate the sha on the devbox, open the PR, mark it ready on green, record it and hold the session
-- [`synap update`](#synap-update) — Install the newest synap (npm install -g) and restart this computer's waker on it
+- [`synap update`](#synap-update) — Install the newest synap (npm install -g) and restart this computer's waker on it; never an older version than the one installed
 - [`synap switch`](#synap-switch) — Switch active pod (interactive picker if no name given)
 - [`synap connections`](#synap-connections) — Show everything connected: which pod each agent points at, and which tools the pod has connected
 - [`synap app`](#synap-app) — Connect an app in this repo to your pod (synap.app.json)
@@ -585,7 +585,12 @@ Never: a merge, an enqueue, --force, a push to main, HUSKY=0. A private repo (no
 synap update [options]
 ```
 
-Install the newest synap (npm install -g) and restart this computer's waker on it
+Install the newest synap (npm install -g) and restart this computer's waker on it; never an older version than the one installed
+
+| Option | Description | Default |
+|---|---|---|
+| `--channel <channel>` | Install npm's latest (stable) or next (prerelease) version of synap, not the newest of the two |  |
+| `--allow-downgrade` | With --channel: install that version even when it is older than the one installed |  |
 
 ## `synap switch`
 

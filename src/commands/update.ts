@@ -1,8 +1,14 @@
 /**
  * synap update
  *
- * Installs the newest CLI for good (`npm install -g @synap-core/cli@latest`,
+ * Installs the newest CLI for good (`npm install -g @synap-core/cli@<version>`,
  * under the npm prefix of the synap the waker's service runs, and says so),
+ * never an older one than the synap it updates (finding b26a6b7a: `@latest`
+ * replaced a 1.13.2-next with 1.13.1). The version comes from npm's dist-tags
+ * (`planUpdate`): the higher of `latest` and, for a synap on the `next`
+ * channel (a prerelease), `next`; nothing newer: nothing is installed or
+ * restarted. `--channel latest|next` picks one; going back to an older version
+ * needs `--allow-downgrade` too.
  * then has the NEW synap rewrite the waker's service (`synap waker install`,
  * with the `--protocols` the service was installed with, is idempotent: a node
  * or synap path that moved, under nvm, is written anew)
@@ -25,11 +31,67 @@ import fs from "node:fs";
 import path from "node:path";
 import { log, banner } from "../utils/logger.js";
 import { writeSecretFile } from "../lib/atomic-file.js";
+import { compareVersions, isPrerelease } from "../lib/cli-version.js";
 import type { RunCommand } from "./waker.js";
 import type { ServiceDeps } from "./worker-service.js";
 
-/** What `synap update` installs. */
-export const CLI_LATEST = "@synap-core/cli@latest";
+/** The package `synap update` installs, at the version `planUpdate` chose. */
+export const CLI_PACKAGE = "@synap-core/cli";
+
+/** npm's channels of synap: `latest` (stable) and `next` (prereleases, built from main). */
+export const UPDATE_CHANNELS = ["latest", "next"] as const;
+export type UpdateChannel = (typeof UPDATE_CHANNELS)[number];
+
+/** npm's dist-tags of the package (`npm view @synap-core/cli dist-tags --json`): channel → version. */
+export type DistTags = Partial<Record<string, string>>;
+
+export type UpdatePlan =
+  | { action: "install"; version: string; line: string }
+  | { action: "current"; line: string }
+  | { action: "refuse"; line: string };
+
+/**
+ * Which version `synap update` installs, and the one line that says why.
+ * `current`: the version of the synap it updates (null: it cannot be read).
+ * Without a channel: the higher of `latest` and, when `current` is a
+ * prerelease (the `next` channel), `next`; never older than `current`. With a
+ * channel: that channel's version, older than `current` only with
+ * `allowDowngrade`.
+ */
+export function planUpdate(o: { current: string | null; tags: DistTags; channel?: UpdateChannel; allowDowngrade?: boolean }): UpdatePlan {
+  // A version that does not parse is one that cannot be read.
+  const current = o.current && compareVersions(o.current, o.current) !== null ? o.current : null;
+  const { latest, next } = o.tags;
+  if (o.channel) {
+    const want = o.tags[o.channel];
+    if (!want) return { action: "refuse", line: `Nothing was updated: npm has no ${o.channel} version of synap.` };
+    const cmp = current ? compareVersions(want, current) : null;
+    if (cmp === 0) return { action: "current", line: `Already on the ${o.channel} version, ${want}: nothing installed, nothing restarted.` };
+    if (cmp !== null && cmp < 0) {
+      if (!o.allowDowngrade) {
+        return {
+          action: "refuse",
+          line: `Nothing was updated: the ${o.channel} version, ${want}, is older than ${current} on this computer. To go back to it anyway: synap update --channel ${o.channel} --allow-downgrade`,
+        };
+      }
+      return { action: "install", version: want, line: `Going back from ${current} to the older ${o.channel} version ${want}, as asked (--allow-downgrade).` };
+    }
+    return { action: "install", version: want, line: `Installing the ${o.channel} version, ${want}${current ? ` (this computer has ${current})` : ""}.` };
+  }
+  if (!latest) return { action: "refuse", line: "Nothing was updated: npm names no latest version of synap." };
+  if (!current) return { action: "install", version: latest, line: `The version on this computer cannot be read: installing the latest version, ${latest}.` };
+  // A computer on next stays on next until latest passes it.
+  const onNext = isPrerelease(current);
+  const pick = onNext && next && (compareVersions(next, latest) ?? -1) > 0 ? next : latest;
+  const stayOnNext = pick !== latest;
+  if ((compareVersions(pick, current) ?? 0) <= 0) {
+    const newest = [`latest is ${latest}`, ...(onNext && next ? [`next is ${next}`] : [])].join(", ");
+    return { action: "current", line: `Already on the newest: ${current} (${newest}). Nothing installed, nothing restarted.` };
+  }
+  if (stayOnNext) return { action: "install", version: pick, line: `${pick} is newer than latest ${latest}: staying on next.` };
+  if (onNext) return { action: "install", version: pick, line: `latest ${latest} has passed ${current}: moving to latest.` };
+  return { action: "install", version: pick, line: `Installing the latest version, ${latest} (this computer has ${current}).` };
+}
 
 export interface UpdateDeps {
   /** The synap that runs (`process.argv[1]`). */
@@ -48,8 +110,20 @@ export interface UpdateDeps {
   refreshWaker: (args: string[], prefix?: string | null) => Promise<number | null>;
   say?: (line: string) => void;
   warn?: (line: string) => void;
-  /** The version npm just installed (under `prefix`, null: npm's default), or null when it cannot be read. */
+  /**
+   * The version installed under `prefix` (null: npm's default), or null when it
+   * cannot be read: before npm runs, the one updated (when the install itself
+   * does not say it); after, the one npm just installed.
+   */
   installedVersion?: (prefix?: string | null) => Promise<string | null>;
+  /** npm's dist-tags of synap, read with the npm (and `prefix`) the update uses; throws when they cannot be read. */
+  distTags: (prefix?: string | null) => Promise<DistTags>;
+  /** `--channel`: install this channel's version (default: the newest, see {@link planUpdate}). */
+  channel?: UpdateChannel;
+  /** `--allow-downgrade`, with `channel`: that channel's version even when it is older. */
+  allowDowngrade?: boolean;
+  /** Called when nothing newer exists (nothing installed, nothing restarted), with the version here and the line said. */
+  onCurrent?: (version: string | null, line: string) => Promise<void>;
   /**
    * Called once the new synap is installed, BEFORE the waker's service is
    * rewritten and restarted (the restart ends the waker, and a host job it runs
@@ -83,17 +157,39 @@ export async function runUpdate(d: UpdateDeps): Promise<number> {
   const ofService = serviceSynap ? describeInstall(serviceSynap) : null;
   const target = ofService ?? self;
   const prefix = target?.prefix ?? null;
-  const args = ["install", "-g", ...(prefix ? ["--prefix", prefix] : []), CLI_LATEST];
-  say(ofService ? `Updating the synap the waker's service runs, ${installName(ofService)}: npm ${args.join(" ")}` : `Installing the newest synap: npm ${args.join(" ")}`);
   if (self && ofService && !sameInstall(self, ofService)) {
     warn(`This synap, ${installName(self)}, is another install than the one the waker's service runs; it is not updated. Keep the one the waker's service runs and remove this one: ${removeInstallCommand(self)}`);
   }
+  // Never an older synap than the one updated (finding b26a6b7a): its version against npm's dist-tags.
+  const current = target?.version ?? (d.installedVersion ? await d.installedVersion(prefix) : null);
+  let tags: DistTags;
+  try {
+    tags = await d.distTags(prefix);
+  } catch (err) {
+    warn(`Nothing was updated: which versions of synap npm has could not be read (${(err as Error).message}).`);
+    return 1;
+  }
+  const plan = planUpdate({ current, tags, ...(d.channel ? { channel: d.channel } : {}), ...(d.allowDowngrade ? { allowDowngrade: true } : {}) });
+  if (plan.action === "refuse") {
+    warn(plan.line);
+    return 1;
+  }
+  say(plan.line);
+  if (plan.action === "current") {
+    if (d.onCurrent) await d.onCurrent(current, plan.line);
+    return 0;
+  }
+  const args = ["install", "-g", ...(prefix ? ["--prefix", prefix] : []), `${CLI_PACKAGE}@${plan.version}`];
+  say(ofService ? `Updating the synap the waker's service runs, ${installName(ofService)}: npm ${args.join(" ")}` : `Installing it: npm ${args.join(" ")}`);
   const code = await d.npm(args);
   if (code !== 0) {
     warn(`npm ${args.join(" ")} failed (${code === null ? "it did not start" : `exit ${code}`}): nothing was restarted.`);
     return 1;
   }
-  if (d.onInstalled) await d.onInstalled(d.installedVersion ? await d.installedVersion(prefix) : null);
+  // What npm actually installed, read back; the version asked for when it cannot be read.
+  const installed = (d.installedVersion ? await d.installedVersion(prefix) : null) ?? plan.version;
+  say(`Installed synap ${installed}.`);
+  if (d.onInstalled) await d.onInstalled(installed);
 
   if (wakerServiceFile(d.service.home, d.service.platform)) {
     // The service keeps what it was installed with (its --protocols): read back from its file.
@@ -153,6 +249,24 @@ function run(cmd: string, args: string[]): Promise<number | null> {
   });
 }
 
+/** npm's dist-tags of synap (`npm view @synap-core/cli dist-tags --json`, under `prefix`); throws with npm's words. */
+function npmDistTags(prefix?: string | null): Promise<DistTags> {
+  const args = ["view", CLI_PACKAGE, "dist-tags", "--json", ...(prefix ? ["--prefix", prefix] : [])];
+  return new Promise((resolve, reject) =>
+    execFile("npm", args, { timeout: 30_000, shell: process.platform === "win32" }, (err, stdout, stderr) => {
+      // npm's first error line names the cause (its last one only points at a log file).
+      if (err) return reject(new Error(String(stderr).trim().split("\n")[0] || err.message));
+      try {
+        const tags = JSON.parse(String(stdout)) as unknown;
+        if (!tags || typeof tags !== "object" || Array.isArray(tags)) throw new Error("not an object");
+        resolve(Object.fromEntries(Object.entries(tags).filter((e): e is [string, string] => typeof e[1] === "string")));
+      } catch (e) {
+        reject(new Error(`npm view answered no dist-tags (${(e as Error).message})`));
+      }
+    })
+  );
+}
+
 /** npm's global prefix (`npm prefix -g`), or null. */
 function npmGlobalPrefix(): Promise<string | null> {
   return new Promise((resolve) =>
@@ -167,6 +281,7 @@ export async function liveUpdateDeps(): Promise<UpdateDeps> {
     synapPath: path.resolve(process.argv[1] ?? ""),
     service: ws.liveDeps(),
     npm: (args) => run("npm", args),
+    distTags: npmDistTags,
     // The synap npm just installed: `<npm prefix -g>/bin/synap` (Mac, Linux), never this process's own path.
     refreshWaker: async (args, under) => {
       const prefix = under ?? (await npmGlobalPrefix());
@@ -183,10 +298,19 @@ export async function liveUpdateDeps(): Promise<UpdateDeps> {
   };
 }
 
-export async function update(): Promise<void> {
+export async function update(opts: { channel?: string; allowDowngrade?: boolean } = {}): Promise<void> {
   banner();
   log.heading("Update");
-  const code = await runUpdate(await liveUpdateDeps());
+  const channel = opts.channel as UpdateChannel | undefined;
+  if (channel !== undefined && !UPDATE_CHANNELS.includes(channel)) {
+    log.warn(`Nothing was updated: --channel takes ${UPDATE_CHANNELS.join(" or ")}, not "${opts.channel}".`);
+    process.exit(1);
+  }
+  if (opts.allowDowngrade && !channel) {
+    log.warn("Nothing was updated: --allow-downgrade goes with --channel latest|next, the version to go back to.");
+    process.exit(1);
+  }
+  const code = await runUpdate({ ...(await liveUpdateDeps()), ...(channel ? { channel } : {}), ...(opts.allowDowngrade ? { allowDowngrade: true } : {}) });
   log.blank();
   if (code !== 0) process.exit(code);
 }

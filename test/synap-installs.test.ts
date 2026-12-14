@@ -162,12 +162,13 @@ describe("synap update updates the synap the waker's service runs", () => {
         launchctl: async (args) => (args[0] === "print" ? { code: 0, stdout: "state = running\n", stderr: "" } : { code: 0, stdout: "", stderr: "" }),
       },
       npm: async (args) => (order.push(`npm ${args.join(" ")}`), 0),
+      distTags: async () => ({ latest: "1.14.0" }),
       refreshWaker: async (args, under) => (order.push(`new synap under ${under}: ${args.join(" ")}`), 0),
       say: (l) => said.push(l),
       warn: (l) => said.push(`warn: ${l}`),
     });
     expect(code).toBe(0);
-    expect(order).toEqual([`npm install -g --prefix ${t.brew.prefix} @synap-core/cli@latest`, `new synap under ${t.brew.prefix}: waker install`]);
+    expect(order).toEqual([`npm install -g --prefix ${t.brew.prefix} @synap-core/cli@1.14.0`, `new synap under ${t.brew.prefix}: waker install`]);
     expect(said.join("\n")).toContain(`Updating the synap the waker's service runs, ${t.brew.bin} (1.13.2)`);
     expect(said.join("\n")).toContain(
       `warn: This synap, ${t.nvm.bin} (1.13.1), is another install than the one the waker's service runs; it is not updated. Keep the one the waker's service runs and remove this one: npm uninstall -g --prefix ${t.nvm.prefix} @synap-core/cli`

@@ -835,7 +835,11 @@ export function liveCliUpdate(
     liveRuns?: () => { runs: string[]; unreadable: string[] };
     sleep?: (ms: number) => Promise<void>;
     /** The update itself (default: `runUpdateLocked` on the live doors). */
-    update?: (onInstalled: (version: string | null) => Promise<void>, warn: (line: string) => void) => Promise<number>;
+    update?: (
+      onInstalled: (version: string | null) => Promise<void>,
+      warn: (line: string) => void,
+      onCurrent?: (version: string | null, line: string) => Promise<void>
+    ) => Promise<number>;
   } = {}
 ): import("../lib/host/cli-update.js").CliUpdateContext {
   return {
@@ -874,11 +878,11 @@ export function liveCliUpdate(
       }
       const update =
         o.update ??
-        (async (installed: (version: string | null) => Promise<void>, w: (line: string) => void) => {
+        (async (installed: (version: string | null) => Promise<void>, w: (line: string) => void, current?: (version: string | null, line: string) => Promise<void>) => {
           const { liveUpdateDeps, runUpdateLocked } = await import("./update.js");
-          return runUpdateLocked({ ...(await liveUpdateDeps()), say, warn: w, onInstalled: installed });
+          return runUpdateLocked({ ...(await liveUpdateDeps()), say, warn: w, onInstalled: installed, ...(current ? { onCurrent: current } : {}) });
         });
-      return { code: await update(onInstalled, warn), warnings };
+      return { code: await update(onInstalled, warn, run.onCurrent), warnings };
     },
   };
 }
