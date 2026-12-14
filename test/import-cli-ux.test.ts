@@ -264,6 +264,18 @@ describe("re-import feedback", () => {
     expect(readReimport(undefined)).toBeNull();
   });
 
+  it("a first import of a folder is not a re-import (dogfood 14 Dec: it said 'nothing changed')", () => {
+    // What the pod sends the first time a folder is imported.
+    expect(readReimport({ files: 12, new: 11, unchanged: 0, changed: 0, moved: 0, missing: 0, deletedInPod: 0 })).toBeNull();
+  });
+
+  it("says new, moved and deleted-in-pod files too", () => {
+    const c = readReimport({ files: 14, new: 2, unchanged: 9, changed: 1, moved: 1, missing: 1, deletedInPod: 1 })!;
+    expect(reimportLine(c)).toBe(
+      "re-import: 2 new · 1 changed · 1 moved · 1 missing from the folder · 1 deleted in your pod (not re-created)"
+    );
+  });
+
   it("a background re-run prints the line with the run link", async () => {
     notes(3);
     h.state.finalStatus = {
@@ -290,6 +302,7 @@ describe("re-import feedback", () => {
     };
     await run({ dryRun: true });
     const text = all();
+    expect(text).toContain("2 files previewed (dry run, nothing written)");
     expect(text).toContain("re-import: 2 changed");
     expect(text).toContain(`run: ${RUN}`);
   });

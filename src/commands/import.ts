@@ -1556,30 +1556,52 @@ export interface ReimportCounts {
   /** Imported before, absent from the folder now (never deleted). */
   missing: number;
   unchanged: number;
+  /** Files seen for the first time in this folder's imports. */
+  new: number;
+  /** Files found at another path than last time (re-pointed, not duplicated). */
+  moved: number;
+  /** Imported before, deleted in the pod since: not re-created. */
+  deletedInPod: number;
 }
 
 /**
  * The pod's re-import summary (`reimport` on the analyze answer and on the
  * finished run's output) as counts; null when the run was not a re-import.
+ * The pod sends the summary on EVERY import of a folder: one in which no file
+ * was imported before (nothing unchanged, changed, moved, missing or deleted)
+ * is a first import, not a re-import.
  */
 export function readReimport(raw: unknown): ReimportCounts | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
   const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
-  return {
+  const counts: ReimportCounts = {
     changed: n(r.changed),
     keptPodEdit: n(r.conflicts),
     missing: n(r.missing),
     unchanged: n(r.unchanged),
+    new: n(r.new),
+    moved: n(r.moved),
+    deletedInPod: n(r.deletedInPod),
   };
+  const seenBefore =
+    counts.unchanged + counts.changed + counts.moved + counts.missing + counts.deletedInPod;
+  if (seenBefore === 0 && counts.new > 0) return null;
+  return counts;
 }
 
-/** "re-import: 12 changed · 2 kept your pod edit · 5 missing from the folder", zero parts left out. */
+/**
+ * "re-import: 3 new · 12 changed · 2 kept your pod edit · 1 moved · 5 missing
+ * from the folder · 1 deleted in your pod", zero parts left out.
+ */
 export function reimportLine(c: ReimportCounts): string {
   const parts: string[] = [];
+  if (c.new > 0) parts.push(`${c.new} new`);
   if (c.changed > 0) parts.push(`${c.changed} changed`);
   if (c.keptPodEdit > 0) parts.push(`${c.keptPodEdit} kept your pod edit`);
+  if (c.moved > 0) parts.push(`${c.moved} moved`);
   if (c.missing > 0) parts.push(`${c.missing} missing from the folder`);
+  if (c.deletedInPod > 0) parts.push(`${c.deletedInPod} deleted in your pod (not re-created)`);
   return `re-import: ${parts.join(" · ") || "nothing changed since the last import"}`;
 }
 
@@ -2544,8 +2566,11 @@ export function importSummaryLines(
   if (created) parts.push(`${created} created`);
   const queued = count((o) => o.status === "queued");
   if (queued) parts.push(`${queued} still running on your pod`);
-  const previewed = count((o) => o.status === "dry-run");
-  if (previewed) parts.push(`${previewed} previewed (dry run)`);
+  // Files, not outcomes: a batch outcome stands for every file it read.
+  const previewed = outcomes
+    .filter((o) => o.status === "dry-run")
+    .reduce((n, o) => n + (o.batch?.fileCount ?? 1), 0);
+  if (previewed) parts.push(`${previewed} file${previewed !== 1 ? "s" : ""} previewed (dry run, nothing written)`);
   const empty = count((o) => o.status === "empty");
   if (empty) parts.push(`${empty} read, nothing to create`);
   const skipped = count((o) => o.status === "skipped");
