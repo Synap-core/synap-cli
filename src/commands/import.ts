@@ -2633,14 +2633,6 @@ export function importSummaryLines(
     if (corpusLost) warn(line);
     else info(line);
     if (corpus.state === "completed" && !corpus.outcomeKnown) warn(CORPUS_OUTCOME_UNAVAILABLE);
-    // What the pod named but did not lose (empty files, notes read without
-    // the AI): said even on a clean run, so "66 brought in · 62 read" has
-    // its 4 (dogfood S2, 15 Dec 2026).
-    if (!corpusLost) {
-      for (const f of (corpus.findings ?? []).slice(0, 8)) {
-        if (f?.severity === "warn" && f.message) warn(f.message);
-      }
-    }
     if (corpusLost) {
       for (const l of corpusOutcomeLines(
         { filesProcessed: corpus.filesProcessed ?? undefined, filesFailed: corpus.filesFailed ?? 0, findings: corpus.findings },
