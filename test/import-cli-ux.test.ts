@@ -88,6 +88,7 @@ vi.mock("node:readline/promises", () => ({
 }));
 
 import {
+  batchReadsWithAi,
   corpusHeartbeatLine,
   corpusPhase,
   importData,
@@ -271,14 +272,43 @@ describe("re-import feedback", () => {
     expect(readReimport(undefined)).toBeNull();
   });
 
-  it("a preview reads the files the way the import does: no AI step (decision D4)", async () => {
-    // The background door the import takes from 3 files on never opts in to
-    // the AI; the preview used to, and showed 57 records for 12 notes.
+  it("the AI structures a vault by default, on both doors (founder, 14 Dec 2026)", async () => {
+    const bodyOf = (door: string) =>
+      ((h.hubPost.mock.calls.find((c) => c[0] === door) as unknown[])[1] as {
+        aiStructure?: boolean;
+      });
+    notes(3);
+    await run({ yes: true });
+    expect(bodyOf("/import/enqueue-corpus").aiStructure).toBe(true);
+
+    h.hubPost.mockClear();
+    h.state.analyzeResponse = { operations: [{ op: "create_entity" }], sessionId: SESSION };
+    await run({ dryRun: true });
+    expect(bodyOf("/import/analyze").aiStructure).toBe(true);
+  });
+
+  it("--no-ai reads each file as one note, on both doors", async () => {
+    const bodyOf = (door: string) =>
+      ((h.hubPost.mock.calls.find((c) => c[0] === door) as unknown[])[1] as {
+        aiStructure?: boolean;
+      });
+    notes(3);
+    await run({ yes: true, ai: false });
+    expect(bodyOf("/import/enqueue-corpus").aiStructure).toBe(false);
+    h.hubPost.mockClear();
+    h.state.analyzeResponse = { operations: [{ op: "create_entity" }], sessionId: SESSION };
+    await run({ dryRun: true, ai: false });
+    expect(bodyOf("/import/analyze").aiStructure).toBe(false);
+    expect(all()).not.toContain("Preview without the AI");
+  });
+
+  it("a large preview reads without the AI and says so (239 notes timed out at 300 s)", async () => {
     notes(30);
     h.state.analyzeResponse = { operations: [{ op: "create_entity" }], sessionId: SESSION };
     await run({ dryRun: true });
     const preview = h.hubPost.mock.calls.find((c) => c[0] === "/import/analyze")!;
     expect(((preview as unknown[])[1] as { aiStructure?: boolean }).aiStructure).toBe(false);
+    expect(all()).toContain("Preview without the AI");
   });
 
   it("a poll the pod refuses says so, never 'waiting for a worker' (dogfood 14 Dec)", async () => {
@@ -393,5 +423,15 @@ describe("a run that failed on the pod", () => {
     const out = await run({ json: true, yes: true });
     expect(out.imported[0].status).toBe("failed");
     expect(out.imported[0].error).toContain("Intelligence Service unreachable");
+  });
+});
+
+describe("batchReadsWithAi", () => {
+  it("reads with the AI unless told not to, never for a CSV, not for a large preview", () => {
+    expect(batchReadsWithAi({ source: "markdown", fileCount: 300 })).toBe(true);
+    expect(batchReadsWithAi({ source: "markdown", fileCount: 3, ai: false })).toBe(false);
+    expect(batchReadsWithAi({ source: "csv", fileCount: 3 })).toBe(false);
+    expect(batchReadsWithAi({ source: "markdown", fileCount: 25, dryRun: true })).toBe(true);
+    expect(batchReadsWithAi({ source: "markdown", fileCount: 26, dryRun: true })).toBe(false);
   });
 });

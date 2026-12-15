@@ -1933,6 +1933,13 @@
             "negate": true
           },
           {
+            "flags": "--no-ai",
+            "long": "--no-ai",
+            "description": "Read each file as one note, nothing drawn out of it (default: the AI structures the notes into records, documents and links)",
+            "takesValue": "none",
+            "negate": true
+          },
+          {
             "flags": "--job-status <jobId>",
             "long": "--job-status",
             "description": "Re-poll a background import started by an earlier run (no waiting); with --source superwhisper, a bulk store-first job",

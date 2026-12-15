@@ -838,6 +838,10 @@ program
   .option("--concurrency <n>", "Parallel unit uploads (1–4)", (v) => parseInt(v, 10))
   .option("--no-resume", "Ignore local import ledger (re-import all)")
   .option(
+    "--no-ai",
+    "Read each file as one note, nothing drawn out of it (default: the AI structures the notes into records, documents and links)"
+  )
+  .option(
     "--job-status <jobId>",
     "Re-poll a background import started by an earlier run (no waiting); with --source superwhisper, a bulk store-first job"
   )
