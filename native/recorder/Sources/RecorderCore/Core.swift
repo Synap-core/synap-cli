@@ -559,6 +559,95 @@ public func toolStateJSON(state: ToolState, reason: String?, since: Date) -> Dat
     return (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])) ?? Data("{\"state\":\"\(state.rawValue)\"}".utf8)
 }
 
+/// The `since` of a `state.json` already there, when it says the same state and reason: a copy that is blocked
+/// again at each launchd retry keeps the moment it first stopped instead of "just now".
+public func previousToolStateSince(_ existing: Data?, state: ToolState, reason: String?) -> Date? {
+    guard let existing, let obj = (try? JSONSerialization.jsonObject(with: existing)) as? [String: Any],
+          obj["state"] as? String == state.rawValue,
+          (obj["reason"] as? String) == reason.map(oneLineReason).flatMap({ $0.isEmpty ? nil : $0 }),
+          let since = obj["since"] as? String else { return nil }
+    return ISO8601DateFormatter().date(from: since)
+}
+
+// MARK: one recorder at a time
+
+/// A running Synap Recorder (bundle id live.synap.recorder): its process, its bundle's path, its
+/// CFBundleShortVersionString (nil when its Info.plist could not be read).
+public struct RecorderCopy: Equatable {
+    public var pid: Int32
+    public var path: String
+    public var version: String?
+    public init(pid: Int32, path: String, version: String?) {
+        self.pid = pid
+        self.path = path
+        self.version = version
+    }
+}
+
+/// `0.10.0` → [0, 10, 0]; nil when a part is not a number ("dev", "1.2-beta", "").
+public func dottedVersion(_ v: String) -> [Int]? {
+    let parts = v.split(separator: ".", omittingEmptySubsequences: false)
+    guard !parts.isEmpty else { return nil }
+    var out: [Int] = []
+    for part in parts {
+        guard !part.isEmpty, part.allSatisfy({ $0.isASCII && $0.isNumber }), let n = Int(part) else { return nil }
+        out.append(n)
+    }
+    return out
+}
+
+/// Whether version `a` is LOWER than `b`, part by part as numbers (0.9.0 < 0.10.0; 0.4 = 0.4.0).
+/// A version that is not dotted numbers is never lower: what cannot be compared is never asked to quit.
+public func isOlderVersion(_ a: String, than b: String) -> Bool {
+    guard let x = dottedVersion(a), let y = dottedVersion(b) else { return false }
+    for i in 0..<max(x.count, y.count) {
+        let p = i < x.count ? x[i] : 0, q = i < y.count ? y[i] : 0
+        if p != q { return p < q }
+    }
+    return false
+}
+
+/// Whether `path` is `folder` or inside it (whole path components: `/a/bc` is not inside `/a/b`).
+public func isInside(_ path: String, folder: String) -> Bool {
+    let f = folder.hasSuffix("/") ? String(folder.dropLast()) : folder
+    guard !f.isEmpty else { return false }
+    return path == f || path.hasPrefix(f + "/")
+}
+
+/// The other copies this recorder asks to quit (politely: `terminate()`, never a forced kill) before it waits
+/// for the one-recorder lock. Only the copy Synap installed and started (`ownManagedByPod`: run with
+/// `--settings`, its bundle inside the tools folder) asks, and only a copy OUTSIDE the tools folder (installed
+/// by hand) whose version is LOWER than its own: never a same or newer copy, never one inside the tools folder
+/// (Synap's own install, retiring by itself), never when this copy is the hand-installed one.
+public func copiesToAskToQuit(own: RecorderCopy, ownManagedByPod: Bool, toolsFolder: String, others: [RecorderCopy]) -> [RecorderCopy] {
+    guard ownManagedByPod, isInside(own.path, folder: toolsFolder), let ownVersion = own.version else { return [] }
+    return others.filter { other in
+        guard other.pid != own.pid, !isInside(other.path, folder: toolsFolder), let v = other.version else { return false }
+        return isOlderVersion(v, than: ownVersion)
+    }
+}
+
+/// The reason `state.json` carries when another copy still holds the lock after the wait: who holds it and
+/// what to do. Within `toolStateReasonMax`: a long path is cut at its start ("…" + its end, the app's name
+/// kept), never the instruction.
+public func otherRecorderRunningReason(_ holder: RecorderCopy?) -> String {
+    let lead = "Another Synap Recorder is running"
+    let tail = ": quit it from its menu-bar dot; this one starts within a minute."
+    guard let holder, !holder.path.isEmpty else { return lead + tail }
+    let version = holder.version.map { ", version \($0)" } ?? ""
+    let room = toolStateReasonMax - (lead + " (" + version + ")" + tail).utf16.count
+    var path = holder.path
+    if path.utf16.count > room {
+        var end = ""
+        for ch in path.reversed() {
+            if end.utf16.count + String(ch).utf16.count > room - 1 { break }
+            end = String(ch) + end
+        }
+        path = "…" + end
+    }
+    return lead + " (" + path + version + ")" + tail
+}
+
 /// One app a person can choose (the `list-apps` recipe): `{value, label, icon?, tags?}`.
 public struct AppChoice: Equatable {
     public var value: String
