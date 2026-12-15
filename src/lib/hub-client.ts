@@ -11,7 +11,7 @@ import {
   getPodOverride,
   getSurfaceAgentKey,
 } from "./pod.js";
-import { resolveAgentOverride } from "./agents-config.js";
+import { resolveAgentOverride, type AgentProfile } from "./agents-config.js";
 import {
   resolveActiveLensForPod,
   getClaudeSessionId,
@@ -749,6 +749,12 @@ export function assertScope(cfg: HubConfig, required: string): void {
   }
 }
 
+/** The pod a saved agent works on: its pod profile's URL, else the active pod's ("" = none). The one rule. */
+export function agentPodUrl(agent: Pick<AgentProfile, "podName">): string {
+  const podProfile = listPodProfiles().find((p) => p.name === agent.podName);
+  return podProfile?.config.podUrl ?? getActivePodConfig()?.podUrl ?? "";
+}
+
 export async function resolveHubConfig(opts?: { podUrl?: string; apiKey?: string }): Promise<HubConfig> {
   // 0. Per-invocation `--pod <name>` override (highest precedence): a single
   //    command targets another saved pod while other agents keep their default.
@@ -785,9 +791,7 @@ export async function resolveHubConfig(opts?: { podUrl?: string; apiKey?: string
   // 2. Agent override: SYNAP_AGENT env var selects a named identity
   const agentOverride = resolveAgentOverride();
   if (agentOverride) {
-    const profiles = listPodProfiles();
-    const podProfile = profiles.find(p => p.name === agentOverride.podName);
-    const podUrl = podProfile?.config.podUrl ?? getActivePodConfig()?.podUrl ?? "";
+    const podUrl = agentPodUrl(agentOverride);
     const envScopes = process.env.SYNAP_KEY_SCOPES;
     return {
       podUrl,

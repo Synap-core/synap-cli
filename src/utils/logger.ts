@@ -9,11 +9,14 @@ import chalk from "chalk";
 //
 // Colour carries meaning only: green ✓ done, yellow ⚠ warning, red ✗ error,
 // cyan for a command to type. Ordinary lines stay uncoloured.
+/** What starts an error line (`log.error`): a program reading a synap's stderr finds the reason by it. */
+export const ERROR_MARK = "✗";
+
 export const log = {
   info: (msg: string) => console.log("  " + msg),
   success: (msg: string) => console.log(chalk.green("  ✓ " + msg)),
   warn: (msg: string) => console.error(chalk.yellow("  ⚠ " + msg)),
-  error: (msg: string) => console.error(chalk.red("  ✗ " + msg)),
+  error: (msg: string) => console.error(chalk.red(`  ${ERROR_MARK} ` + msg)),
   /** A next-action line attached to an error — same stream as the error. */
   hint: (msg: string) => console.error(chalk.dim("    " + msg)),
   dim: (msg: string) => console.log(chalk.dim("    " + msg)),

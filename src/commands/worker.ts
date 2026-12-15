@@ -55,7 +55,8 @@ import path from "node:path";
 import { FENCED_HEADER, fencedProcesses, processIdentity, processKeyOf } from "../lib/conversation-headers.js";
 import { OWN_GROUP, groupAlive, processAlive, sameProcess, signalChild, signalTree, takeProcessFile, THIS_PROCESS } from "../lib/process-group.js";
 import { hubGet, resolveHubConfig } from "../lib/hub-client.js";
-import { unknownAgentMessage } from "../lib/agents-config.js";
+import { AGENT_NAME, unknownAgentMessage } from "../lib/agents-config.js";
+import { itemIdempotencyKey } from "../lib/idempotency-key.js";
 import { resolveAgentUserId } from "../lib/credential-class.js";
 import { ensureComputerEnrolled } from "../lib/device-connect.js";
 import { checkAgentBinding } from "../lib/agent-binding.js";
@@ -81,7 +82,7 @@ import {
 import { findOnPath, startTokenBroker, writeGithubHelpers, type TokenBroker } from "./worker-github-broker.js";
 import { claimRun, heldRoomLine, SUPERSEDED_ROOM_LINE, type RunClaim } from "./worker-claim.js";
 import { cliOutdatedLine, OUTDATED_POLL_MS } from "../lib/cli-outdated.js";
-import { TRUSTED_FOLDERS_ENV } from "./waker-env.js";
+import { TRUSTED_FOLDERS_ENV, WOKEN_FOR_ENV } from "./waker-env.js";
 import { ensureTreeFolder, sweepTreeFolder, treeFolderFor, type GitFn } from "./worker-worktrees.js";
 import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS, ENDED_SAY_AFTER_MS, parseInterval } from "./worker-timeouts.js";
 import {
@@ -112,8 +113,12 @@ import {
 } from "./worker-state.js";
 import {
   CLAUDE_HARNESS,
+  acceptPendingWake,
   checkEnginePin,
   engineLine,
+  pendingWake,
+  shownCommand,
+  wakeApprovedOnPod,
   renderWakeArgs,
   resolveWorkerEngine,
   stripWakeEnv,
@@ -294,6 +299,29 @@ function findKey(x: unknown, key: string): unknown {
 }
 
 /**
+ * One line in a session's room, said once (its `idempotencyKey`: a retry of a
+ * post that landed returns that post), in the room given or the one the
+ * session's read names. THROWS on a failed read or post: the caller says it.
+ */
+export async function postSessionRoomLine(
+  mcp: McpCallClient,
+  sessionId: string,
+  content: string,
+  idempotencyKey: string,
+  room?: string
+): Promise<void> {
+  let channelId: unknown = room;
+  if (!channelId) {
+    const s = await mcp.call("synap_get_session", { sessionId, detail: "lean" });
+    if (s.isError) throw new Error(`get_session refused: ${s.text.slice(0, 160)}`);
+    channelId = findKey(JSON.parse(s.text), "channelId");
+  }
+  if (typeof channelId !== "string" || !channelId) throw new Error("the session has no room");
+  const p = await mcp.call("synap_post_message", { channelId, kind: "update", content, idempotencyKey });
+  if (p.isError) throw new Error(`post refused: ${p.text.slice(0, 160)}`);
+}
+
+/**
  * A run that failed BEFORE Claude started (no Claude session: an expired login,
  * exhausted credits) is relaunched after 30 min, then 1 h, 2 h and 4 h, enough
  * to outlast a credit reset. A run Claude did start is resumed only by a room
@@ -446,6 +474,49 @@ export function trustedFoldersFrom(
     .map((f) => (f === "~" ? home : f.startsWith("~/") ? path.join(home, f.slice(2)) : f))
     .filter((f) => path.isAbsolute(f));
   return { folders };
+}
+
+/**
+ * Who the waker started this worker for (`SYNAP_WOKEN_FOR`): the agent's name
+ * on the pod and the sessions. Absent = started by hand (nothing to tell). A
+ * value that cannot be read is a `problem`, never a guess.
+ */
+export function wokenForFrom(value: string | undefined): { name?: string; sessions: string[]; problem?: string } {
+  if (value === undefined) return { sessions: [] };
+  let v: { name?: unknown; sessions?: unknown } | undefined;
+  try {
+    v = JSON.parse(value) as typeof v;
+  } catch {
+    v = undefined;
+  }
+  if (!v || !Array.isArray(v.sessions) || !v.sessions.every((x) => typeof x === "string")) {
+    return { sessions: [], problem: `${WOKEN_FOR_ENV} cannot be read: the sessions this worker was started for are not told` };
+  }
+  return { name: typeof v.name === "string" && v.name ? v.name : undefined, sessions: v.sessions as string[] };
+}
+
+/**
+ * A changed wake the person approved on the pod was taken here (the pin
+ * followed): ONE line in each session the worker was woken for, so the room
+ * knows what runs now. Said once per session and command (its idempotency
+ * key); a failed post is said in the log, never the start's failure.
+ */
+export async function sayRepinInRooms(
+  mcp: McpCallClient,
+  woken: { name?: string; sessions: string[] },
+  agent: string,
+  change: { from: string; to: string },
+  home: string,
+  log: (line: string) => void
+): Promise<void> {
+  const line = `${woken.name ?? agent} now runs ${shownCommand(change.to, home)} (was ${shownCommand(change.from, home)}), approved on the pod`;
+  for (const sessionId of woken.sessions) {
+    try {
+      await postSessionRoomLine(mcp, sessionId, line, itemIdempotencyKey("wake-repinned", { sessionId, to: change.to }));
+    } catch (err) {
+      log(`session ${sessionId}: could not say the new command in its room: ${(err as Error).message}`);
+    }
+  }
 }
 
 /** `p` with symlinks resolved as far as it exists (a run's folder is made only at launch). */
@@ -1340,15 +1411,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
    */
   const postRoomLine = async (sessionId: string, content: string, idempotencyKey: string, room?: string): Promise<boolean> => {
     try {
-      let channelId: unknown = room;
-      if (!channelId) {
-        const s = await deps.mcp.call("synap_get_session", { sessionId, detail: "lean" });
-        if (s.isError) throw new Error(`get_session refused: ${s.text.slice(0, 160)}`);
-        channelId = findKey(JSON.parse(s.text), "channelId");
-      }
-      if (typeof channelId !== "string" || !channelId) throw new Error("the session has no room");
-      const p = await deps.mcp.call("synap_post_message", { channelId, kind: "update", content, idempotencyKey });
-      if (p.isError) throw new Error(`post refused: ${p.text.slice(0, 160)}`);
+      await postSessionRoomLine(deps.mcp, sessionId, content, idempotencyKey, room);
       return true;
     } catch (err) {
       log(`session ${sessionId}: could not say so in its room: ${(err as Error).message}`);
@@ -2516,7 +2579,13 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   // What starts its runs: the agent's template, as the pod names it (never a guess, never Claude by default).
   const engine = await resolveWorkerEngine(agent, mcp, selfAgentId, process.env.PATH);
   // What the pod serves becomes a program run HERE: only the command this computer agreed to (the pin).
-  const pin = checkEnginePin(os.homedir(), agent, engine);
+  const pin = checkEnginePin(os.homedir(), agent, engine, { approvedOnPod: () => wakeApprovedOnPod(engine) });
+  if (pin.status === "accepted") {
+    say(`${agent}'s wake changed on your pod (approved there): now runs ${pin.to}`);
+    const woken = wokenForFrom(process.env[WOKEN_FOR_ENV]);
+    if (woken.problem) say(woken.problem);
+    await sayRepinInRooms(mcp, woken, agent, pin, os.homedir(), say);
+  }
   if (pin.status === "pinned") say(`recorded what runs for ${agent}: ${engineLine(engine)} (~/.synap/worker/${agent}/engine.json)`);
   if (pin.status === "version") say(`${agent}'s template moved from ${pin.from ?? "built in"} to ${pin.to ?? "built in"}; the same command runs`);
   // The folders this computer's person trusts beside the worker's own (the waker passes them from the pod).
@@ -2661,6 +2730,67 @@ export async function hostOnlyCommand(opts: Pick<WorkerOptions, "once" | "hostCo
     stopReporting();
     stopSender();
   }
+}
+
+/**
+ * `synap worker accept --agent <name>`: this computer accepts the command a
+ * start of the agent was refused for, EXACTLY as that start recorded it
+ * (`engine.pending.json`; nothing is resolved again here, so the terminal's
+ * PATH plays no part). It shows the old and new command with its fingerprint
+ * and asks on a terminal; `--expect <hash>` accepts only the command the
+ * refusal named, and `--yes` (for a script) needs it. It does nothing else: no
+ * service, no login item.
+ */
+export async function workerAcceptCommand(
+  opts: { agent?: string; yes?: boolean; expect?: string },
+  deps: {
+    home?: string;
+    isTTY?: boolean;
+    confirm?: (question: string) => Promise<boolean>;
+    log?: (line: string) => void;
+    /** Why `agent` is not a saved agent here, or null (`unknownAgentMessage`). */
+    unknown?: (agent: string) => string | null;
+  } = {}
+): Promise<void> {
+  const agent = opts.agent;
+  if (!agent) throw new Error("Name the agent: `synap worker accept --agent <name>`.");
+  // It names a folder under ~/.synap/worker: one path component, a saved agent.
+  if (!AGENT_NAME.test(agent)) throw new Error(`"${agent}" is not an agent name (letters, digits, ".", "_" and "-").`);
+  const unknown = (deps.unknown ?? unknownAgentMessage)(agent);
+  if (unknown) throw new Error(unknown);
+  const home = deps.home ?? os.homedir();
+  const log = deps.log ?? ((l: string) => console.log(l));
+  const { from, pending } = pendingWake(home, agent);
+  if (!pending) {
+    throw new Error(
+      `Nothing is waiting to be accepted for ${agent} on this computer: a new command waits here only after a start of ${agent} was refused for it (the refusal names it and its fingerprint).`
+    );
+  }
+  const to = shownCommand(pending.to, home);
+  if (opts.expect && opts.expect !== pending.hash) {
+    throw new Error(
+      `The command waiting for ${agent} is ${to} (${pending.hash}), not the one you were shown (${opts.expect}). Nothing changed: read the new command, then accept it with \`synap worker accept --agent ${agent} --expect ${pending.hash}\`.`
+    );
+  }
+  if (opts.yes && !opts.expect) {
+    throw new Error(`Nothing changed: --yes accepts only the command you name: \`synap worker accept --agent ${agent} --expect ${pending.hash} --yes\`.`);
+  }
+  log(`${agent} on this computer: ${from ? shownCommand(from, home) : "nothing recorded"} → ${to} (${pending.hash})`);
+  if (!opts.yes) {
+    if (!(deps.isTTY ?? (process.stdin.isTTY === true && process.stdout.isTTY === true))) {
+      throw new Error(`Nothing changed: confirm with \`synap worker accept --agent ${agent} --expect ${pending.hash} --yes\`, or run it in a terminal.`);
+    }
+    const confirm =
+      deps.confirm ??
+      (async (question: string) => {
+        const prompts = (await import("prompts")).default;
+        const { ok } = await prompts({ type: "confirm", name: "ok", message: question, initial: false });
+        return ok === true;
+      });
+    if (!(await confirm(`Run ${to} for ${agent} on this computer from now on?`))) return void log("Nothing changed.");
+  }
+  acceptPendingWake(home, agent, pending.hash);
+  log(`This computer now runs ${to} for ${agent}.`);
 }
 
 /**

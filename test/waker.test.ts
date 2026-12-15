@@ -26,6 +26,11 @@ import {
   wakerNotSupportedMessage,
   wakerUnitPath,
   workerLogName,
+  stoppedLine,
+  wakerWorkerStart,
+  postAsAgent,
+  workerEnvFromWaker,
+  stderrReasonKeeper,
   installWakerAfterInit,
   restartWakerService,
   startWakerHostRunner,
@@ -744,5 +749,208 @@ describe("the waker is the computer's ONE host runner (its lease never waits beh
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+});
+
+describe("a worker that stops before the work says why: in the waker's log and in the session's room (finding e538c0b8)", () => {
+  const PIN_LINE =
+    "This computer has not accepted codex's new command yet: /bin/codex exec {prompt} → /bin/codex exec --skip-git-repo-check {prompt}. Accept it with `synap worker accept --agent codex --expect 0123abcd4567` on this computer.";
+  const wakerFor = (
+    exits: Array<{ code: number | null; err: string | null }>,
+    tellRoom?: (n: string, s: string, l: string, k: string) => Promise<void>,
+    launched: (name: string, sinceMs: number) => ReadonlySet<string> = () => new Set()
+  ) => {
+    const lines: string[] = [];
+    const started: Array<{ trustedFolders?: string[] | null; wokenFor?: { name: string; sessions: string[] } } | undefined> = [];
+    let i = 0;
+    const w = createWaker({
+      podUrl: "https://p",
+      computerKey: "k",
+      fetchImpl: pod([list({ computer: { id: "m-1", name: "Antoine's Mac" }, agents: [{ agentUserId: "a-1", name: "Codex", sessions: [{ id: "s-1" }, { id: "s-2" }] }] })]).fetchImpl,
+      saved: () => new Map([["a-1", "codex"]]),
+      startWorker: (_name, run) => {
+        started.push(run);
+        const e = exits[Math.min(i++, exits.length - 1)]!;
+        return { done: Promise.resolve(e.code), lastError: () => e.err };
+      },
+      now: () => Date.now() + i * REWAKE_MS * 2,
+      say: (l) => lines.push(l),
+      tellRoom,
+      launched,
+    });
+    return { w, lines, started };
+  };
+
+  it("exit 1: the log names its last stderr line, and each session it was woken for hears it once, as the agent", async () => {
+    const posts: Array<{ name: string; sessionId: string; line: string; key: string }> = [];
+    const { w, lines, started } = wakerFor([{ code: 1, err: PIN_LINE }], async (name, sessionId, line, key) => void posts.push({ name, sessionId, line, key }));
+    await w.tick();
+    await w.waitForWorkers();
+    // The worker is told who it was woken for (it says an approved new command in those rooms).
+    expect(started[0]?.wokenFor).toEqual({ name: "Codex", sessions: ["s-1", "s-2"] });
+    expect(lines).toContain(`codex's worker exited 1: ${PIN_LINE}`);
+    expect(posts.map((p) => [p.name, p.sessionId, p.line])).toEqual([
+      ["codex", "s-1", `Codex did not start on Antoine's Mac: ${PIN_LINE}`],
+      ["codex", "s-2", `Codex did not start on Antoine's Mac: ${PIN_LINE}`],
+    ]);
+    expect(new Set(posts.map((p) => p.key)).size).toBe(2);
+  });
+
+  it("the same failure on a later wake posts with the same key (one line in the room, never one per wake)", async () => {
+    const keys: string[] = [];
+    const { w } = wakerFor([{ code: 1, err: PIN_LINE }], async (_n, sessionId, _l, key) => void (sessionId === "s-1" && keys.push(key)));
+    await w.tick();
+    await w.waitForWorkers();
+    await w.tick(); // REWAKE_MS later: woken again for follow-ups, fails the same way
+    await w.waitForWorkers();
+    expect(keys).toHaveLength(2);
+    expect(keys[0]).toBe(keys[1]);
+  });
+
+  it("a clean exit, a stop (no code) or a failure that said nothing posts nothing; a failed post is said, never thrown", async () => {
+    const posted: string[] = [];
+    for (const e of [{ code: 0, err: "noise" }, { code: null, err: "killed" }, { code: 1, err: null }]) {
+      const { w } = wakerFor([e], async (_n, s) => void posted.push(s));
+      await w.tick();
+      await w.waitForWorkers();
+    }
+    expect(posted).toEqual([]);
+    const { w, lines } = wakerFor([{ code: 1, err: "boom" }], async () => {
+      throw new Error("post refused: 403");
+    });
+    await w.tick();
+    await w.waitForWorkers();
+    expect(lines).toContain("codex's worker exited 1: boom");
+    expect(lines).toContain("session s-1: could not say why codex stopped: post refused: 403");
+  });
+
+  it("the room line is scrubbed and capped: no terminal escapes, no token", async () => {
+    const posts: string[] = [];
+    const { w } = wakerFor([{ code: 1, err: `\x1b[31mError: ghp_${"a".repeat(36)} refused\x1b[0m` }], async (_n, _s, line) => void posts.push(line));
+    await w.tick();
+    await w.waitForWorkers();
+    expect(posts[0]).not.toContain("\x1b");
+    expect(posts[0]).not.toContain(`ghp_${"a".repeat(36)}`);
+    expect(stoppedLine("Codex", null, "x", true)).toBe("Codex did not start: x");
+  });
+
+  it("a session whose run launched hears \"stopped\", not \"did not start\"; a state it cannot read says stopped, and is logged", async () => {
+    const posts: Array<[string, string]> = [];
+    const { w } = wakerFor([{ code: 1, err: "boom" }], async (_n, s, l) => void posts.push([s, l]), () => new Set(["s-2"]));
+    await w.tick();
+    await w.waitForWorkers();
+    expect(posts).toEqual([
+      ["s-1", "Codex did not start on Antoine's Mac: boom"],
+      ["s-2", "Codex stopped on Antoine's Mac: boom"],
+    ]);
+    const unreadable: Array<[string, string]> = [];
+    const r = wakerFor([{ code: 1, err: "boom" }], async (_n, s, l) => void unreadable.push([s, l]), () => {
+      throw new Error("bad json");
+    });
+    await r.w.tick();
+    await r.w.waitForWorkers();
+    expect(unreadable.map(([, l]) => l)).toEqual(["Codex stopped on Antoine's Mac: boom", "Codex stopped on Antoine's Mac: boom"]);
+    expect(r.lines.some((l) => l.includes("worker state could not be read (bad json)"))).toBe(true);
+  });
+
+  it("the worker's environment carries who it was woken for, and never one inherited from the waker", () => {
+    const env = workerEnvFromWaker({ SYNAP_WOKEN_FOR: "stale" }, false, null, { name: "Codex", sessions: ["s-1"] });
+    expect(JSON.parse(env.SYNAP_WOKEN_FOR!)).toEqual({ name: "Codex", sessions: ["s-1"] });
+    expect(workerEnvFromWaker({ SYNAP_WOKEN_FOR: "stale" }, false, null).SYNAP_WOKEN_FOR).toBeUndefined();
+  });
+
+  it("postAsAgent posts with the agent's key on its OWN pod only, and the key never reaches the room", async () => {
+    const calls: Array<{ pod: string; key: string; tool: string; args: Record<string, unknown> }> = [];
+    const mcpFor = (pod: string, key: string) => ({
+      call: async (tool: string, args: Record<string, unknown> = {}) => {
+        calls.push({ pod, key, tool, args });
+        return { isError: false, text: tool === "synap_get_session" ? JSON.stringify({ session: { channelId: "room-1" } }) : "{}" };
+      },
+    });
+    const KEY = "agentkey-secret-0123456789";
+    const profile = (name: string) => (name === "codex" ? { apiKey: KEY, podName: "team" } : null);
+    const input = { name: "codex", wakerPodUrl: "https://Pod.Example/", sessionId: "s-1", line: `Codex did not start: bad key ${KEY}`, idempotencyKey: "k-1" };
+    await postAsAgent(input, { profile, podUrlOf: () => "https://pod.example", mcpFor });
+    const post = calls.find((c) => c.tool === "synap_post_message")!;
+    expect(post).toMatchObject({ pod: "https://pod.example", key: KEY, args: { channelId: "room-1", idempotencyKey: "k-1" } });
+    expect(String(post.args.content)).not.toContain(KEY);
+  });
+
+  it("postAsAgent never sends a session of this pod to an agent saved for another pod, nor without a key", async () => {
+    const calls: string[] = [];
+    const mcpFor = () => ({
+      call: async (tool: string) => {
+        calls.push(tool);
+        return { isError: false, text: JSON.stringify({ channelId: "room-1" }) };
+      },
+    });
+    const profile = (name: string) => (name === "codex" ? { apiKey: "agentkey-secret-0123456789", podName: "team" } : null);
+    const input = { name: "codex", wakerPodUrl: "https://Pod.Example/", sessionId: "s-1", line: "Codex did not start: x", idempotencyKey: "k-1" };
+    await expect(postAsAgent(input, { profile, podUrlOf: () => "https://other.example", mcpFor })).rejects.toThrow(/saved for https:\/\/other\.example, not https:\/\/Pod\.Example\/: nothing was posted/);
+    await expect(postAsAgent({ ...input, name: "ghost" }, { profile, podUrlOf: () => "https://pod.example", mcpFor })).rejects.toThrow(/no key is saved for ghost/);
+    expect(calls).toEqual([]);
+  });
+
+  it("a crash Node printed: the reason is its Error line, not the stack frames or the Node.js trailer", () => {
+    const k = stderrReasonKeeper();
+    k.push("file:///x/index.js:3\n    throw new TypeError(\"bad wake\");\n    ^\n\nTypeError: bad wake\n    at file:///x/index.js:3:11\n\nNode.js v22.18.0\n");
+    expect(k.last()).toBe("TypeError: bad wake");
+  });
+
+  it("the reason is the last error line, not the hint or help lines after it; else the last line; across chunks", () => {
+    const k = stderrReasonKeeper();
+    expect(k.last()).toBeNull();
+    k.push("first line\nsecond ");
+    k.push("half\n\n");
+    expect(k.last()).toBe("second half");
+    k.push("  ✗ codex's wake ");
+    k.push("refused\n    Need help? Open a ticket: https://x\n");
+    expect(k.last()).toBe("codex's wake refused");
+    k.push("\u001b[31m  ✗ later error\u001b[0m");
+    expect(k.last()).toBe("later error");
+  });
+
+  it("the reason is the LAST reason line in order of appearance: an error-mark line or an Error line, whichever came later", () => {
+    const a = stderrReasonKeeper();
+    a.push("TypeError: early\n  ✗ later refusal\n    Need help? https://x\n");
+    expect(a.last()).toBe("later refusal");
+    const b = stderrReasonKeeper();
+    b.push("  ✗ early refusal\nRangeError: later crash\n    at x (y.js:1:1)\n\nNode.js v22.18.0\n");
+    expect(b.last()).toBe("RangeError: later crash");
+  });
+
+  it("synap waker's own start passes who the worker was woken for into its environment (the glue, end to end)", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "waker-glue-"));
+    const script = path.join(home, "fake-synap.mjs");
+    fs.writeFileSync(script, `process.stdout.write(JSON.stringify({ woken: process.env.SYNAP_WOKEN_FOR, trusted: process.env.SYNAP_TRUSTED_FOLDERS }));\n`);
+    const start = wakerWorkerStart([], false, (name, extra, ctx) => spawnWorker(name, extra, { ...ctx, nodePath: process.execPath, synapPath: script, home }));
+    const w = start("codex", { trustedFolders: ["/srv/code"], wokenFor: { name: "Codex", sessions: ["s-1", "s-2"] } });
+    expect(await w.done).toBe(0);
+    const seen = JSON.parse(fs.readFileSync(path.join(home, ".synap", "waker", "codex.log"), "utf8"));
+    expect(JSON.parse(seen.woken)).toEqual({ name: "Codex", sessions: ["s-1", "s-2"] });
+    expect(JSON.parse(seen.trusted)).toEqual(["/srv/code"]);
+  });
+
+  it("spawnWorker: a real uncaught throw in the worker gives its Error line as the reason", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "waker-spawn-throw-"));
+    const script = path.join(home, "fake-synap.mjs");
+    fs.writeFileSync(script, `throw new RangeError("the wake is not one");\n`);
+    const w = spawnWorker("codex", [], { nodePath: process.execPath, synapPath: script, home });
+    expect(await w.done).toBe(1);
+    expect(w.lastError()).toBe("RangeError: the wake is not one");
+  });
+
+  it("spawnWorker: a real worker's stderr reaches its log AND its last line is kept", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "waker-spawn-err-"));
+    const script = path.join(home, "fake-synap.mjs");
+    // The shape a synap prints when a command throws: the error line, then the help footer.
+    const stderr = `first\n  ✗ ${PIN_LINE}\n    Need help? Open a ticket: https://synap.live/support\n`;
+    fs.writeFileSync(script, `process.stdout.write("out\\n"); process.stderr.write(${JSON.stringify(stderr)}); process.exitCode = 1;\n`);
+    const w = spawnWorker("codex", [], { nodePath: process.execPath, synapPath: script, home });
+    expect(await w.done).toBe(1);
+    expect(w.lastError()).toBe(PIN_LINE);
+    const log = fs.readFileSync(path.join(home, ".synap", "waker", "codex.log"), "utf8");
+    expect(log).toContain("out\n");
+    expect(log).toContain(PIN_LINE);
   });
 });

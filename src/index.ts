@@ -1473,6 +1473,16 @@ worker
   });
 
 worker
+  .command("accept")
+  .description("Accept the command a refused start left waiting for this agent: this computer runs it from now on")
+  .option("--expect <hash>", "Accept only the command with this fingerprint (the one the refusal line named)")
+  .option("-y, --yes", "Accept without asking (for a script; needs --expect)")
+  .action(async (opts: { expect?: string; yes?: boolean }, cmd: Command) => {
+    const { workerAcceptCommand } = await import("./commands/worker.js");
+    await workerAcceptCommand({ agent: cmd.optsWithGlobals().agent, expect: opts.expect, yes: opts.yes });
+  });
+
+worker
   .command("start")
   .description("Start the agent's login service (every agent's when no --agent)")
   .action(async (_opts: unknown, cmd: Command) => {
