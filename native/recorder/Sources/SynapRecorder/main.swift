@@ -189,8 +189,15 @@ RecorderPaths.current.ensureAppRoot()
 // (an earlier install's recorder finishing its clip while it is retired), then
 // quits with a FAILURE code, so launchd (restart on failure) tries again
 // instead of reading a clean exit as "stay stopped".
+// Dec 2026: a hand-installed older copy held the lock and Synap's copy looped
+// exit 75 for days, silently. So, before the wait, Synap's copy asks an older
+// hand-installed copy to quit (`copiesToAskToQuit`), and a copy still blocked
+// after the wait says so in state.json: who holds the lock and what to do.
 let lockFD = open(RecorderPaths.current.lock.path, O_CREAT | O_RDWR, 0o600)
 var locked = lockFD >= 0 && flock(lockFD, LOCK_EX | LOCK_NB) == 0
+if !locked && lockFD >= 0 {
+    askOlderCopiesToQuit()
+}
 var lockTries = 0
 while !locked && lockFD >= 0 && lockTries < 30 {
     sleep(1)
@@ -198,7 +205,7 @@ while !locked && lockFD >= 0 && lockTries < 30 {
     locked = flock(lockFD, LOCK_EX | LOCK_NB) == 0
 }
 if !locked {
-    appendLog("another Synap Recorder is running: this copy quits (exit 75, launchd retries)")
+    sayBlocked()
     exit(75)
 }
 
@@ -207,6 +214,65 @@ let appDelegate = AppDelegate()
 application.delegate = appDelegate
 application.setActivationPolicy(.accessory)
 application.run()
+
+/// The tools folder (`{tools}`, ~/.synap/tools/opt): the parent of this capability's folder.
+func toolsFolder() -> String {
+    RecorderPaths.current.toolDir.deletingLastPathComponent().resolvingSymlinksInPath().path
+}
+
+/// The other running Synap Recorders (this bundle id), this process left out: each one's bundle path and the
+/// version its Info.plist says (nil when unreadable).
+func otherRecorderCopies() -> [(copy: RecorderCopy, app: NSRunningApplication)] {
+    let me = ProcessInfo.processInfo.processIdentifier
+    let bundleId = Bundle.main.bundleIdentifier ?? "live.synap.recorder"
+    return NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).compactMap { app in
+        guard app.processIdentifier != me, !app.isTerminated else { return nil }
+        let url = app.bundleURL?.resolvingSymlinksInPath()
+        let info = url.flatMap { NSDictionary(contentsOf: $0.appendingPathComponent("Contents/Info.plist")) }
+        let version = info?["CFBundleShortVersionString"] as? String
+        return (RecorderCopy(pid: app.processIdentifier, path: url?.path ?? "", version: version), app)
+    }
+}
+
+/// Before the lock wait: the copy Synap started (`--settings`) asks each older hand-installed copy to quit,
+/// politely (`terminate()`: it finishes like a Quit from its menu; never a forced kill). The rule is
+/// `copiesToAskToQuit` (RecorderCore).
+func askOlderCopiesToQuit() {
+    let others = otherRecorderCopies()
+    guard !others.isEmpty else { return }
+    let own = RecorderCopy(pid: ProcessInfo.processInfo.processIdentifier,
+                           path: Bundle.main.bundleURL.resolvingSymlinksInPath().path, version: recorderVersion)
+    let managedByPod = RecorderPaths.current.toolSettingsOverride != nil
+    for copy in copiesToAskToQuit(own: own, ownManagedByPod: managedByPod, toolsFolder: toolsFolder(), others: others.map { $0.copy }) {
+        let sent = others.first { $0.copy.pid == copy.pid }?.app.terminate() ?? false
+        appendLog("asked an older Synap Recorder to quit (\(copy.path), version \(copy.version ?? "unknown"), pid \(copy.pid)): "
+            + (sent ? "request sent" : "the request could not be sent") + "; this copy (\(recorderVersion)) waits for the lock")
+    }
+}
+
+/// After the wait, the lock still held: the copy Synap started writes state.json (`stopped`, the holder named,
+/// what to do) so Synap shows it, then quits (exit 75, launchd retries). Never over the state of another copy
+/// of Synap's own (inside the tools folder): that one is running and writes its own.
+func sayBlocked() {
+    let paths = RecorderPaths.current
+    let tools = toolsFolder()
+    let others = otherRecorderCopies().map { $0.copy }
+    let holder = others.first { !isInside($0.path, folder: tools) } ?? others.first
+    let reason = otherRecorderRunningReason(holder)
+    var isDir: ObjCBool = false
+    guard paths.toolSettingsOverride != nil,
+          FileManager.default.fileExists(atPath: paths.toolDir.path, isDirectory: &isDir), isDir.boolValue else {
+        appendLog("blocked: \(reason) (not started by Synap: no state.json written); this copy quits (exit 75, launchd retries)")
+        return
+    }
+    if let own = others.first(where: { isInside($0.path, folder: tools) }) {
+        appendLog("blocked: Synap's own copy is running (\(own.path), pid \(own.pid)): it writes state.json; this copy quits (exit 75, launchd retries)")
+        return
+    }
+    let since = previousToolStateSince(try? Data(contentsOf: paths.toolState), state: .stopped, reason: reason) ?? Date()
+    let written = writeToolStateFile(toolStateJSON(state: .stopped, reason: reason, since: since), paths: paths)
+    appendLog("blocked: \(reason) (state.json \(written ? "written" : "NOT written")); this copy quits (exit 75, launchd retries)")
+}
 
 /// An app's icon as the contract's small picture: 32×32 PNG, `data:image/png;base64,…`
 /// (about 1 to 3 KB each; `appChoicesJSON` keeps the whole list under the runner's 64 KB).
