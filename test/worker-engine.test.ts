@@ -15,8 +15,10 @@ import { createWorker, sayRepinInRooms, wokenForFrom, workerAcceptCommand } from
 import { deadRunSentence, scrubRunOutput, withKeptTrees } from "../src/commands/worker-run-report.js";
 import {
   WakeNotAcceptedError,
-  acceptEnginePin,
+  acceptPendingWake,
   checkEnginePin,
+  enginePendingPath,
+  pendingWake,
   enginePinPath,
   engineFor,
   renderWakeArgs,
@@ -472,7 +474,7 @@ describe("the pin: this computer runs only the command it agreed to", () => {
     expect(() => checkEnginePin(home, "hermes-mac", hermes(), { approvedOnPod: failing })).toThrow(/approval check failed/);
     // An unreadable pin is never re-pinned, approved or not.
     fs.writeFileSync(enginePinPath(home, "hermes-mac"), "{not json");
-    expect(() => checkEnginePin(home, "hermes-mac", changed, { approvedOnPod: () => true })).toThrow(/cannot be read\. Run `synap worker accept --agent hermes-mac`/);
+    expect(() => checkEnginePin(home, "hermes-mac", changed, { approvedOnPod: () => true })).toThrow(/cannot be read\. Run `synap worker accept --agent hermes-mac --expect [0-9a-f]{12}`/);
   });
 
   it("approved on the pod and updated, another program path, template or kind still asks: only the argv may change unasked", () => {
@@ -519,17 +521,38 @@ describe("the pin: this computer runs only the command it agreed to", () => {
     expect(wakeApprovedOnPod({ ...hermes(), source: undefined, official: true })).toBe(false);
   });
 
-  it("`synap worker accept` re-pins to what the pod serves now and says what it ran before", () => {
+  it("a refused start leaves the command it wanted waiting beside the pin; accepting pins EXACTLY that, by its fingerprint", () => {
     const home = os.homedir();
-    expect(acceptEnginePin(home, "hermes-mac", hermes())).toEqual({ from: null, to: `${hermesBin()} chat -q {prompt}` });
+    checkEnginePin(home, "hermes-mac", hermes());
     const changed = hermes({ args: ["chat", "--yolo", "-q", "{prompt}"] });
     expect(() => checkEnginePin(home, "hermes-mac", changed)).toThrow(WakeNotAcceptedError);
-    expect(acceptEnginePin(home, "hermes-mac", changed)).toEqual({ from: `${hermesBin()} chat -q {prompt}`, to: `${hermesBin()} chat --yolo -q {prompt}` });
-    expect(checkEnginePin(home, "hermes-mac", changed)).toEqual({ status: "same" });
-    // A record it cannot read is named, then replaced.
-    fs.writeFileSync(enginePinPath(home, "hermes-mac"), "{not json");
-    expect(acceptEnginePin(home, "hermes-mac", hermes()).from).toMatch(/^a record that could not be read \(/);
+    const waiting = JSON.parse(fs.readFileSync(enginePendingPath(home, "hermes-mac"), "utf8"));
+    expect(waiting).toMatchObject({ program: "hermes", programPath: hermesBin(), args: ["chat", "--yolo", "-q", "{prompt}"] });
+    const hash = wakeHash(pinFor(changed));
+    expect(pendingWake(home, "hermes-mac")).toMatchObject({ from: `${hermesBin()} chat -q {prompt}`, pending: { hash, to: `${hermesBin()} chat --yolo -q {prompt}` } });
+    // Another fingerprint: nothing changes.
+    expect(() => acceptPendingWake(home, "hermes-mac", "000000000000")).toThrow(/is [0-9a-f]{12}, not 000000000000: nothing changed/);
+    // The waiting record is what is pinned, never a command resolved again (a different path in it stays).
+    fs.writeFileSync(enginePendingPath(home, "hermes-mac"), JSON.stringify({ ...waiting, programPath: "/opt/elsewhere/hermes" }));
+    const otherHash = pendingWake(home, "hermes-mac").pending!.hash;
+    expect(acceptPendingWake(home, "hermes-mac", otherHash)).toMatchObject({ programPath: "/opt/elsewhere/hermes" });
+    expect(JSON.parse(fs.readFileSync(enginePinPath(home, "hermes-mac"), "utf8")).programPath).toBe("/opt/elsewhere/hermes");
+    expect(fs.existsSync(enginePendingPath(home, "hermes-mac"))).toBe(false);
+    expect(() => acceptPendingWake(home, "hermes-mac", otherHash)).toThrow(/Nothing is waiting to be accepted for hermes-mac/);
+  });
+
+  it("a start that runs clears what was waiting; an unreadable pin leaves the wanted command waiting, named by its fingerprint", () => {
+    const home = os.homedir();
+    checkEnginePin(home, "hermes-mac", hermes());
+    expect(() => checkEnginePin(home, "hermes-mac", hermes({ args: ["x", "{prompt}"] }))).toThrow(WakeNotAcceptedError);
+    expect(fs.existsSync(enginePendingPath(home, "hermes-mac"))).toBe(true);
     expect(checkEnginePin(home, "hermes-mac", hermes())).toEqual({ status: "same" });
+    expect(fs.existsSync(enginePendingPath(home, "hermes-mac"))).toBe(false);
+    fs.writeFileSync(enginePinPath(home, "hermes-mac"), "{not json");
+    expect(() => checkEnginePin(home, "hermes-mac", hermes())).toThrow(
+      new RegExp(`cannot be read\\. Run \`synap worker accept --agent hermes-mac --expect ${wakeHash(pinFor(hermes()))}\``)
+    );
+    expect(pendingWake(home, "hermes-mac")).toMatchObject({ from: expect.stringMatching(/^a record that could not be read \(/), pending: { hash: wakeHash(pinFor(hermes())) } });
   });
 
   it("an unreadable pin is refused, never silently re-pinned", () => {
@@ -541,7 +564,7 @@ describe("the pin: this computer runs only the command it agreed to", () => {
   });
 });
 
-describe("`synap worker accept`: shows the change, asks, accepts exactly what was shown", () => {
+describe("`synap worker accept`: shows the waiting change, asks, accepts exactly what was shown", () => {
   const engine = (args: string[]): WorkerEngine => ({
     kind: "program",
     template: "hermes",
@@ -560,7 +583,6 @@ describe("`synap worker accept`: shows the change, asks, accepts exactly what wa
     await workerAcceptCommand(
       { agent: "hermes-mac", ...opts },
       {
-        engine: async () => engine(["chat", "--yolo", "{prompt}"]),
         isTTY: deps.isTTY ?? true,
         confirm: async (q) => {
           asked.push(q);
@@ -574,7 +596,11 @@ describe("`synap worker accept`: shows the change, asks, accepts exactly what wa
   const pinnedArgs = () => JSON.parse(fs.readFileSync(enginePinPath(os.homedir(), "hermes-mac"), "utf8")).args;
   const NEW = wakeHash(pinFor(engine(["chat", "--yolo", "{prompt}"])));
 
-  beforeEach(() => writeEnginePin(os.homedir(), "hermes-mac", engine(["chat", "{prompt}"])));
+  beforeEach(() => {
+    // A start pinned the old command, then a start was refused for the new one: it waits.
+    writeEnginePin(os.homedir(), "hermes-mac", engine(["chat", "{prompt}"]));
+    expect(() => checkEnginePin(os.homedir(), "hermes-mac", engine(["chat", "--yolo", "{prompt}"]))).toThrow(WakeNotAcceptedError);
+  });
 
   it("on a terminal: shows old → new with its fingerprint and asks; No changes nothing, yes accepts", async () => {
     const no = await run({}, { answer: false });
@@ -587,21 +613,28 @@ describe("`synap worker accept`: shows the change, asks, accepts exactly what wa
     expect(pinnedArgs()).toEqual(["chat", "--yolo", "{prompt}"]);
   });
 
-  it("no terminal: refused without --yes; --yes accepts without asking", async () => {
+  it("no terminal: refused without --yes; --yes needs --expect; with both it accepts without asking", async () => {
     await expect(run({}, { isTTY: false })).rejects.toThrow(/Nothing changed: confirm with `synap worker accept --agent hermes-mac --expect [0-9a-f]{12} --yes`/);
+    await expect(run({ yes: true }, { isTTY: false })).rejects.toThrow(/--yes accepts only the command you name/);
     expect(pinnedArgs()).toEqual(["chat", "{prompt}"]);
-    const r = await run({ yes: true }, { isTTY: false });
+    const r = await run({ yes: true, expect: NEW }, { isTTY: false });
     expect(r.asked).toEqual([]);
     expect(pinnedArgs()).toEqual(["chat", "--yolo", "{prompt}"]);
   });
 
   it("--expect: only the command the refusal named; another one changes nothing", async () => {
     await expect(run({ yes: true, expect: "000000000000" })).rejects.toThrow(
-      new RegExp(`not the command you were shown \\(000000000000\\)\\. Nothing changed: .*--expect ${NEW}`)
+      new RegExp(`not the one you were shown \\(000000000000\\)\\. Nothing changed: .*--expect ${NEW}`)
     );
     expect(pinnedArgs()).toEqual(["chat", "{prompt}"]);
     await run({ yes: true, expect: NEW });
     expect(pinnedArgs()).toEqual(["chat", "--yolo", "{prompt}"]);
+  });
+
+  it("nothing waiting: said, nothing changed", async () => {
+    fs.rmSync(enginePendingPath(os.homedir(), "hermes-mac"));
+    await expect(run({ yes: true, expect: NEW })).rejects.toThrow(/^Nothing is waiting to be accepted for hermes-mac on this computer/);
+    expect(pinnedArgs()).toEqual(["chat", "{prompt}"]);
   });
 });
 

@@ -542,23 +542,22 @@ export function spawnWorker(
 }
 
 /**
- * Why a synap stopped, from its stderr fed in chunks (a line may span chunks),
- * in this order: its last error line (`log.error`, marked {@link ERROR_MARK};
- * the hint and help lines printed after it are not the reason); else, for a
- * crash Node printed, its last `<Name>Error: …` line (not the stack frames or
- * the `Node.js v…` trailer after it); else its last other non-empty line. At
- * most 4 KB of a line is kept.
+ * Why a synap stopped, from its stderr fed in chunks (a line may span chunks):
+ * the LAST reason line it wrote, an error line (`log.error`, marked
+ * {@link ERROR_MARK}) or a `<Name>Error: …` line of a crash Node printed,
+ * whichever came later (the hint, help, stack and `Node.js v…` lines after it
+ * are not the reason); with none, its last other non-empty line. At most 4 KB
+ * of a line is kept.
  */
 export function stderrReasonKeeper(): { push: (chunk: string) => void; last: () => string | null } {
   let pending = "";
-  let lastError: string | null = null;
-  let lastThrown: string | null = null;
+  let lastReason: string | null = null;
   let lastLine: string | null = null;
   const take = (raw: string) => {
     const line = scrubRunOutput(raw, []).trim().slice(-4096);
     if (!line) return;
-    if (line.startsWith(`${ERROR_MARK} `)) lastError = line.slice(ERROR_MARK.length + 1).trim();
-    else if (/^\w*Error:/.test(line)) lastThrown = line;
+    if (line.startsWith(`${ERROR_MARK} `)) lastReason = line.slice(ERROR_MARK.length + 1).trim();
+    else if (/^\w*Error:/.test(line)) lastReason = line;
     else if (!/^Node\.js v\d/.test(line) && !/^at\s/.test(line)) lastLine = line;
   };
   return {
@@ -572,9 +571,22 @@ export function stderrReasonKeeper(): { push: (chunk: string) => void; last: () 
         take(pending);
         pending = "";
       }
-      return lastError ?? lastThrown ?? lastLine;
+      return lastReason ?? lastLine;
     },
   };
+}
+
+/**
+ * How `synap waker` starts a worker: everything the waker knows for that start
+ * (the computer's trusted folders, who it was woken for) reaches `spawnWorker`,
+ * and through it the worker's environment.
+ */
+export function wakerWorkerStart(
+  extraArgs: string[],
+  wakerHosts: boolean,
+  spawn: typeof spawnWorker = spawnWorker
+): WakerDeps["startWorker"] {
+  return (name, run) => spawn(name, extraArgs, { wakerHosts, trustedFolders: run?.trustedFolders, wokenFor: run?.wokenFor });
 }
 
 /**
@@ -791,7 +803,7 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
   const waker = createWaker({
     podUrl,
     computerKey,
-    startWorker: (name, run) => spawnWorker(name, extra, { wakerHosts: !!host, trustedFolders: run?.trustedFolders }),
+    startWorker: wakerWorkerStart(extra, !!host),
     // A worker that stopped with an error: the session hears why, from the agent itself (its own key, its own pod).
     tellRoom: (name, sessionId, line, idempotencyKey) => postAsAgent({ name, wakerPodUrl: podUrl, sessionId, line, idempotencyKey }),
     launched: (name, sinceMs) => launchedSince(name, sinceMs),

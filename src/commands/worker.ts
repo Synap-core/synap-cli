@@ -113,11 +113,11 @@ import {
 } from "./worker-state.js";
 import {
   CLAUDE_HARNESS,
-  acceptEnginePin,
+  acceptPendingWake,
   checkEnginePin,
   engineLine,
+  pendingWake,
   shownCommand,
-  wakeChange,
   wakeApprovedOnPod,
   renderWakeArgs,
   resolveWorkerEngine,
@@ -2733,18 +2733,18 @@ export async function hostOnlyCommand(opts: Pick<WorkerOptions, "once" | "hostCo
 }
 
 /**
- * `synap worker accept --agent <name>`: this computer accepts the command the
- * pod now serves for the agent (its pin is rewritten). It shows the old and new
- * command first and asks on a terminal (`--yes` for a script); `--expect
- * <hash>` accepts only the command the refusal line named (`wakeHash`), so the
- * person accepts exactly what they saw. It does nothing else: no service, no
- * login item.
+ * `synap worker accept --agent <name>`: this computer accepts the command a
+ * start of the agent was refused for, EXACTLY as that start recorded it
+ * (`engine.pending.json`; nothing is resolved again here, so the terminal's
+ * PATH plays no part). It shows the old and new command with its fingerprint
+ * and asks on a terminal; `--expect <hash>` accepts only the command the
+ * refusal named, and `--yes` (for a script) needs it. It does nothing else: no
+ * service, no login item.
  */
 export async function workerAcceptCommand(
   opts: { agent?: string; yes?: boolean; expect?: string },
   deps: {
     home?: string;
-    engine?: (agent: string) => Promise<WorkerEngine>;
     isTTY?: boolean;
     confirm?: (question: string) => Promise<boolean>;
     log?: (line: string) => void;
@@ -2754,34 +2754,36 @@ export async function workerAcceptCommand(
   if (!agent) throw new Error("Name the agent: `synap worker accept --agent <name>`.");
   const home = deps.home ?? os.homedir();
   const log = deps.log ?? ((l: string) => console.log(l));
-  if (!deps.engine) {
-    const unknown = unknownAgentMessage(agent);
-    if (unknown) throw new Error(unknown);
-  }
-  const engine = await (deps.engine ?? ((a: string) => engineForSavedAgent(a, process.env.PATH)))(agent);
-  const change = wakeChange(home, agent, engine);
-  const to = shownCommand(change.to, home);
-  if (opts.expect && opts.expect !== change.hash) {
+  const { from, pending } = pendingWake(home, agent);
+  if (!pending) {
     throw new Error(
-      `The pod now serves ${to} for ${agent} (${change.hash}), not the command you were shown (${opts.expect}). Nothing changed: read the new command, then accept it with \`synap worker accept --agent ${agent} --expect ${change.hash}\`.`
+      `Nothing is waiting to be accepted for ${agent} on this computer: a new command waits here only after a start of ${agent} was refused for it (the refusal names it and its fingerprint).`
     );
   }
-  if (change.from === change.to) return void log(`This computer already runs ${to} for ${agent}.`);
-  log(`${agent} on this computer: ${change.from ? shownCommand(change.from, home) : "nothing recorded"} → ${to} (${change.hash})`);
+  const to = shownCommand(pending.to, home);
+  if (opts.expect && opts.expect !== pending.hash) {
+    throw new Error(
+      `The command waiting for ${agent} is ${to} (${pending.hash}), not the one you were shown (${opts.expect}). Nothing changed: read the new command, then accept it with \`synap worker accept --agent ${agent} --expect ${pending.hash}\`.`
+    );
+  }
+  if (opts.yes && !opts.expect) {
+    throw new Error(`Nothing changed: --yes accepts only the command you name: \`synap worker accept --agent ${agent} --expect ${pending.hash} --yes\`.`);
+  }
+  log(`${agent} on this computer: ${from ? shownCommand(from, home) : "nothing recorded"} → ${to} (${pending.hash})`);
   if (!opts.yes) {
     if (!(deps.isTTY ?? (process.stdin.isTTY === true && process.stdout.isTTY === true))) {
-      throw new Error(`Nothing changed: confirm with \`synap worker accept --agent ${agent} --expect ${change.hash} --yes\`, or run it in a terminal.`);
+      throw new Error(`Nothing changed: confirm with \`synap worker accept --agent ${agent} --expect ${pending.hash} --yes\`, or run it in a terminal.`);
     }
     const confirm =
       deps.confirm ??
       (async (question: string) => {
-        const { default: prompts } = await import("prompts");
+        const prompts = (await import("prompts")).default;
         const { ok } = await prompts({ type: "confirm", name: "ok", message: question, initial: false });
         return ok === true;
       });
     if (!(await confirm(`Run ${to} for ${agent} on this computer from now on?`))) return void log("Nothing changed.");
   }
-  acceptEnginePin(home, agent, engine);
+  acceptPendingWake(home, agent, pending.hash);
   log(`This computer now runs ${to} for ${agent}.`);
 }
 

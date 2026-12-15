@@ -3598,7 +3598,7 @@
                 "flags": "-y, --yes",
                 "long": "--yes",
                 "short": "-y",
-                "description": "Accept without asking (for a script)",
+                "description": "Accept without asking (for a script; needs --expect)",
                 "takesValue": "none"
               }
             ],

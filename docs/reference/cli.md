@@ -1853,7 +1853,7 @@ Accept the command the pod now serves for this agent (after its template changed
 | Option | Description | Default |
 |---|---|---|
 | `--expect <hash>` | Accept only the command with this fingerprint (the one the refusal line named) |  |
-| `-y, --yes` | Accept without asking (for a script) |  |
+| `-y, --yes` | Accept without asking (for a script; needs --expect) |  |
 
 ## `synap worker start`
 

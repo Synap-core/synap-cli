@@ -27,6 +27,7 @@ import {
   wakerUnitPath,
   workerLogName,
   stoppedLine,
+  wakerWorkerStart,
   postAsAgent,
   workerEnvFromWaker,
   stderrReasonKeeper,
@@ -907,6 +908,27 @@ describe("a worker that stops before the work says why: in the waker's log and i
     expect(k.last()).toBe("codex's wake refused");
     k.push("\u001b[31m  ✗ later error\u001b[0m");
     expect(k.last()).toBe("later error");
+  });
+
+  it("the reason is the LAST reason line in order of appearance: an error-mark line or an Error line, whichever came later", () => {
+    const a = stderrReasonKeeper();
+    a.push("TypeError: early\n  ✗ later refusal\n    Need help? https://x\n");
+    expect(a.last()).toBe("later refusal");
+    const b = stderrReasonKeeper();
+    b.push("  ✗ early refusal\nRangeError: later crash\n    at x (y.js:1:1)\n\nNode.js v22.18.0\n");
+    expect(b.last()).toBe("RangeError: later crash");
+  });
+
+  it("synap waker's own start passes who the worker was woken for into its environment (the glue, end to end)", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "waker-glue-"));
+    const script = path.join(home, "fake-synap.mjs");
+    fs.writeFileSync(script, `process.stdout.write(JSON.stringify({ woken: process.env.SYNAP_WOKEN_FOR, trusted: process.env.SYNAP_TRUSTED_FOLDERS }));\n`);
+    const start = wakerWorkerStart([], false, (name, extra, ctx) => spawnWorker(name, extra, { ...ctx, nodePath: process.execPath, synapPath: script, home }));
+    const w = start("codex", { trustedFolders: ["/srv/code"], wokenFor: { name: "Codex", sessions: ["s-1", "s-2"] } });
+    expect(await w.done).toBe(0);
+    const seen = JSON.parse(fs.readFileSync(path.join(home, ".synap", "waker", "codex.log"), "utf8"));
+    expect(JSON.parse(seen.woken)).toEqual({ name: "Codex", sessions: ["s-1", "s-2"] });
+    expect(JSON.parse(seen.trusted)).toEqual(["/srv/code"]);
   });
 
   it("spawnWorker: a real uncaught throw in the worker gives its Error line as the reason", async () => {
