@@ -291,6 +291,107 @@ final class ToolStateTests: XCTestCase {
     }
 }
 
+// Dec 2026: a hand-installed 0.1.0 held the one-recorder lock and Synap's 0.4.0 exited 75 for four days,
+// silently. The copy Synap started asks an older hand-installed one to quit, and says it when it cannot start.
+final class OtherCopyTests: XCTestCase {
+    let tools = "/Users/someone/.synap/tools/opt"
+    var pods: RecorderCopy { RecorderCopy(pid: 100, path: "/Users/someone/.synap/tools/opt/screen-recorder/SynapRecorder.app", version: "0.4.1") }
+    func handInstalled(_ version: String?, pid: Int32 = 200) -> RecorderCopy {
+        RecorderCopy(pid: pid, path: "/Users/someone/Applications/SynapRecorder.app", version: version)
+    }
+
+    func testVersionsAreComparedAsNumbers() {
+        XCTAssertTrue(isOlderVersion("0.9.0", than: "0.10.0"))
+        XCTAssertFalse(isOlderVersion("0.10.0", than: "0.9.0"))
+        XCTAssertTrue(isOlderVersion("0.1.0", than: "0.4.1"))
+        XCTAssertTrue(isOlderVersion("0.4", than: "0.4.1"))
+        XCTAssertFalse(isOlderVersion("0.4.0", than: "0.4"))
+        XCTAssertFalse(isOlderVersion("0.4.1", than: "0.4.1"))
+        XCTAssertFalse(isOlderVersion("dev", than: "0.4.1"))
+        XCTAssertFalse(isOlderVersion("0.1.0", than: "dev"))
+        XCTAssertFalse(isOlderVersion("0.1-beta", than: "0.4.1"))
+        XCTAssertEqual(dottedVersion("0.10.0"), [0, 10, 0])
+        XCTAssertNil(dottedVersion(""))
+        XCTAssertNil(dottedVersion("1..2"))
+    }
+
+    func testAnOlderCopyOutsideTheToolsFolderIsAskedToQuit() {
+        XCTAssertEqual(copiesToAskToQuit(own: pods, ownManagedByPod: true, toolsFolder: tools, others: [handInstalled("0.1.0")]),
+                       [handInstalled("0.1.0")])
+        var own = pods
+        own.version = "0.10.0"
+        XCTAssertEqual(copiesToAskToQuit(own: own, ownManagedByPod: true, toolsFolder: tools, others: [handInstalled("0.9.0")]).count, 1)
+    }
+
+    func testASameOrNewerOrUnknownCopyIsNeverAsked() {
+        for v in ["0.4.1", "0.4.2", "0.10.0", "1.0", "dev", nil] as [String?] {
+            XCTAssertEqual(copiesToAskToQuit(own: pods, ownManagedByPod: true, toolsFolder: tools, others: [handInstalled(v)]), [], "\(v ?? "nil")")
+        }
+    }
+
+    func testACopyInsideTheToolsFolderIsNeverAsked() {
+        let retiring = RecorderCopy(pid: 300, path: tools + "/screen-recorder/SynapRecorder.app", version: "0.4.0")
+        XCTAssertEqual(copiesToAskToQuit(own: pods, ownManagedByPod: true, toolsFolder: tools, others: [retiring]), [])
+        XCTAssertEqual(copiesToAskToQuit(own: pods, ownManagedByPod: true, toolsFolder: tools + "/", others: [retiring]), [])
+        // A sibling folder whose name only starts like the tools folder is outside it.
+        let sibling = RecorderCopy(pid: 301, path: tools + "-old/SynapRecorder.app", version: "0.1.0")
+        XCTAssertEqual(copiesToAskToQuit(own: pods, ownManagedByPod: true, toolsFolder: tools, others: [sibling]), [sibling])
+    }
+
+    func testTheHandInstalledCopyNeverAsks() {
+        XCTAssertEqual(copiesToAskToQuit(own: pods, ownManagedByPod: false, toolsFolder: tools, others: [handInstalled("0.1.0")]), [])
+        let ownOutside = RecorderCopy(pid: 100, path: "/Applications/SynapRecorder.app", version: "0.4.1")
+        XCTAssertEqual(copiesToAskToQuit(own: ownOutside, ownManagedByPod: true, toolsFolder: tools, others: [handInstalled("0.1.0")]), [])
+        var noVersion = pods
+        noVersion.version = nil
+        XCTAssertEqual(copiesToAskToQuit(own: noVersion, ownManagedByPod: true, toolsFolder: tools, others: [handInstalled("0.1.0")]), [])
+    }
+
+    func testThisProcessIsNeverAskedToQuit() {
+        XCTAssertEqual(copiesToAskToQuit(own: pods, ownManagedByPod: true, toolsFolder: tools, others: [handInstalled("0.1.0", pid: 100)]), [])
+    }
+
+    func testAVersionThatIsNotShortAndDottedIsLeftOut() {
+        // Another bundle's Info.plist: a long or odd value never pushes the instruction past the 300 cap.
+        let long = String(repeating: "9", count: 400)
+        for odd in [long, "0.4.1-beta", "dev"] {
+            let reason = otherRecorderRunningReason(handInstalled(odd))
+            XCTAssertFalse(reason.contains("version"), odd)
+            XCTAssertTrue(reason.hasSuffix("quit it from its menu-bar dot; this one starts within a minute."), odd)
+            XCTAssertLessThanOrEqual(reason.utf16.count, toolStateReasonMax, odd)
+        }
+    }
+
+    func testTheReasonNamesTheHolderAndWhatToDo() {
+        XCTAssertEqual(otherRecorderRunningReason(handInstalled("0.1.0")),
+                       "Another Synap Recorder is running (/Users/someone/Applications/SynapRecorder.app, version 0.1.0): quit it from its menu-bar dot; this one starts within a minute.")
+        XCTAssertEqual(otherRecorderRunningReason(nil),
+                       "Another Synap Recorder is running: quit it from its menu-bar dot; this one starts within a minute.")
+        XCTAssertEqual(otherRecorderRunningReason(handInstalled(nil)),
+                       "Another Synap Recorder is running (/Users/someone/Applications/SynapRecorder.app): quit it from its menu-bar dot; this one starts within a minute.")
+    }
+
+    func testALongPathIsCutAtItsStartNeverTheInstruction() {
+        let deep = "/Users/someone/" + String(repeating: "folder/", count: 60) + "SynapRecorder.app"
+        let reason = otherRecorderRunningReason(RecorderCopy(pid: 2, path: deep, version: "0.1.0"))
+        XCTAssertLessThanOrEqual(reason.utf16.count, toolStateReasonMax)
+        XCTAssertTrue(reason.hasPrefix("Another Synap Recorder is running (…"))
+        XCTAssertTrue(reason.hasSuffix("SynapRecorder.app, version 0.1.0): quit it from its menu-bar dot; this one starts within a minute."))
+        XCTAssertEqual(oneLineReason(reason), reason)
+    }
+
+    func testABlockedRetryKeepsWhenItFirstStopped() {
+        let since = Date(timeIntervalSince1970: 1_796_322_011)
+        let reason = otherRecorderRunningReason(handInstalled("0.1.0"))
+        let file = toolStateJSON(state: .stopped, reason: reason, since: since)
+        XCTAssertEqual(previousToolStateSince(file, state: .stopped, reason: reason), since)
+        XCTAssertNil(previousToolStateSince(file, state: .stopped, reason: otherRecorderRunningReason(nil)))
+        XCTAssertNil(previousToolStateSince(file, state: .running, reason: reason))
+        XCTAssertNil(previousToolStateSince(nil, state: .stopped, reason: reason))
+        XCTAssertNil(previousToolStateSince(Data("not json".utf8), state: .stopped, reason: reason))
+    }
+}
+
 final class AppChoiceTests: XCTestCase {
     func testTheDefaultBrowserFirstThenEachAppOnceByName() throws {
         let found = [("com.apple.mail", "Mail"), ("live.synap.browser", "Synap"), ("com.apple.mail", "Mail"),

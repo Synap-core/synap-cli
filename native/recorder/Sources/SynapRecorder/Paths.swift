@@ -135,6 +135,26 @@ func displayIDFor(pid: pid_t, windows: [WindowInfo]) -> CGDirectDisplayID? {
     return display
 }
 
+/// Writes `{tools}/screen-recorder/state.json`, the runner's contract, atomically (a temporary file renamed
+/// over it: the runner never reads half a file). The one writer: the controller, and the copy that cannot
+/// start because another holds the lock (main.swift).
+@discardableResult
+func writeToolStateFile(_ data: Data, paths: RecorderPaths = RecorderPaths.current) -> Bool {
+    let fm = FileManager.default
+    try? fm.createDirectory(at: paths.toolDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let tmp = paths.toolDir.appendingPathComponent(".state.json.\(ProcessInfo.processInfo.processIdentifier).tmp")
+    guard (try? data.write(to: tmp)) != nil else {
+        appendLog("cannot write \(paths.toolState.path)")
+        return false
+    }
+    if rename(tmp.path, paths.toolState.path) != 0 {
+        appendLog("cannot write \(paths.toolState.path): \(String(cString: strerror(errno)))")
+        try? fm.removeItem(at: tmp)
+        return false
+    }
+    return true
+}
+
 func appendLog(_ line: String) {
     let paths = RecorderPaths.current
     paths.ensureAppRoot()
