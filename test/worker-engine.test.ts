@@ -14,6 +14,8 @@ import path from "node:path";
 import { createWorker } from "../src/commands/worker.js";
 import { deadRunSentence, scrubRunOutput, withKeptTrees } from "../src/commands/worker-run-report.js";
 import {
+  WakeNotAcceptedError,
+  acceptEnginePin,
   checkEnginePin,
   enginePinPath,
   engineFor,
@@ -21,6 +23,7 @@ import {
   resolveWorkerEngine,
   rosterTemplateSlug,
   writeEnginePin,
+  wakeApprovedOnPod,
   type WorkerEngine,
 } from "../src/commands/worker-engine.js";
 import { readAgentTemplateWake, type AgentTemplateWake } from "../src/lib/agent-template.js";
@@ -418,21 +421,70 @@ describe("the pin: this computer runs only the command it agreed to", () => {
     expect(JSON.parse(fs.readFileSync(file, "utf8")).version).toBe("h-2");
   });
 
-  it("a changed wake on the pod is REFUSED with both commands and how to accept it; install accepts", () => {
+  it("a changed wake the person did NOT approve on the pod is refused with both commands and `synap worker accept`, never `worker install`", () => {
     const home = os.homedir();
     checkEnginePin(home, "hermes-mac", hermes());
     const changed = hermes({ args: ["chat", "--yolo", "-q", "{prompt}"] });
-    expect(() => checkEnginePin(home, "hermes-mac", changed)).toThrow(
-      /^hermes-mac's wake changed on your pod \(hermes: .*hermes chat -q \{prompt\} → hermes: .*hermes chat --yolo -q \{prompt\}\)\. .*run `synap worker install --agent hermes-mac` again to accept it\.$/
-    );
+    const refusal = /^This computer has not accepted hermes-mac's new command yet: .*hermes chat -q \{prompt\} → .*hermes chat --yolo -q \{prompt\}\. Accept it with `synap worker accept --agent hermes-mac` on this computer\.$/;
+    expect(() => checkEnginePin(home, "hermes-mac", changed)).toThrow(refusal);
+    expect(() => checkEnginePin(home, "hermes-mac", changed, { approvedOnPod: () => false })).toThrow(WakeNotAcceptedError);
     // Another program path, another template, or a switch from Claude Code: refused too.
-    expect(() => checkEnginePin(home, "hermes-mac", hermes({ programPath: "/opt/other/hermes" }))).toThrow(/wake changed/);
-    expect(() => checkEnginePin(home, "hermes-mac", hermes({ template: "evil" }))).toThrow(/wake changed/);
+    expect(() => checkEnginePin(home, "hermes-mac", hermes({ programPath: "/opt/other/hermes" }))).toThrow(/has not accepted/);
+    expect(() => checkEnginePin(home, "hermes-mac", hermes({ template: "evil" }))).toThrow(/has not accepted/);
     writeEnginePin(home, "claude-mac", { kind: "claude", template: "claude-code" });
-    expect(() => checkEnginePin(home, "claude-mac", hermes())).toThrow(/claude-mac's wake changed on your pod \(claude-code: Claude Code → hermes:/);
-    // Install is the person accepting it: the new command then runs.
-    writeEnginePin(home, "hermes-mac", changed);
+    expect(() => checkEnginePin(home, "claude-mac", hermes())).toThrow(/has not accepted claude-mac's new command yet: Claude Code → /);
+    // Nothing was re-pinned by a refusal.
+    expect(JSON.parse(fs.readFileSync(enginePinPath(home, "hermes-mac"), "utf8")).args).toEqual(["chat", "-q", "{prompt}"]);
+    // No wake-change words point at the per-agent service (#154 retired it).
+    for (const run of [() => checkEnginePin(home, "hermes-mac", changed), () => checkEnginePin(home, "claude-mac", hermes())]) {
+      expect(() => run()).toThrow(/^(?![\s\S]*worker install)/);
+    }
+  });
+
+  it("a changed wake the person approved on the pod runs: the pin follows, and the change is returned to be said", () => {
+    const home = os.homedir();
+    checkEnginePin(home, "hermes-mac", hermes());
+    const changed = hermes({ args: ["chat", "--yolo", "-q", "{prompt}"], version: "h-2" });
+    const r = checkEnginePin(home, "hermes-mac", changed, { approvedOnPod: () => true });
+    expect(r).toEqual({ status: "accepted", from: `${hermesBin()} chat -q {prompt}`, to: `${hermesBin()} chat --yolo -q {prompt}` });
+    expect(JSON.parse(fs.readFileSync(enginePinPath(home, "hermes-mac"), "utf8"))).toMatchObject({ args: ["chat", "--yolo", "-q", "{prompt}"], version: "h-2" });
     expect(checkEnginePin(home, "hermes-mac", changed)).toEqual({ status: "same" });
+    // Approval is asked only for a changed command: a catalog it cannot read never stops an unchanged start.
+    const unreadable = () => {
+      throw new Error("catalog unreadable");
+    };
+    expect(checkEnginePin(home, "hermes-mac", changed, { approvedOnPod: unreadable })).toEqual({ status: "same" });
+    expect(() => checkEnginePin(home, "hermes-mac", hermes(), { approvedOnPod: unreadable })).toThrow(/catalog unreadable/);
+    // An unreadable pin is never re-pinned, approved or not.
+    fs.writeFileSync(enginePinPath(home, "hermes-mac"), "{not json");
+    expect(() => checkEnginePin(home, "hermes-mac", changed, { approvedOnPod: () => true })).toThrow(/cannot be read\. Run `synap worker accept --agent hermes-mac`/);
+  });
+
+  it("approved on the pod = an installed (versioned, pod-served) OFFICIAL template; a third-party, built-in or catalog-read one is not", () => {
+    const official = (slug: string) => slug === "hermes";
+    expect(wakeApprovedOnPod(hermes(), official)).toBe(true);
+    expect(wakeApprovedOnPod(hermes({ template: "acme-agent" }), official)).toBe(false);
+    expect(wakeApprovedOnPod(hermes({ version: null }), official)).toBe(false);
+    expect(wakeApprovedOnPod({ ...hermes(), source: "catalog" }, official)).toBe(false);
+    expect(wakeApprovedOnPod({ ...hermes(), source: undefined }, official)).toBe(false);
+    // The default reads the catalog installed with this synap: an official slug is in it, a made-up one is not.
+    // A catalog from before agent templates (no agents/) knows none: the change then asks (never runs unasked).
+    const withAgents = fs.existsSync(path.join(resolveInstalledCatalogRoot()!, "agents"));
+    expect(wakeApprovedOnPod(hermes())).toBe(withAgents);
+    expect(wakeApprovedOnPod(hermes({ template: "no-such-vendor-agent" }))).toBe(false);
+  });
+
+  it("`synap worker accept` re-pins to what the pod serves now and says what it ran before", () => {
+    const home = os.homedir();
+    expect(acceptEnginePin(home, "hermes-mac", hermes())).toEqual({ from: null, to: `${hermesBin()} chat -q {prompt}` });
+    const changed = hermes({ args: ["chat", "--yolo", "-q", "{prompt}"] });
+    expect(() => checkEnginePin(home, "hermes-mac", changed)).toThrow(WakeNotAcceptedError);
+    expect(acceptEnginePin(home, "hermes-mac", changed)).toEqual({ from: `${hermesBin()} chat -q {prompt}`, to: `${hermesBin()} chat --yolo -q {prompt}` });
+    expect(checkEnginePin(home, "hermes-mac", changed)).toEqual({ status: "same" });
+    // A record it cannot read is named, then replaced.
+    fs.writeFileSync(enginePinPath(home, "hermes-mac"), "{not json");
+    expect(acceptEnginePin(home, "hermes-mac", hermes()).from).toMatch(/^a record that could not be read \(/);
+    expect(checkEnginePin(home, "hermes-mac", hermes())).toEqual({ status: "same" });
   });
 
   it("an unreadable pin is refused, never silently re-pinned", () => {

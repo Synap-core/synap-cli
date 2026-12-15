@@ -40,6 +40,9 @@ import { cliOutdatedOf, CliOutdatedError, OUTDATED_POLL_MS } from "../lib/cli-ou
 import { parseInterval, REWAKE_MS } from "./worker-timeouts.js";
 import { TRUSTED_FOLDERS_ENV, WAKER_HOSTS_ENV } from "./waker-env.js";
 import { liveRunsHere } from "./worker-state.js";
+import { outputTail, scrubRunOutput } from "./worker-run-report.js";
+import { itemIdempotencyKey } from "../lib/idempotency-key.js";
+import { ERROR_MARK } from "../utils/logger.js";
 
 export { TRUSTED_FOLDERS_ENV, WAKER_HOSTS_ENV };
 
@@ -203,7 +206,14 @@ export interface WakerDeps {
    * Starts `synap worker --agent <name> --once`, with the computer's trusted
    * folders when the pod said them; `done` resolves when it exits, `stop` asks it to end.
    */
-  startWorker: (name: string, run?: { trustedFolders?: string[] | null }) => { done: Promise<number | null>; stop?: () => void };
+  startWorker: (name: string, run?: { trustedFolders?: string[] | null }) => StartedWorker;
+  /**
+   * Says ONE line in the room of a session the agent `name` was woken for, as
+   * that agent (its own saved key), once per `idempotencyKey`. Used when its
+   * worker exits before it starts the work, so the session says why. THROWS
+   * when it could not: the waker says that in its log.
+   */
+  tellRoom?: (name: string, sessionId: string, line: string, idempotencyKey: string) => Promise<void>;
   fetchImpl?: typeof fetch;
   saved?: () => Map<string, string>;
   /** The sessions a saved agent's worker refused by protocol (its state file); THROWS when that cannot be read. */
@@ -224,6 +234,32 @@ export interface WakerDeps {
    * whether one is due (at most once an hour, never while work runs here: `runAutoUpdate`).
    */
   autoUpdate?: () => Promise<void>;
+}
+
+/** A worker the waker started. */
+export interface StartedWorker {
+  done: Promise<number | null>;
+  stop?: () => void;
+  /** The last line it wrote on stderr (why it stopped), once it has exited; null = it wrote none. */
+  lastError?: () => string | null;
+}
+
+/**
+ * What a worker that exited `code` before it started any work said, for the
+ * waker's log and the session's room: its last stderr line, scrubbed. `null`
+ * when it ended well, was stopped (no code), or said nothing.
+ */
+export function workerExitReason(code: number | null, lastError: string | null | undefined): string | null {
+  if (code === null || code === 0 || !lastError) return null;
+  return outputTail(scrubRunOutput(lastError, []), WORKER_EXIT_REASON_MAX) || null;
+}
+
+/** The longest exit reason said in a room line. */
+export const WORKER_EXIT_REASON_MAX = 400;
+
+/** The room line for an agent that did not start: who, where, and why in its worker's own words. */
+export function didNotStartLine(agent: string, computer: string | null, why: string): string {
+  return `${agent} did not start${computer ? ` on ${computer}` : ""}: ${why}`;
 }
 
 export interface Waker {
@@ -311,10 +347,21 @@ export function createWaker(deps: WakerDeps): Waker {
         // A session a runner was working is not recorded: once nobody runs it, it wakes the agent at once.
         woken.set(s.agentUserId, { sessions: handed.sessions.filter((x) => x.running !== true).map((x) => x.id), at: now() });
         say(`starting ${s.name} (${s.reason})`);
-        const { done, stop } = deps.startWorker(s.name, { trustedFolders: list.computer.trustedFolders });
+        const wokenFor = woken.get(s.agentUserId)!.sessions;
+        const { done, stop, lastError } = deps.startWorker(s.name, { trustedFolders: list.computer.trustedFolders });
         const p = done
-          .then((code) => {
-            say(`${s.name}'s worker exited${code === null ? "" : ` ${code}`}`);
+          .then(async (code) => {
+            const why = workerExitReason(code, lastError?.());
+            say(`${s.name}'s worker exited${code === null ? "" : ` ${code}`}${why ? `: ${why}` : ""}`);
+            // It stopped before the work started: the sessions it was woken for say why, once each.
+            if (why && deps.tellRoom) {
+              const line = didNotStartLine(handed.name ?? s.name, list.computer.name, why);
+              for (const sessionId of wokenFor) {
+                await deps
+                  .tellRoom(s.name, sessionId, line, itemIdempotencyKey("worker-did-not-start", { sessionId, line }))
+                  .catch((err: Error) => say(`session ${sessionId}: could not say why ${s.name} did not start: ${err.message}`));
+              }
+            }
             return code;
           })
           .finally(() => {
@@ -403,21 +450,59 @@ export function spawnWorker(
   name: string,
   extraArgs: string[] = [],
   ctx: { nodePath?: string; synapPath?: string; home?: string; wakerHosts?: boolean; trustedFolders?: string[] | null } = {}
-): { child: ChildProcess; done: Promise<number | null>; stop: () => void } {
+): StartedWorker & { child: ChildProcess; stop: () => void; lastError: () => string | null } {
   const home = ctx.home ?? os.homedir();
   const logDir = path.join(home, ".synap", "waker");
   fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
   const out = fs.openSync(path.join(logDir, workerLogName(name)), "a", 0o600);
+  // stderr goes to the same log, through the waker, which keeps its last line: why a worker stopped.
   const child = spawn(
     ctx.nodePath ?? process.execPath,
     [ctx.synapPath ?? path.resolve(process.argv[1] ?? ""), "worker", "--agent", name, "--once", ...extraArgs],
-    { stdio: ["ignore", out, out], env: workerEnvFromWaker(process.env, ctx.wakerHosts === true, ctx.trustedFolders) }
+    { stdio: ["ignore", out, "pipe"], env: workerEnvFromWaker(process.env, ctx.wakerHosts === true, ctx.trustedFolders) }
   );
+  const errTail = stderrReasonKeeper();
+  child.stderr?.on("data", (chunk: Buffer) => {
+    fs.writeSync(out, chunk);
+    errTail.push(chunk.toString("utf8"));
+  });
   const done = new Promise<number | null>((resolve) => {
     child.on("error", () => resolve(null));
     child.on("close", (code) => resolve(code));
   }).finally(() => fs.closeSync(out));
-  return { child, done, stop: () => void child.kill("SIGTERM") };
+  return { child, done, stop: () => void child.kill("SIGTERM"), lastError: errTail.last };
+}
+
+/**
+ * Why a synap stopped, from its stderr fed in chunks (a line may span chunks):
+ * its last error line (`log.error`, marked {@link ERROR_MARK}; the hint and
+ * help lines printed after it are not the reason), else its last non-empty
+ * line. At most 4 KB of a line is kept.
+ */
+export function stderrReasonKeeper(): { push: (chunk: string) => void; last: () => string | null } {
+  let pending = "";
+  let lastError: string | null = null;
+  let lastLine: string | null = null;
+  const take = (raw: string) => {
+    const line = scrubRunOutput(raw, []).trim().slice(-4096);
+    if (!line) return;
+    if (line.startsWith(`${ERROR_MARK} `)) lastError = line.slice(ERROR_MARK.length + 1).trim();
+    else lastLine = line;
+  };
+  return {
+    push(chunk) {
+      const lines = (pending + chunk).split(/\r?\n/);
+      pending = (lines.pop() ?? "").slice(-4096);
+      for (const l of lines) take(l);
+    },
+    last: () => {
+      if (pending) {
+        take(pending);
+        pending = "";
+      }
+      return lastError ?? lastLine;
+    },
+  };
 }
 
 /**
@@ -628,6 +713,16 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
     podUrl,
     computerKey,
     startWorker: (name, run) => spawnWorker(name, extra, { wakerHosts: !!host, trustedFolders: run?.trustedFolders }),
+    // A worker that stopped before the work: the session hears why, from the agent itself (its own key).
+    tellRoom: async (name, sessionId, line, idempotencyKey) => {
+      const { savedAgentProfile } = await import("../lib/agents-config.js");
+      const { createMcpClient } = await import("../lib/mcp-call.js");
+      const { postSessionRoomLine } = await import("./worker.js");
+      const apiKey = savedAgentProfile(name)?.apiKey;
+      if (!apiKey) throw new Error(`no key is saved for ${name} on this computer`);
+      const mcp = createMcpClient({ url: `${podUrl.replace(/\/+$/, "")}/mcp`, apiKey, clientName: `synap-waker/${name}` });
+      await postSessionRoomLine(mcp, sessionId, line, idempotencyKey);
+    },
     // Its workers take the same --protocols: a session they refused wakes nothing.
     refused: (name) => refusedSessionIds(name, takes),
     // A session whose run here ended and was said to: not re-woken every 15 min (endedSessionIds).

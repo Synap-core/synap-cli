@@ -113,7 +113,11 @@ export function unknownAgentMessage(name: string): string | null {
 export function resolveAgentOverride(): AgentProfile | null {
   const name = process.env.SYNAP_AGENT;
   if (!name) return null;
+  return savedAgentProfile(name);
+}
 
+/** The saved agent `name`, from either store (see `resolveAgentOverride`); null = no key saved for it. */
+export function savedAgentProfile(name: string): AgentProfile | null {
   const fromAgents = getAgent(name);
   if (fromAgents) return fromAgents;
 

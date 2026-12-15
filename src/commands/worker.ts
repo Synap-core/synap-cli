@@ -112,8 +112,10 @@ import {
 } from "./worker-state.js";
 import {
   CLAUDE_HARNESS,
+  acceptEnginePin,
   checkEnginePin,
   engineLine,
+  wakeApprovedOnPod,
   renderWakeArgs,
   resolveWorkerEngine,
   stripWakeEnv,
@@ -291,6 +293,29 @@ function findKey(x: unknown, key: string): unknown {
     if (r !== undefined) return r;
   }
   return undefined;
+}
+
+/**
+ * One line in a session's room, said once (its `idempotencyKey`: a retry of a
+ * post that landed returns that post), in the room given or the one the
+ * session's read names. THROWS on a failed read or post: the caller says it.
+ */
+export async function postSessionRoomLine(
+  mcp: McpCallClient,
+  sessionId: string,
+  content: string,
+  idempotencyKey: string,
+  room?: string
+): Promise<void> {
+  let channelId: unknown = room;
+  if (!channelId) {
+    const s = await mcp.call("synap_get_session", { sessionId, detail: "lean" });
+    if (s.isError) throw new Error(`get_session refused: ${s.text.slice(0, 160)}`);
+    channelId = findKey(JSON.parse(s.text), "channelId");
+  }
+  if (typeof channelId !== "string" || !channelId) throw new Error("the session has no room");
+  const p = await mcp.call("synap_post_message", { channelId, kind: "update", content, idempotencyKey });
+  if (p.isError) throw new Error(`post refused: ${p.text.slice(0, 160)}`);
 }
 
 /**
@@ -1340,15 +1365,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
    */
   const postRoomLine = async (sessionId: string, content: string, idempotencyKey: string, room?: string): Promise<boolean> => {
     try {
-      let channelId: unknown = room;
-      if (!channelId) {
-        const s = await deps.mcp.call("synap_get_session", { sessionId, detail: "lean" });
-        if (s.isError) throw new Error(`get_session refused: ${s.text.slice(0, 160)}`);
-        channelId = findKey(JSON.parse(s.text), "channelId");
-      }
-      if (typeof channelId !== "string" || !channelId) throw new Error("the session has no room");
-      const p = await deps.mcp.call("synap_post_message", { channelId, kind: "update", content, idempotencyKey });
-      if (p.isError) throw new Error(`post refused: ${p.text.slice(0, 160)}`);
+      await postSessionRoomLine(deps.mcp, sessionId, content, idempotencyKey, room);
       return true;
     } catch (err) {
       log(`session ${sessionId}: could not say so in its room: ${(err as Error).message}`);
@@ -2516,7 +2533,8 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   // What starts its runs: the agent's template, as the pod names it (never a guess, never Claude by default).
   const engine = await resolveWorkerEngine(agent, mcp, selfAgentId, process.env.PATH);
   // What the pod serves becomes a program run HERE: only the command this computer agreed to (the pin).
-  const pin = checkEnginePin(os.homedir(), agent, engine);
+  const pin = checkEnginePin(os.homedir(), agent, engine, { approvedOnPod: () => wakeApprovedOnPod(engine) });
+  if (pin.status === "accepted") say(`${agent}'s wake changed on your pod (approved there): now runs ${pin.to}`);
   if (pin.status === "pinned") say(`recorded what runs for ${agent}: ${engineLine(engine)} (~/.synap/worker/${agent}/engine.json)`);
   if (pin.status === "version") say(`${agent}'s template moved from ${pin.from ?? "built in"} to ${pin.to ?? "built in"}; the same command runs`);
   // The folders this computer's person trusts beside the worker's own (the waker passes them from the pod).
@@ -2661,6 +2679,24 @@ export async function hostOnlyCommand(opts: Pick<WorkerOptions, "once" | "hostCo
     stopReporting();
     stopSender();
   }
+}
+
+/**
+ * `synap worker accept --agent <name>`: this computer accepts the command the
+ * pod now serves for the agent (its pin is rewritten). It does nothing else:
+ * no service, no login item.
+ */
+export async function workerAcceptCommand(opts: { agent?: string }): Promise<void> {
+  if (!opts.agent) throw new Error("Name the agent: `synap worker accept --agent <name>`.");
+  const unknown = unknownAgentMessage(opts.agent);
+  if (unknown) throw new Error(unknown);
+  const engine = await engineForSavedAgent(opts.agent, process.env.PATH);
+  const r = acceptEnginePin(os.homedir(), opts.agent, engine);
+  console.log(
+    r.from === r.to
+      ? `This computer already runs ${r.to} for ${opts.agent}.`
+      : `This computer now runs ${r.to} for ${opts.agent}${r.from ? ` (was ${r.from})` : ""}.`
+  );
 }
 
 /**

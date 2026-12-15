@@ -1473,6 +1473,14 @@ worker
   });
 
 worker
+  .command("accept")
+  .description("Accept the command the pod now serves for this agent (after its template changed): this computer runs it from now on")
+  .action(async (_opts: unknown, cmd: Command) => {
+    const { workerAcceptCommand } = await import("./commands/worker.js");
+    await workerAcceptCommand({ agent: cmd.optsWithGlobals().agent });
+  });
+
+worker
   .command("start")
   .description("Start the agent's login service (every agent's when no --agent)")
   .action(async (_opts: unknown, cmd: Command) => {
