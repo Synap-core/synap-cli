@@ -499,7 +499,7 @@ describe("the pin: this computer runs only the command it agreed to", () => {
 
   it("commands in the refusal show the home folder as ~", () => {
     const home = os.homedir();
-    const atHome = (args: string[]): WorkerEngine => ({ ...hermes({ args }), programPath: path.join(home, ".local", "bin", "hermes") });
+    const atHome = (args: string[]): WorkerEngine => hermes({ args, programPath: path.join(home, ".local", "bin", "hermes") });
     checkEnginePin(home, "home-mac", atHome(["chat", "{prompt}"]));
     expect(() => checkEnginePin(home, "home-mac", atHome(["chat", "--yolo", "{prompt}"]))).toThrow(
       /yet: ~\/\.local\/bin\/hermes chat \{prompt\} → ~\/\.local\/bin\/hermes chat --yolo \{prompt\}\./
