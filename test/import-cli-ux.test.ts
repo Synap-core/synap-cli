@@ -261,6 +261,39 @@ describe("importSummaryLines", () => {
   });
 });
 
+describe("the pod's warnings on a clean run", () => {
+  it("are said, so 66 brought in and 62 read add up (dogfood S2, 15 Dec 2026)", () => {
+    const outcomes: ItemOutcome[] = [
+      {
+        label: "corpus:markdown (66 files)",
+        status: "proposed",
+        batch: {
+          source: "markdown",
+          fileCount: 66,
+          corpus: {
+            jobId: JOB,
+            itemCount: 66,
+            state: "completed",
+            timedOut: false,
+            waitedMs: 200_000,
+            runUrl: RUN,
+            outcomeKnown: true,
+            filesProcessed: 62,
+            filesFailed: 0,
+            findings: [
+              { id: "empty-files", severity: "warn", message: "4 empty file(s) skipped, nothing to import: a.md, b.md." },
+              { id: "linked-existing", severity: "info", message: "2 op(s) link to existing entities (good merge)." },
+            ],
+          },
+        },
+      } as unknown as ItemOutcome,
+    ];
+    const lines = importSummaryLines(outcomes, { podUrl: "https://sillage.pod.synap.live" }).map((l) => l.text);
+    expect(lines).toContain("4 empty file(s) skipped, nothing to import: a.md, b.md.");
+    expect(lines.join("\n")).not.toContain("good merge");
+  });
+});
+
 // ─── 4: re-import ─────────────────────────────────────────────────────────────
 
 describe("re-import feedback", () => {
