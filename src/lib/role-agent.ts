@@ -6,27 +6,37 @@
  *   synap worker --agent crm-worker --runtime claude-code   (first run)
  *
  * The engine stays the agent's type (`agentType: "claude-code"`), the job is
- * its role (`role: "crm-worker"`, `roleLabel: "CRM worker"`): on the pod it is
- * another agent than the engine's plain one, with its own key, permissions
- * and history. The key is minted with THIS computer's key, so the pod reads
- * the computer and the OS user from it, and the person approves it on
- * `/approve-agent/<keyId>`. Nothing else on the computer is re-keyed.
+ * its role (`role: "crm-worker"`, `roleLabel: "CRM worker"`).
+ *
+ * ONE AGENT PER PROGRAM PER COMPUTER (a pod with the `one-agent-per-program`
+ * mark, backend 0530): the job is WORN by the engine's agent already on this
+ * computer (its default when it has none, else one it can also be), never a
+ * second agent. The CLI asks for the ENGINE with the job, `idempotent`, on the
+ * engine's own instance and pending record: when this OS user's key for the
+ * engine works, the pod mints nothing and that key is reused as is; only
+ * without one is a key minted (the person approves it).
+ *
+ * An older pod (0395, `agent-seats` only): the job is another agent than the
+ * engine's plain one, with its own key, permissions and history, minted with
+ * THIS computer's key (the pod reads the computer and the OS user from it)
+ * and approved on `/approve-agent/<keyId>`; its own pending record, so it
+ * never resumes the plain agent's. Nothing else on the computer is re-keyed.
  *
  * A pod that does not know jobs is never asked (`pod-features.ts`): it would
  * ignore the role and mint for the plain agent, the one the person already
- * uses.
+ * uses. A pod whose 0530 mark cannot be read is not asked either: asked the
+ * 0395 way, a 0530 pod would re-key the engine's agent.
  *
  * Saved as the named agent `agents.<role>` (its key, its id, engine, job and
  * pod), which `synap worker --agent <role>` and `SYNAP_AGENT=<role>` read. It
- * is not written into the engine's own client config: the plain agent keeps
- * that.
+ * is not written into the engine's own client config: the engine keeps that.
  */
 
 import { log } from "../utils/logger.js";
 import { addAgent, type AgentProfile } from "./agents-config.js";
 import { parseAgentJob, type AgentJob } from "./agent-jobs.js";
 import { deviceAgentsFor } from "./device-connect.js";
-import { jobRefusal, podKnowsAgentSeats, type PodFeature } from "./pod-features.js";
+import { jobRefusal, podKeepsOneAgentPerProgram, podKnowsAgentSeats, type PodFeature } from "./pod-features.js";
 import { fetchPodDuties, resolveDutyJob, type PodDuty } from "./agent-duties.js";
 
 export interface RoleAgentPod {
@@ -38,6 +48,8 @@ export interface RoleAgentPod {
 
 export interface RoleAgentDeps {
   feature?: (podUrl: string) => Promise<PodFeature>;
+  /** The pod's `one-agent-per-program` mark (0530); default its `/health`. */
+  oneAgent?: (podUrl: string) => Promise<PodFeature>;
   provision?: typeof import("./targets.js").provisionAgentKey;
   save?: (name: string, profile: AgentProfile) => void;
   instanceId?: (surface: string) => string;
@@ -46,7 +58,15 @@ export interface RoleAgentDeps {
 }
 
 export type RoleAgentOutcome =
-  | { ok: true; name: string; agentUserId: string; keyId?: string; job: AgentJob }
+  | {
+      ok: true;
+      name: string;
+      agentUserId: string;
+      keyId?: string;
+      job: AgentJob;
+      /** The engine's agent on this computer wears the job, with the key this OS user already held (0530). */
+      worn?: boolean;
+    }
   | { ok: false; error: string };
 
 const host = (podUrl: string): string => {
@@ -69,8 +89,10 @@ export function planRoleAgent(engine: string, label: string): { ok: true; job: A
 }
 
 /**
- * Add the agent (`engine`, `job`) on this computer: check the pod knows jobs,
- * mint its key with the computer's key (the person approves it), save it as `agents.<role>`.
+ * Give the job to the agent (`engine`) on this computer: check the pod knows
+ * jobs; on a 0530 pod the engine's agent wears it (its key reused when this
+ * OS user holds a working one), else a new agent with the job; save it as
+ * `agents.<role>`.
  */
 export async function addRoleAgent(
   pod: RoleAgentPod,
@@ -93,21 +115,48 @@ export async function addRoleAgent(
     job = resolved.job;
   }
 
+  // One agent per program per computer (0530): asked of the ENGINE, the job
+  // is worn by the agent already here. Unknown: not asked at all, since the
+  // older way would re-key that agent on such a pod.
+  const oneAgent = await (deps.oneAgent ?? ((u: string) => podKeepsOneAgentPerProgram(u)))(pod.podUrl);
+  if (oneAgent === "unknown") {
+    return {
+      ok: false,
+      error: `Could not tell whether ${host(pod.podUrl)} gives a job to the agent already on this computer (its /health did not answer). Nothing was asked; run this again.`,
+    };
+  }
+  const worn = oneAgent === "yes";
+
   const targets = await import("./targets.js");
   const provision = deps.provision ?? targets.provisionAgentKey;
   const instanceId = deps.instanceId ?? (await import("./machine-instance.js")).machineInstanceId;
 
   let minted: Awaited<ReturnType<typeof provision>>;
   try {
-    minted = await provision(pod.podUrl, pod.computerKey, engine, {
-      // Its own pending record: a request for this job never resumes the
-      // plain agent's, nor the other way round.
-      surfaceName: `${engine}:${job.role}`,
-      // The computer's instance for this engine: `synap agents list` marks it
-      // as this computer, and the pod reads the seat from the computer key.
-      instanceId: instanceId(engine),
-      job,
-    });
+    minted = await provision(
+      pod.podUrl,
+      pod.computerKey,
+      engine,
+      worn
+        ? {
+            // The engine's own record and instance: the key this OS user
+            // holds for it is reused, nothing minted, nothing revoked.
+            surfaceName: engine,
+            instanceId: instanceId(engine),
+            idempotent: true,
+            job,
+          }
+        : {
+            // Its own pending record: a request for this job never resumes
+            // the plain agent's, nor the other way round.
+            surfaceName: `${engine}:${job.role}`,
+            // The computer's instance for this engine: `synap agents list`
+            // marks it as this computer, and the pod reads the seat from the
+            // computer key.
+            instanceId: instanceId(engine),
+            job,
+          }
+    );
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
@@ -124,12 +173,23 @@ export async function addRoleAgent(
     ...(scope.workspaceId ? { workspaceId: scope.workspaceId } : {}),
     createdAt: new Date().toISOString(),
   });
-  return { ok: true, name: job.role, agentUserId: minted.agentUserId, keyId: minted.keyId, job };
+  return {
+    ok: true,
+    name: job.role,
+    agentUserId: minted.agentUserId,
+    keyId: minted.keyId,
+    job,
+    ...(worn && minted.reused ? { worn: true } : {}),
+  };
 }
 
 /** The lines printed once the agent is added. */
-export function printRoleAgentAdded(job: AgentJob, engine: string): void {
-  log.success(`${job.roleLabel ?? job.role} (${engine}) is on this computer.`);
+export function printRoleAgentAdded(job: AgentJob, engine: string, opts: { worn?: boolean } = {}): void {
+  log.success(
+    opts.worn
+      ? `${engine} on this computer is also ${job.roleLabel ?? job.role} now: the same agent, no new key.`
+      : `${job.roleLabel ?? job.role} (${engine}) is on this computer.`
+  );
   log.dim(`Run it:  synap worker --agent ${job.role}`);
   log.dim(`Or as it, once:  SYNAP_AGENT=${job.role} synap <command>`);
   log.dim("Its duty is shown on the pod; a duty never renames the agent.");

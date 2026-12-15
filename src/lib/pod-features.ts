@@ -47,6 +47,19 @@ export async function readPodFeature(
   }
 }
 
+/**
+ * The mark a pod lists once it keeps ONE AGENT PER PROGRAM PER COMPUTER
+ * (`ONE_AGENT_PER_PROGRAM_FEATURE` in `@synap-core/types/device`, synap-backend
+ * migration 0530; a mirror): a job asked of the engine is WORN by the agent
+ * already on this computer, never a second agent.
+ */
+export const ONE_AGENT_PER_PROGRAM_FEATURE = "one-agent-per-program";
+
+/** Whether `podUrl` keeps one agent per program per computer (0530). */
+export function podKeepsOneAgentPerProgram(podUrl: string, deps: { fetch?: typeof fetch } = {}): Promise<PodFeature> {
+  return readPodFeature(podUrl, ONE_AGENT_PER_PROGRAM_FEATURE, deps);
+}
+
 /** Whether `podUrl` knows seats, jobs and `held` on its agent doors. */
 export function podKnowsAgentSeats(podUrl: string, deps: { fetch?: typeof fetch } = {}): Promise<PodFeature> {
   return readPodFeature(podUrl, AGENT_SEATS_FEATURE, deps);

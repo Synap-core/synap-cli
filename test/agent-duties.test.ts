@@ -113,6 +113,7 @@ describe("agents add claude-code --as \"CRM keeper\"", () => {
       {},
       {
         feature: async () => "yes",
+        oneAgent: async () => "no",
         duties: async () => DUTIES,
         provision: provision as never,
         instanceId: (s) => `m-${s}`,
@@ -136,7 +137,8 @@ describe("agents add claude-code --as \"CRM keeper\"", () => {
       "claude-code",
       { role: "agent-sessions", roleLabel: "Agent sessions" },
       {},
-      { feature: async () => "yes", duties: async () => DUTIES, provision: provision as never, save }
+      { feature: async () => "yes",
+        oneAgent: async () => "no", duties: async () => DUTIES, provision: provision as never, save }
     );
     expect(out).toMatchObject({ ok: false });
     expect(provision).not.toHaveBeenCalled();
@@ -152,6 +154,7 @@ describe("agents add claude-code --as \"CRM keeper\"", () => {
       {},
       {
         feature: async () => "yes",
+        oneAgent: async () => "no",
         duties: async () => null,
         provision: provision as never,
         instanceId: (s) => `m-${s}`,

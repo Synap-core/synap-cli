@@ -2,7 +2,9 @@
  * Agents inside a computer, CLI side (plan "Computer once, agents inside" rev
  * 3, pod document 31470fd5, §10 test 9): the seat id, the device request on
  * today's pod and on a pod that knows seats, `held` (ids only), and an agent
- * with a job (`agents add <engine> --as`, the worker's first run, adopt).
+ * with a job (`agents add <engine> --as`, the worker's first run, adopt), and
+ * on a pod that keeps one agent per program per computer (0530) the job worn
+ * by the engine's agent: asked idempotent, on the engine's own record.
  *
  * Driven against a fake pod on loopback with the real fetch: `/health`
  * answers the feature mark (or not), `/api/hub/setup/device` and
@@ -92,6 +94,8 @@ beforeEach(() => {
 const qr = async (t: string) => `[QR ${t}]`;
 // The literal the backend ships (`AGENT_SEATS_FEATURE`, @synap-core/types/device): pinned here, not imported.
 const NEW_POD = { status: 200, body: { status: "ok", features: ["agent-seats"] } };
+// …and `ONE_AGENT_PER_PROGRAM_FEATURE` (0530), pinned the same way.
+const ONE_AGENT_POD = { status: 200, body: { status: "ok", features: ["agent-seats", "one-agent-per-program"] } };
 
 const EVIDENCE: DeviceSeatEvidence = {
   seat: { seat: "agent", seatId: "s-0123456789abcdef0123456789abcdef" },
@@ -287,6 +291,8 @@ describe("agents add claude-code --as \"CRM worker\"", () => {
       roleLabel: "CRM worker",
       instanceId: "m-claude-code",
       requireApproval: true,
+      // An older pod (0395): its own agent, never the engine's key reused.
+      idempotent: false,
     });
     expect(saved).toEqual([
       [
@@ -294,6 +300,69 @@ describe("agents add claude-code --as \"CRM worker\"", () => {
         expect.objectContaining({ apiKey: "crm-worker-key", agentType: "claude-code", role: "crm-worker", podUrl, podName: "home" }),
       ],
     ]);
+  });
+
+  it("a 0530 pod: asks for the engine with the job, idempotent, on the engine's own instance", async () => {
+    health = ONE_AGENT_POD;
+    const out = await addRoleAgent(
+      { podUrl, computerKey: "computer-key", podName: "home" },
+      "claude-code",
+      { role: "crm-worker", roleLabel: "CRM worker" },
+      {},
+      { save, instanceId: (s) => `m-${s}` }
+    );
+    expect(out).toMatchObject({ ok: true, name: "crm-worker", agentUserId: "agent-crm" });
+    expect(agentBodies).toHaveLength(1);
+    expect(agentBodies[0]).toMatchObject({
+      agentType: "claude-code",
+      role: "crm-worker",
+      roleLabel: "CRM worker",
+      instanceId: "m-claude-code",
+      idempotent: true,
+    });
+  });
+
+  it("a 0530 pod: the key this OS user holds for the engine is reused, nothing minted, the job worn", async () => {
+    const provision = vi.fn(async () => ({ hubApiKey: "held-key", agentUserId: "agent-cc", reused: true }));
+    const out = await addRoleAgent(
+      { podUrl, computerKey: "computer-key", podName: "home" },
+      "claude-code",
+      { role: "crm-worker", roleLabel: "CRM worker" },
+      {},
+      {
+        feature: async () => "yes",
+        oneAgent: async () => "yes",
+        duties: async () => null,
+        provision: provision as never,
+        instanceId: (s) => `m-${s}`,
+        save,
+      }
+    );
+    expect(provision).toHaveBeenCalledWith(podUrl, "computer-key", "claude-code", {
+      surfaceName: "claude-code",
+      instanceId: "m-claude-code",
+      idempotent: true,
+      job: { role: "crm-worker", roleLabel: "CRM worker" },
+    });
+    expect(out).toMatchObject({ ok: true, name: "crm-worker", agentUserId: "agent-cc", worn: true });
+    expect(saved).toEqual([
+      ["crm-worker", expect.objectContaining({ apiKey: "held-key", agentUserId: "agent-cc", role: "crm-worker" })],
+    ]);
+  });
+
+  it("a pod whose 0530 mark cannot be read is not asked: the older way would re-key the engine's agent", async () => {
+    const provision = vi.fn();
+    const out = await addRoleAgent(
+      { podUrl, computerKey: "computer-key" },
+      "claude-code",
+      { role: "crm-worker" },
+      {},
+      { feature: async () => "yes", oneAgent: async () => "unknown", duties: async () => null, provision: provision as never, save }
+    );
+    expect(out.ok).toBe(false);
+    if (!out.ok) expect(out.error).toContain("Could not tell");
+    expect(provision).not.toHaveBeenCalled();
+    expect(saved).toEqual([]);
   });
 
   it("today's pod is never asked: it would mint for the plain Claude Code agent", async () => {
