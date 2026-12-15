@@ -634,7 +634,11 @@ public func otherRecorderRunningReason(_ holder: RecorderCopy?) -> String {
     let lead = "Another Synap Recorder is running"
     let tail = ": quit it from its menu-bar dot; this one starts within a minute."
     guard let holder, !holder.path.isEmpty else { return lead + tail }
-    let version = holder.version.map { ", version \($0)" } ?? ""
+    // Another bundle's Info.plist, not ours: named only when it reads as a short dotted version.
+    let shown = holder.version.flatMap { v in
+        v.count <= 20 && v.range(of: "^[0-9]+(\\.[0-9]+)*$", options: .regularExpression) != nil ? v : nil
+    }
+    let version = shown.map { ", version \($0)" } ?? ""
     let room = toolStateReasonMax - (lead + " (" + version + ")" + tail).utf16.count
     var path = holder.path
     if path.utf16.count > room {

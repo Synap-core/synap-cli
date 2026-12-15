@@ -351,6 +351,17 @@ final class OtherCopyTests: XCTestCase {
         XCTAssertEqual(copiesToAskToQuit(own: pods, ownManagedByPod: true, toolsFolder: tools, others: [handInstalled("0.1.0", pid: 100)]), [])
     }
 
+    func testAVersionThatIsNotShortAndDottedIsLeftOut() {
+        // Another bundle's Info.plist: a long or odd value never pushes the instruction past the 300 cap.
+        let long = String(repeating: "9", count: 400)
+        for odd in [long, "0.4.1-beta", "dev"] {
+            let reason = otherRecorderRunningReason(handInstalled(odd))
+            XCTAssertFalse(reason.contains("version"), odd)
+            XCTAssertTrue(reason.hasSuffix("quit it from its menu-bar dot; this one starts within a minute."), odd)
+            XCTAssertLessThanOrEqual(reason.utf16.count, toolStateReasonMax, odd)
+        }
+    }
+
     func testTheReasonNamesTheHolderAndWhatToDo() {
         XCTAssertEqual(otherRecorderRunningReason(handInstalled("0.1.0")),
                        "Another Synap Recorder is running (/Users/someone/Applications/SynapRecorder.app, version 0.1.0): quit it from its menu-bar dot; this one starts within a minute.")

@@ -234,9 +234,11 @@ func otherRecorderCopies() -> [(copy: RecorderCopy, app: NSRunningApplication)] 
     }
 }
 
-/// Before the lock wait: the copy Synap started (`--settings`) asks each older hand-installed copy to quit,
-/// politely (`terminate()`: it finishes like a Quit from its menu; never a forced kill). The rule is
-/// `copiesToAskToQuit` (RecorderCore).
+/// Before the lock wait: the copy Synap started (`--settings`) asks each older hand-installed copy to quit with
+/// SIGTERM. Same user, so no Apple Events permission is needed (`NSRunningApplication.terminate()` sends one,
+/// which the hardened runtime may refuse, and it skips the app's own shutdown). A copy that handles SIGTERM
+/// finishes its clip and quits; one that does not dies, and the kernel releases the lock. Never SIGKILL. The
+/// rule is `copiesToAskToQuit` (RecorderCore).
 func askOlderCopiesToQuit() {
     let others = otherRecorderCopies()
     guard !others.isEmpty else { return }
@@ -244,7 +246,7 @@ func askOlderCopiesToQuit() {
                            path: Bundle.main.bundleURL.resolvingSymlinksInPath().path, version: recorderVersion)
     let managedByPod = RecorderPaths.current.toolSettingsOverride != nil
     for copy in copiesToAskToQuit(own: own, ownManagedByPod: managedByPod, toolsFolder: toolsFolder(), others: others.map { $0.copy }) {
-        let sent = others.first { $0.copy.pid == copy.pid }?.app.terminate() ?? false
+        let sent = kill(copy.pid, SIGTERM) == 0
         appendLog("asked an older Synap Recorder to quit (\(copy.path), version \(copy.version ?? "unknown"), pid \(copy.pid)): "
             + (sent ? "request sent" : "the request could not be sent") + "; this copy (\(recorderVersion)) waits for the lock")
     }
@@ -258,7 +260,14 @@ func sayBlocked() {
     let tools = toolsFolder()
     let others = otherRecorderCopies().map { $0.copy }
     let holder = others.first { !isInside($0.path, folder: tools) } ?? others.first
-    let reason = otherRecorderRunningReason(holder)
+    // `~` for the home folder: the person's account name is not the pod's to keep.
+    let home = FileManager.default.homeDirectoryForCurrentUser.path
+    let named = holder.map { h -> RecorderCopy in
+        var c = h
+        if !home.isEmpty, c.path == home || c.path.hasPrefix(home + "/") { c.path = "~" + c.path.dropFirst(home.count) }
+        return c
+    }
+    let reason = otherRecorderRunningReason(named)
     var isDir: ObjCBool = false
     guard paths.toolSettingsOverride != nil,
           FileManager.default.fileExists(atPath: paths.toolDir.path, isDirectory: &isDir), isDir.boolValue else {
