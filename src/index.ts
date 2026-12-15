@@ -1475,9 +1475,11 @@ worker
 worker
   .command("accept")
   .description("Accept the command the pod now serves for this agent (after its template changed): this computer runs it from now on")
-  .action(async (_opts: unknown, cmd: Command) => {
+  .option("--expect <hash>", "Accept only the command with this fingerprint (the one the refusal line named)")
+  .option("-y, --yes", "Accept without asking (for a script)")
+  .action(async (opts: { expect?: string; yes?: boolean }, cmd: Command) => {
     const { workerAcceptCommand } = await import("./commands/worker.js");
-    await workerAcceptCommand({ agent: cmd.optsWithGlobals().agent });
+    await workerAcceptCommand({ agent: cmd.optsWithGlobals().agent, expect: opts.expect, yes: opts.yes });
   });
 
 worker

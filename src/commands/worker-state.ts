@@ -224,6 +224,20 @@ export function endedSessionIds(agent: string, now: number = Date.now()): Map<st
 }
 
 /**
+ * The sessions whose run (first launch or a resume) started at or after
+ * `sinceMs`: what a worker started then got as far as launching. THROWS when
+ * the state file cannot be read (not "nothing launched").
+ */
+export function launchedSince(agent: string, sinceMs: number): Set<string> {
+  const out = new Set<string>();
+  for (const r of Object.values(loadState(agent).runs ?? {})) {
+    const at = Date.parse(r.launchedAt ?? r.startedAt);
+    if (Number.isFinite(at) && at >= sinceMs) out.add(r.sessionId);
+  }
+  return out;
+}
+
+/**
  * The runs working on this computer now, across the workers of the agents
  * still saved here (`agents`; a folder left by a removed agent is not read):
  * a run recorded `running` whose worker is still that live process, or (a

@@ -12,10 +12,12 @@
  * What a pod serves becomes a program run on this computer, so it is PINNED
  * (`checkEnginePin`): the first run records the program, its absolute path and
  * the argv shape in `~/.synap/worker/<agent>/engine.json`. A later start that
- * would run anything else runs it only when the person approved that change on
- * the pod (`approvedOnPod`: the pin follows, said in one line); any other is
- * refused, with the old and new command, until it is accepted
- * (`synap worker accept`). A wake change never needs `synap worker install`.
+ * would run anything else runs it unasked only when the same program at the
+ * same path takes new arguments from a catalog update of an official template
+ * the person applied on the pod (the pin follows, said in the log and the
+ * rooms); any other is refused, with the old and new command and its
+ * fingerprint, until it is accepted (`synap worker accept --expect`). A wake
+ * change never needs `synap worker install`.
  *
  * Two adapters:
  *   - `claude`  — a template whose harness is Claude Code keeps the worker's own
@@ -28,6 +30,7 @@
  * refused with what to do.
  */
 
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { readAgentTemplateWake, type AgentTemplateWake, type AgentWakeSpec } from "../lib/agent-template.js";
@@ -296,34 +299,51 @@ export function writeEnginePin(home: string, agent: string, e: WorkerEngine, now
 export type PinCheck =
   | { status: "pinned" | "same" }
   | { status: "version"; from: string | null; to: string | null }
-  /** The command changed and the person approved it on the pod: the pin followed. */
+  /** Only the argv changed, with a catalog update the person approved on the pod: the pin followed. */
   | { status: "accepted"; from: string; to: string };
 
 /**
- * The person approved this wake on the pod: the pod serves it from an INSTALLED
- * template (`source: "pod"`, a catalog `version`) that it says is one of
- * Synap's official ones (`official: true`). An installed template's wake
- * changes only when a person applies its update or edits it on the pod (an
- * update never auto-applies). A third-party template, a pod that does not say
- * (older than the field), a built-in template or a catalog fallback: not
- * approved, so the change asks.
+ * The pod serves this wake from an INSTALLED template (`source: "pod"`, a
+ * catalog `version`) that it says is one of Synap's official ones
+ * (`official: true`). Not enough alone: `checkEnginePin` also needs the
+ * template's catalog version to have moved (an update the person applied on
+ * the pod; an update never auto-applies) and only the argv to differ. A local
+ * edit of the template on the pod moves no version, so it asks, like a
+ * third-party template, a pod that does not say (older than the field), a
+ * built-in template or a catalog fallback.
  */
 export function wakeApprovedOnPod(e: WorkerEngine): boolean {
   return e.source === "pod" && typeof e.version === "string" && e.official === true;
 }
 
-/** The terminal command that accepts a changed wake on this computer: it re-pins, and does nothing else. */
-export const acceptCommand = (agent: string) => `synap worker accept --agent ${agent}`;
+/** A short fingerprint of a command (kind, template, program, its path, argv): what `--expect` names. */
+export function wakeHash(p: Pick<EnginePin, "kind" | "template" | "program" | "programPath" | "args">): string {
+  return createHash("sha256")
+    .update(JSON.stringify([p.kind, p.template, p.program, p.programPath, p.args]))
+    .digest("hex")
+    .slice(0, 12);
+}
+
+/** The terminal command that accepts exactly the command `hash` names on this computer: it re-pins, and does nothing else. */
+export const acceptCommand = (agent: string, hash?: string) => `synap worker accept --agent ${agent}${hash ? ` --expect ${hash}` : ""}`;
+
+/** A command as a person reads it in a room or a terminal: the home directory as `~`. */
+export function shownCommand(command: string, home: string): string {
+  return home && home !== "/" ? command.split(`${home.replace(/\/+$/, "")}/`).join("~/") : command;
+}
 
 /**
  * Before a start: the engine must be what this computer agreed to run. No pin
  * yet = the first run pins it. The same command (template, program, path,
  * argv) = runs; only the template version moved = runs, the pin follows.
- * Another command runs only when `approvedOnPod` answers true (the person
- * approved that wake on the pod: `wakeApprovedOnPod`; asked only then, so a
- * catalog it cannot read stops only a changed start): the pin follows and the
- * change is returned to be said. Any other difference THROWS, naming both commands and
- * how to accept the new one. An unreadable pin also throws (never a silent re-pin).
+ * A changed command runs unasked only when ALL hold: the kind, template,
+ * program and its path are the same (only the argv changed), the template's
+ * catalog version moved, and `approvedOnPod` answers true
+ * (`wakeApprovedOnPod`; asked only then, so an approval check that fails stops
+ * only a changed start). The pin then follows and the change is returned to be said.
+ * Any other difference THROWS `WakeNotAcceptedError`, naming both commands and
+ * how to accept exactly the new one. An unreadable pin also throws (never a
+ * silent re-pin).
  */
 export function checkEnginePin(
   home: string,
@@ -348,18 +368,15 @@ export function checkEnginePin(
     throw new Error(`${file} cannot be read. Run \`${acceptCommand(agent)}\` to record what this computer runs.`);
   }
   const want = pinFor(e, now);
-  const same =
-    pin.template === want.template &&
-    pin.kind === want.kind &&
-    pin.program === want.program &&
-    pin.programPath === want.programPath &&
-    JSON.stringify(pin.args) === JSON.stringify(want.args);
-  if (!same) {
-    if (opts.approvedOnPod?.()) {
+  const sameProgram =
+    pin.template === want.template && pin.kind === want.kind && pin.program === want.program && pin.programPath === want.programPath;
+  if (!sameProgram || JSON.stringify(pin.args) !== JSON.stringify(want.args)) {
+    const updated = want.version !== null && pin.version !== want.version;
+    if (sameProgram && updated && opts.approvedOnPod?.()) {
       writeEnginePin(home, agent, e, now);
       return { status: "accepted", from: commandOf(pin), to: commandOf(want) };
     }
-    throw new WakeNotAcceptedError(agent, commandOf(pin), commandOf(want));
+    throw new WakeNotAcceptedError(agent, shownCommand(commandOf(pin), home), shownCommand(commandOf(want), home), wakeHash(want));
   }
   if (pin.version !== want.version) {
     writeEnginePin(home, agent, e, now);
@@ -368,24 +385,27 @@ export function checkEnginePin(
   return { status: "same" };
 }
 
-/** A changed wake this computer has not accepted: the old and new command, and how to accept it. */
+/** A changed wake this computer has not accepted: the old and new command, and how to accept exactly the new one. */
 export class WakeNotAcceptedError extends Error {
   constructor(
     readonly agent: string,
     readonly from: string,
-    readonly to: string
+    readonly to: string,
+    readonly hash: string
   ) {
-    super(`This computer has not accepted ${agent}'s new command yet: ${from} → ${to}. Accept it with \`${acceptCommand(agent)}\` on this computer.`);
+    super(
+      `This computer has not accepted ${agent}'s new command yet: ${from} → ${to}. Accept it with \`${acceptCommand(agent, hash)}\` on this computer.`
+    );
     this.name = "WakeNotAcceptedError";
   }
 }
 
 /**
- * `synap worker accept`: this computer now runs `e` for the agent. Returns what
- * it ran before (null = nothing recorded; a record that cannot be read is
- * named as such, then replaced) and the command it runs now.
+ * What `synap worker accept` would change, read only: the command recorded
+ * now (null = nothing recorded; a record that cannot be read is named as
+ * such), the command the pod serves, and that one's `wakeHash`.
  */
-export function acceptEnginePin(home: string, agent: string, e: WorkerEngine, now?: Date): { from: string | null; to: string } {
+export function wakeChange(home: string, agent: string, e: WorkerEngine): { from: string | null; to: string; hash: string } {
   const file = enginePinPath(home, agent);
   let from: string | null = null;
   if (fs.existsSync(file)) {
@@ -395,5 +415,12 @@ export function acceptEnginePin(home: string, agent: string, e: WorkerEngine, no
       from = `a record that could not be read (${(err as Error).message})`;
     }
   }
+  const want = pinFor(e);
+  return { from, to: commandOf(want), hash: wakeHash(want) };
+}
+
+/** `synap worker accept`, once the person agreed: this computer now runs `e` for the agent. */
+export function acceptEnginePin(home: string, agent: string, e: WorkerEngine, now?: Date): { from: string | null; to: string } {
+  const { from } = wakeChange(home, agent, e);
   return { from, to: commandOf(writeEnginePin(home, agent, e, now)) };
 }

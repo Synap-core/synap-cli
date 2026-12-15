@@ -56,6 +56,7 @@ import { FENCED_HEADER, fencedProcesses, processIdentity, processKeyOf } from ".
 import { OWN_GROUP, groupAlive, processAlive, sameProcess, signalChild, signalTree, takeProcessFile, THIS_PROCESS } from "../lib/process-group.js";
 import { hubGet, resolveHubConfig } from "../lib/hub-client.js";
 import { unknownAgentMessage } from "../lib/agents-config.js";
+import { itemIdempotencyKey } from "../lib/idempotency-key.js";
 import { resolveAgentUserId } from "../lib/credential-class.js";
 import { ensureComputerEnrolled } from "../lib/device-connect.js";
 import { checkAgentBinding } from "../lib/agent-binding.js";
@@ -81,7 +82,7 @@ import {
 import { findOnPath, startTokenBroker, writeGithubHelpers, type TokenBroker } from "./worker-github-broker.js";
 import { claimRun, heldRoomLine, SUPERSEDED_ROOM_LINE, type RunClaim } from "./worker-claim.js";
 import { cliOutdatedLine, OUTDATED_POLL_MS } from "../lib/cli-outdated.js";
-import { TRUSTED_FOLDERS_ENV } from "./waker-env.js";
+import { TRUSTED_FOLDERS_ENV, WOKEN_FOR_ENV } from "./waker-env.js";
 import { ensureTreeFolder, sweepTreeFolder, treeFolderFor, type GitFn } from "./worker-worktrees.js";
 import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS, ENDED_SAY_AFTER_MS, parseInterval } from "./worker-timeouts.js";
 import {
@@ -115,6 +116,8 @@ import {
   acceptEnginePin,
   checkEnginePin,
   engineLine,
+  shownCommand,
+  wakeChange,
   wakeApprovedOnPod,
   renderWakeArgs,
   resolveWorkerEngine,
@@ -471,6 +474,49 @@ export function trustedFoldersFrom(
     .map((f) => (f === "~" ? home : f.startsWith("~/") ? path.join(home, f.slice(2)) : f))
     .filter((f) => path.isAbsolute(f));
   return { folders };
+}
+
+/**
+ * Who the waker started this worker for (`SYNAP_WOKEN_FOR`): the agent's name
+ * on the pod and the sessions. Absent = started by hand (nothing to tell). A
+ * value that cannot be read is a `problem`, never a guess.
+ */
+export function wokenForFrom(value: string | undefined): { name?: string; sessions: string[]; problem?: string } {
+  if (value === undefined) return { sessions: [] };
+  let v: { name?: unknown; sessions?: unknown } | undefined;
+  try {
+    v = JSON.parse(value) as typeof v;
+  } catch {
+    v = undefined;
+  }
+  if (!v || !Array.isArray(v.sessions) || !v.sessions.every((x) => typeof x === "string")) {
+    return { sessions: [], problem: `${WOKEN_FOR_ENV} cannot be read: the sessions this worker was started for are not told` };
+  }
+  return { name: typeof v.name === "string" && v.name ? v.name : undefined, sessions: v.sessions as string[] };
+}
+
+/**
+ * A changed wake the person approved on the pod was taken here (the pin
+ * followed): ONE line in each session the worker was woken for, so the room
+ * knows what runs now. Said once per session and command (its idempotency
+ * key); a failed post is said in the log, never the start's failure.
+ */
+export async function sayRepinInRooms(
+  mcp: McpCallClient,
+  woken: { name?: string; sessions: string[] },
+  agent: string,
+  change: { from: string; to: string },
+  home: string,
+  log: (line: string) => void
+): Promise<void> {
+  const line = `${woken.name ?? agent} now runs ${shownCommand(change.to, home)} (was ${shownCommand(change.from, home)}), approved on the pod`;
+  for (const sessionId of woken.sessions) {
+    try {
+      await postSessionRoomLine(mcp, sessionId, line, itemIdempotencyKey("wake-repinned", { sessionId, to: change.to }));
+    } catch (err) {
+      log(`session ${sessionId}: could not say the new command in its room: ${(err as Error).message}`);
+    }
+  }
 }
 
 /** `p` with symlinks resolved as far as it exists (a run's folder is made only at launch). */
@@ -2534,7 +2580,12 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   const engine = await resolveWorkerEngine(agent, mcp, selfAgentId, process.env.PATH);
   // What the pod serves becomes a program run HERE: only the command this computer agreed to (the pin).
   const pin = checkEnginePin(os.homedir(), agent, engine, { approvedOnPod: () => wakeApprovedOnPod(engine) });
-  if (pin.status === "accepted") say(`${agent}'s wake changed on your pod (approved there): now runs ${pin.to}`);
+  if (pin.status === "accepted") {
+    say(`${agent}'s wake changed on your pod (approved there): now runs ${pin.to}`);
+    const woken = wokenForFrom(process.env[WOKEN_FOR_ENV]);
+    if (woken.problem) say(woken.problem);
+    await sayRepinInRooms(mcp, woken, agent, pin, os.homedir(), say);
+  }
   if (pin.status === "pinned") say(`recorded what runs for ${agent}: ${engineLine(engine)} (~/.synap/worker/${agent}/engine.json)`);
   if (pin.status === "version") say(`${agent}'s template moved from ${pin.from ?? "built in"} to ${pin.to ?? "built in"}; the same command runs`);
   // The folders this computer's person trusts beside the worker's own (the waker passes them from the pod).
@@ -2683,20 +2734,55 @@ export async function hostOnlyCommand(opts: Pick<WorkerOptions, "once" | "hostCo
 
 /**
  * `synap worker accept --agent <name>`: this computer accepts the command the
- * pod now serves for the agent (its pin is rewritten). It does nothing else:
- * no service, no login item.
+ * pod now serves for the agent (its pin is rewritten). It shows the old and new
+ * command first and asks on a terminal (`--yes` for a script); `--expect
+ * <hash>` accepts only the command the refusal line named (`wakeHash`), so the
+ * person accepts exactly what they saw. It does nothing else: no service, no
+ * login item.
  */
-export async function workerAcceptCommand(opts: { agent?: string }): Promise<void> {
-  if (!opts.agent) throw new Error("Name the agent: `synap worker accept --agent <name>`.");
-  const unknown = unknownAgentMessage(opts.agent);
-  if (unknown) throw new Error(unknown);
-  const engine = await engineForSavedAgent(opts.agent, process.env.PATH);
-  const r = acceptEnginePin(os.homedir(), opts.agent, engine);
-  console.log(
-    r.from === r.to
-      ? `This computer already runs ${r.to} for ${opts.agent}.`
-      : `This computer now runs ${r.to} for ${opts.agent}${r.from ? ` (was ${r.from})` : ""}.`
-  );
+export async function workerAcceptCommand(
+  opts: { agent?: string; yes?: boolean; expect?: string },
+  deps: {
+    home?: string;
+    engine?: (agent: string) => Promise<WorkerEngine>;
+    isTTY?: boolean;
+    confirm?: (question: string) => Promise<boolean>;
+    log?: (line: string) => void;
+  } = {}
+): Promise<void> {
+  const agent = opts.agent;
+  if (!agent) throw new Error("Name the agent: `synap worker accept --agent <name>`.");
+  const home = deps.home ?? os.homedir();
+  const log = deps.log ?? ((l: string) => console.log(l));
+  if (!deps.engine) {
+    const unknown = unknownAgentMessage(agent);
+    if (unknown) throw new Error(unknown);
+  }
+  const engine = await (deps.engine ?? ((a: string) => engineForSavedAgent(a, process.env.PATH)))(agent);
+  const change = wakeChange(home, agent, engine);
+  const to = shownCommand(change.to, home);
+  if (opts.expect && opts.expect !== change.hash) {
+    throw new Error(
+      `The pod now serves ${to} for ${agent} (${change.hash}), not the command you were shown (${opts.expect}). Nothing changed: read the new command, then accept it with \`synap worker accept --agent ${agent} --expect ${change.hash}\`.`
+    );
+  }
+  if (change.from === change.to) return void log(`This computer already runs ${to} for ${agent}.`);
+  log(`${agent} on this computer: ${change.from ? shownCommand(change.from, home) : "nothing recorded"} → ${to} (${change.hash})`);
+  if (!opts.yes) {
+    if (!(deps.isTTY ?? (process.stdin.isTTY === true && process.stdout.isTTY === true))) {
+      throw new Error(`Nothing changed: confirm with \`synap worker accept --agent ${agent} --expect ${change.hash} --yes\`, or run it in a terminal.`);
+    }
+    const confirm =
+      deps.confirm ??
+      (async (question: string) => {
+        const { default: prompts } = await import("prompts");
+        const { ok } = await prompts({ type: "confirm", name: "ok", message: question, initial: false });
+        return ok === true;
+      });
+    if (!(await confirm(`Run ${to} for ${agent} on this computer from now on?`))) return void log("Nothing changed.");
+  }
+  acceptEnginePin(home, agent, engine);
+  log(`This computer now runs ${to} for ${agent}.`);
 }
 
 /**
