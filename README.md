@@ -198,5 +198,5 @@ Run `synap login` and open the printed link on any device.
 
 ## License
 
-[FSL-1.1-ALv2](LICENSE), the Functional Source License: any use except offering a
-competing product. Each release becomes Apache-2.0 two years after it ships.
+[MIT](LICENSE). Versions released before 15 December 2026 keep the license they were
+released under.
