@@ -42,7 +42,7 @@ export const CLAUDE_HARNESS = "claude-code";
 export type WakeSource = "pod" | "catalog";
 
 export type WorkerEngine =
-  | { kind: "claude"; template: string; version?: string | null; source?: WakeSource }
+  | { kind: "claude"; template: string; version?: string | null; source?: WakeSource; official?: boolean }
   | {
       kind: "program";
       template: string;
@@ -51,6 +51,8 @@ export type WorkerEngine =
       wake: AgentWakeSpec;
       version?: string | null;
       source?: WakeSource;
+      /** The pod says the template is one of Synap's official ones (`template.official`); absent = it does not say. */
+      official?: boolean;
     };
 
 /** One line naming the engine, for the worker's start line and `install`. */
@@ -68,6 +70,11 @@ export interface RosterTemplate {
    * (older than the field); `null` = it serves none for this template.
    */
   wake: AgentWakeSpec | null | undefined;
+  /**
+   * The pod serves `official: true`: the template is one of Synap's official
+   * ones. Anything else (false, absent: an older pod) is false.
+   */
+  official: boolean;
 }
 
 /**
@@ -78,7 +85,7 @@ export interface RosterTemplate {
  */
 export function rosterTemplate(rosterText: string, selfAgentId: string): RosterTemplate | null {
   let roster: {
-    agents?: Array<{ agentUserId?: unknown; template?: { slug?: unknown; version?: unknown; wake?: unknown } | null }>;
+    agents?: Array<{ agentUserId?: unknown; template?: { slug?: unknown; version?: unknown; wake?: unknown; official?: unknown } | null }>;
   };
   try {
     roster = JSON.parse(rosterText) as typeof roster;
@@ -95,6 +102,7 @@ export function rosterTemplate(rosterText: string, selfAgentId: string): RosterT
     slug,
     version: typeof t!.version === "string" ? t!.version : null,
     wake: t && "wake" in t ? (t.wake == null ? null : servedWake(slug, t.wake)) : undefined,
+    official: t!.official === true,
   };
 }
 
@@ -238,7 +246,7 @@ export async function resolveWorkerEngine(
     ? { slug: ref.slug, harness: ref.slug, wake: ref.wake ?? null }
     : readTemplate(ref.slug);
   const e = engineFor(agent, ref.slug, tpl, searchPath);
-  return { ...e, version: ref.version, source: fromPod ? "pod" : "catalog" };
+  return { ...e, version: ref.version, source: fromPod ? "pod" : "catalog", official: ref.official };
 }
 
 // ─── the pin: what this computer agreed to run ────────────────────────────────
@@ -293,17 +301,15 @@ export type PinCheck =
 
 /**
  * The person approved this wake on the pod: the pod serves it from an INSTALLED
- * template (`source: "pod"`, a catalog `version`), and that template is one of
- * Synap's official ones (it ships in the catalog installed with this synap). An
- * installed template's wake changes only when a person applies its update or
- * edits it on the pod (an update never auto-applies). A built-in template, a
- * catalog fallback or a third-party template is not "approved on the pod".
+ * template (`source: "pod"`, a catalog `version`) that it says is one of
+ * Synap's official ones (`official: true`). An installed template's wake
+ * changes only when a person applies its update or edits it on the pod (an
+ * update never auto-applies). A third-party template, a pod that does not say
+ * (older than the field), a built-in template or a catalog fallback: not
+ * approved, so the change asks.
  */
-export function wakeApprovedOnPod(
-  e: WorkerEngine,
-  isOfficial: (slug: string) => boolean = (slug) => readAgentTemplateWake(slug) !== null
-): boolean {
-  return e.source === "pod" && typeof e.version === "string" && isOfficial(e.template);
+export function wakeApprovedOnPod(e: WorkerEngine): boolean {
+  return e.source === "pod" && typeof e.version === "string" && e.official === true;
 }
 
 /** The terminal command that accepts a changed wake on this computer: it re-pins, and does nothing else. */

@@ -333,7 +333,10 @@ describe("which engine, and why not", () => {
     const podWake = { program: "hermes", args: ["chat", "-q", "{prompt}"], params: { prompt: { type: "text", required: true } } };
 
     const fromPod = await resolveWorkerEngine("h", roster({ slug: "hermes", version: "h-1", wake: podWake }), SELF, bin, catalog);
-    expect(fromPod).toMatchObject({ kind: "program", source: "pod", version: "h-1", wake: { args: ["chat", "-q", "{prompt}"] } });
+    expect(fromPod).toMatchObject({ kind: "program", source: "pod", version: "h-1", wake: { args: ["chat", "-q", "{prompt}"] }, official: false });
+    // `official` is read only as the pod serves it: exactly true, else false (absent = an older pod, a string is not true).
+    expect(await resolveWorkerEngine("h", roster({ slug: "hermes", version: "h-1", wake: podWake, official: true }), SELF, bin, catalog)).toMatchObject({ official: true });
+    expect(await resolveWorkerEngine("h", roster({ slug: "hermes", version: "h-1", wake: podWake, official: "true" }), SELF, bin, catalog)).toMatchObject({ official: false });
 
     // A pod older than the field (no `wake` key): this synap's catalog.
     const older = await resolveWorkerEngine("h", roster({ slug: "hermes", version: "h-1" }), SELF, bin, catalog);
@@ -460,18 +463,15 @@ describe("the pin: this computer runs only the command it agreed to", () => {
     expect(() => checkEnginePin(home, "hermes-mac", changed, { approvedOnPod: () => true })).toThrow(/cannot be read\. Run `synap worker accept --agent hermes-mac`/);
   });
 
-  it("approved on the pod = an installed (versioned, pod-served) OFFICIAL template; a third-party, built-in or catalog-read one is not", () => {
-    const official = (slug: string) => slug === "hermes";
-    expect(wakeApprovedOnPod(hermes(), official)).toBe(true);
-    expect(wakeApprovedOnPod(hermes({ template: "acme-agent" }), official)).toBe(false);
-    expect(wakeApprovedOnPod(hermes({ version: null }), official)).toBe(false);
-    expect(wakeApprovedOnPod({ ...hermes(), source: "catalog" }, official)).toBe(false);
-    expect(wakeApprovedOnPod({ ...hermes(), source: undefined }, official)).toBe(false);
-    // The default reads the catalog installed with this synap: an official slug is in it, a made-up one is not.
-    // A catalog from before agent templates (no agents/) knows none: the change then asks (never runs unasked).
-    const withAgents = fs.existsSync(path.join(resolveInstalledCatalogRoot()!, "agents"));
-    expect(wakeApprovedOnPod(hermes())).toBe(withAgents);
-    expect(wakeApprovedOnPod(hermes({ template: "no-such-vendor-agent" }))).toBe(false);
+  it("approved on the pod = an installed (versioned, pod-served) template the pod says is OFFICIAL; absent or false asks", () => {
+    expect(wakeApprovedOnPod({ ...hermes(), official: true })).toBe(true);
+    // Third-party (false), an older pod that does not say (absent): not approved.
+    expect(wakeApprovedOnPod({ ...hermes(), official: false })).toBe(false);
+    expect(wakeApprovedOnPod(hermes())).toBe(false);
+    // Built in (no version), read from this synap's catalog, or no source: not approved even if official.
+    expect(wakeApprovedOnPod({ ...hermes({ version: null }), official: true })).toBe(false);
+    expect(wakeApprovedOnPod({ ...hermes(), source: "catalog", official: true })).toBe(false);
+    expect(wakeApprovedOnPod({ ...hermes(), source: undefined, official: true })).toBe(false);
   });
 
   it("`synap worker accept` re-pins to what the pod serves now and says what it ran before", () => {
