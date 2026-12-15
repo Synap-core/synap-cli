@@ -176,6 +176,7 @@ describe("the waker hands the computer's trusted folders to the worker it starts
       say: () => {},
     });
     await waker.tick();
-    expect(started).toEqual([{ name: "a", run: { trustedFolders: ["/srv/code"] } }]);
+    // …beside who it was woken for (the worker says an approved new command in those rooms).
+    expect(started).toEqual([{ name: "a", run: { trustedFolders: ["/srv/code"], wokenFor: { name: "a", sessions: ["s-1"] } } }]);
   });
 });
