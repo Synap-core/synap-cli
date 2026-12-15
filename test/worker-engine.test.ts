@@ -583,6 +583,7 @@ describe("`synap worker accept`: shows the waiting change, asks, accepts exactly
     await workerAcceptCommand(
       { agent: "hermes-mac", ...opts },
       {
+        unknown: () => null,
         isTTY: deps.isTTY ?? true,
         confirm: async (q) => {
           asked.push(q);
@@ -629,6 +630,12 @@ describe("`synap worker accept`: shows the waiting change, asks, accepts exactly
     expect(pinnedArgs()).toEqual(["chat", "{prompt}"]);
     await run({ yes: true, expect: NEW });
     expect(pinnedArgs()).toEqual(["chat", "--yolo", "{prompt}"]);
+  });
+
+  it("--agent is one saved agent's name: a path or an agent not saved here is refused before anything is read", async () => {
+    await expect(workerAcceptCommand({ agent: "../hermes-mac", yes: true, expect: NEW }, { unknown: () => null })).rejects.toThrow(/is not an agent name/);
+    await expect(workerAcceptCommand({ agent: "ghost", yes: true, expect: NEW })).rejects.toThrow(/No saved agent named "ghost"/);
+    expect(pinnedArgs()).toEqual(["chat", "{prompt}"]);
   });
 
   it("nothing waiting: said, nothing changed", async () => {

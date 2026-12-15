@@ -55,7 +55,7 @@ import path from "node:path";
 import { FENCED_HEADER, fencedProcesses, processIdentity, processKeyOf } from "../lib/conversation-headers.js";
 import { OWN_GROUP, groupAlive, processAlive, sameProcess, signalChild, signalTree, takeProcessFile, THIS_PROCESS } from "../lib/process-group.js";
 import { hubGet, resolveHubConfig } from "../lib/hub-client.js";
-import { unknownAgentMessage } from "../lib/agents-config.js";
+import { AGENT_NAME, unknownAgentMessage } from "../lib/agents-config.js";
 import { itemIdempotencyKey } from "../lib/idempotency-key.js";
 import { resolveAgentUserId } from "../lib/credential-class.js";
 import { ensureComputerEnrolled } from "../lib/device-connect.js";
@@ -2748,10 +2748,16 @@ export async function workerAcceptCommand(
     isTTY?: boolean;
     confirm?: (question: string) => Promise<boolean>;
     log?: (line: string) => void;
+    /** Why `agent` is not a saved agent here, or null (`unknownAgentMessage`). */
+    unknown?: (agent: string) => string | null;
   } = {}
 ): Promise<void> {
   const agent = opts.agent;
   if (!agent) throw new Error("Name the agent: `synap worker accept --agent <name>`.");
+  // It names a folder under ~/.synap/worker: one path component, a saved agent.
+  if (!AGENT_NAME.test(agent)) throw new Error(`"${agent}" is not an agent name (letters, digits, ".", "_" and "-").`);
+  const unknown = (deps.unknown ?? unknownAgentMessage)(agent);
+  if (unknown) throw new Error(unknown);
   const home = deps.home ?? os.homedir();
   const log = deps.log ?? ((l: string) => console.log(l));
   const { from, pending } = pendingWake(home, agent);

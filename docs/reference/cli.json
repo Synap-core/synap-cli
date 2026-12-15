@@ -3584,7 +3584,7 @@
             "path": "synap worker accept",
             "name": "accept",
             "usage": "[options]",
-            "description": "Accept the command the pod now serves for this agent (after its template changed): this computer runs it from now on",
+            "description": "Accept the command a refused start left waiting for this agent: this computer runs it from now on",
             "hidden": false,
             "arguments": [],
             "options": [

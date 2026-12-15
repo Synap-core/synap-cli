@@ -459,6 +459,7 @@ export function acceptPendingWake(home: string, agent: string, hash: string, now
   if (pending.hash !== hash) throw new Error(`The command waiting for ${agent} is ${pending.hash}, not ${hash}: nothing changed.`);
   const pin = { ...pending.pin, pinnedAt: now.toISOString() };
   writePinFile(enginePinPath(home, agent), pin);
-  fs.rmSync(enginePendingPath(home, agent), { force: true });
+  // Removed only while it still holds what was pinned: a start refused meanwhile for another command keeps its own.
+  if (pendingWake(home, agent).pending?.hash === hash) fs.rmSync(enginePendingPath(home, agent), { force: true });
   return pin;
 }

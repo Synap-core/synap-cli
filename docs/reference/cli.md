@@ -105,7 +105,7 @@ Every command also accepts `-h, --help`.
   - [`synap proposals await`](#synap-proposals-await) — Block until a proposal is decided. Exit 0 approved · 1 rejected/expired/withdrawn · 2 timeout
 - [`synap worker`](#synap-worker) — Run this computer's work: the sessions handed to an agent, and the installs the person approved on the pod (host jobs)
   - [`synap worker install`](#synap-worker-install) — Run this agent as a login service on this Mac: starts at login, restarts if it stops (takes the worker flags)
-  - [`synap worker accept`](#synap-worker-accept) — Accept the command the pod now serves for this agent (after its template changed): this computer runs it from now on
+  - [`synap worker accept`](#synap-worker-accept) — Accept the command a refused start left waiting for this agent: this computer runs it from now on
   - [`synap worker start`](#synap-worker-start) — Start the agent's login service (every agent's when no --agent)
   - [`synap worker stop`](#synap-worker-stop) — Stop the agent's login service; it stays stopped after a restart until `synap worker start`
   - [`synap worker status`](#synap-worker-status) — Show each agent login service on this Mac: running, pid, last exit, log
@@ -1848,7 +1848,7 @@ Run this agent as a login service on this Mac: starts at login, restarts if it s
 synap worker accept [options]
 ```
 
-Accept the command the pod now serves for this agent (after its template changed): this computer runs it from now on
+Accept the command a refused start left waiting for this agent: this computer runs it from now on
 
 | Option | Description | Default |
 |---|---|---|

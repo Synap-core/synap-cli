@@ -1474,7 +1474,7 @@ worker
 
 worker
   .command("accept")
-  .description("Accept the command the pod now serves for this agent (after its template changed): this computer runs it from now on")
+  .description("Accept the command a refused start left waiting for this agent: this computer runs it from now on")
   .option("--expect <hash>", "Accept only the command with this fingerprint (the one the refusal line named)")
   .option("-y, --yes", "Accept without asking (for a script; needs --expect)")
   .action(async (opts: { expect?: string; yes?: boolean }, cmd: Command) => {
