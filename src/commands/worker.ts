@@ -89,6 +89,7 @@ import { TRUSTED_FOLDERS_ENV, WOKEN_FOR_ENV } from "./waker-env.js";
 import { ensureTreeFolder, sweepTreeFolder, treeFolderFor, type GitFn } from "./worker-worktrees.js";
 import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS, ENDED_SAY_AFTER_MS, parseInterval } from "./worker-timeouts.js";
 import {
+  lastChars,
   noVerdictLine,
   outputTail,
   pendingSettle,
@@ -1623,13 +1624,12 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     const owed = rec.unsettled;
     if (!owed || settling.has(rec.sessionId)) return;
     settling.add(rec.sessionId);
-    // A program engine's run names its own harness and no provider (finding cfc61337).
-    const headers = runEndHeaders(
-      { ...owed, sessionId: rec.sessionId, program: engine.kind === "program" ? engine.template : undefined },
-      runnerMode
-    );
     const verdict = owed.verdict;
     try {
+      // Inside the try: an end whose headers cannot be built is a failed try (retried, then given up),
+      // never a throw that leaves the session in `settling` and wedges every later tick. A program
+      // engine's run names its own harness and no provider (finding cfc61337), as its launch did.
+      const headers = runEndHeaders({ ...owed, sessionId: rec.sessionId }, runnerMode);
       const s = await deps.mcp.call("synap_get_session", { sessionId: rec.sessionId, detail: "lean" }, { headers });
       if (s.isError) throw new Error(`get_session refused: ${s.text.slice(0, 160)}`);
       if (verdict) {
@@ -2001,6 +2001,9 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       workDir,
       treeDir,
       process: processIdentity,
+      // Which harness the launch's conversation names (a program engine's template), saved with it so an end
+      // owed across a restart names the same conversation as its busy row (a Claude run: none).
+      program: engine.kind === "program" ? engine.template : undefined,
       // When the pod granted this launch the session, on its clock; an older pod's claim says none: the launch,
       // 5 s early (this computer's clock), so a hand-back made just before it never reads as one after it.
       claimedAt: claimed.claimedAt ?? new Date(now() - 5_000).toISOString(),
@@ -2078,7 +2081,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         record.status = "failed";
         record.exitCode = res.code;
         record.finishedAt = iso();
-        record.result = `claude --bg did not start (exit ${res.code}): ${(res.stderr || res.stdout).trim().slice(-200)}`;
+        record.result = `claude --bg did not start (exit ${res.code}): ${lastChars((res.stderr || res.stdout).trim(), 200)}`;
         save();
         log(`session ${item.id}: ${record.result}`);
         return false;

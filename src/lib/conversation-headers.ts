@@ -96,13 +96,18 @@ export const RUN_VERDICT_HEADER = "X-Synap-Run-Verdict";
 /**
  * Why, with the verdict: its one-line sentence (`blocked — <why>`), percent-encoded
  * UTF-8 (`encodeRunReason`: a header value must be a ByteString, and a run's reason
- * is often not ASCII). The pod stores it beside the verdict; an older pod ignores it.
+ * is often not ASCII). The pod stores it beside the verdict from backend#2051 on; older pods ignore it.
  */
 export const RUN_REASON_HEADER = "X-Synap-Run-Reason";
 
 /** The longest reason sent, in characters, and the longest encoded value (the pod drops a longer header). */
 export const RUN_REASON_MAX = 300;
 const RUN_REASON_ENCODED_MAX = 2048;
+
+/** `s` with every lone surrogate made U+FFFD (`String.prototype.toWellFormed`, which ES2022's lib does not type). */
+function wellFormed(s: string): string {
+  return s.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD");
+}
 
 /**
  * A run's reason as `X-Synap-Run-Reason` carries it: one line (control characters
@@ -111,8 +116,10 @@ const RUN_REASON_ENCODED_MAX = 2048;
  * for an empty reason.
  */
 export function encodeRunReason(reason: string | undefined): string | undefined {
+  // Well formed first: encodeURIComponent throws on a lone surrogate (a cut emoji), and an end report
+  // that throws is an end the pod never hears.
   // eslint-disable-next-line no-control-regex
-  const line = (reason ?? "").replace(/[\x00-\x1F\x7F]+/g, " ").replace(/\s+/g, " ").trim();
+  const line = wellFormed(reason ?? "").replace(/[\x00-\x1F\x7F]+/g, " ").replace(/\s+/g, " ").trim();
   const chars = Array.from(line).slice(0, RUN_REASON_MAX);
   let encoded = encodeURIComponent(chars.join(""));
   while (encoded.length > RUN_REASON_ENCODED_MAX && chars.length) {

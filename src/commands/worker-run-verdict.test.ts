@@ -12,7 +12,18 @@ import type { McpCallClient } from "../lib/mcp-call.js";
 import { encodeRunReason, RUN_REASON_MAX } from "../lib/conversation-headers.js";
 import { createWorker } from "./worker.js";
 import type { WorkerEngine } from "./worker-engine.js";
-import { pendingSettle, programConversation, RUN_MCP_SERVER, runEndHeaders, runMcpConfig } from "./worker-run-report.js";
+import {
+  cutLine,
+  deadRunSentence,
+  noVerdictLine,
+  outputTail,
+  pendingSettle,
+  programConversation,
+  RUN_MCP_SERVER,
+  runEndHeaders,
+  runMcpConfig,
+  unreadVerdictSentence,
+} from "./worker-run-report.js";
 import type { RunRecord } from "./worker-state.js";
 
 const S = "cccccccc-0000-4000-8000-000000000003";
@@ -39,6 +50,61 @@ describe("a run's reason on the wire", () => {
     expect(decodeURIComponent(h["X-Synap-Run-Reason"]!)).toBe(WHY);
     expect(runEndHeaders(end)).not.toHaveProperty("X-Synap-Run-Reason");
     expect(runEndHeaders({ ...end, verdict: { status: "failed", sentence: "" } })).not.toHaveProperty("X-Synap-Run-Reason");
+  });
+});
+
+/** A lone surrogate: half of an emoji, which no header (and no well-formed string) can carry. */
+const LONE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+const EMOJI = "😀";
+
+describe("a cut never splits an emoji (review of #175: a lone surrogate wedged the worker)", () => {
+  it("each sentence builder cuts by whole characters, where a UTF-16 cut fell inside the emoji", () => {
+    // Each input puts the emoji exactly across the builder's old UTF-16 cut.
+    const unread = unreadVerdictSentence(`${"x".repeat(264)}${EMOJI}tail`);
+    const dead = deadRunSentence({ exitCode: 1, result: `${"x".repeat(262)}${EMOJI}tail` });
+    const none = noVerdictLine("codex", `${EMOJI}${"x".repeat(199)}`);
+    const tail = outputTail(`${EMOJI}${"x".repeat(199)}`, 200);
+    for (const line of [unread, dead, none, tail, cutLine(`${"x".repeat(298)}${EMOJI}`, 299)]) {
+      expect(line).not.toMatch(LONE);
+      expect(() => encodeURIComponent(line)).not.toThrow();
+    }
+    expect(Array.from(unread)).toHaveLength(300);
+    expect(Array.from(dead)).toHaveLength(300);
+  });
+  it("the end report carries a reason with a lone surrogate in it, as U+FFFD, and never throws", () => {
+    const h = runEndHeaders({ process: "mac:1:1", exit: "1", verdict: { status: "failed", sentence: `${"x".repeat(298)}\uD83D` } })!;
+    expect(decodeURIComponent(h["X-Synap-Run-Reason"]!)).toBe(`${"x".repeat(298)}\uFFFD`);
+    const owed = pendingSettle(
+      { sessionId: S, startedAt: "2026-12-16T14:40:13.800Z", status: "failed", exitCode: 1, process: "mac:1:1", result: `${"x".repeat(298)}${EMOJI}` } as RunRecord,
+      undefined,
+      false
+    )!;
+    expect(owed.verdict?.sentence).not.toMatch(LONE);
+    expect(() => runEndHeaders(owed)).not.toThrow();
+  });
+});
+
+describe("an end owed across a restart names what its launch named (review of #175)", () => {
+  const sid = "8c34a72b-b1c1-4c37-9c1f-02920b69ccb2";
+  it("the owed end keeps the launch's program, saved and read back, whatever engine settles it", () => {
+    const rec = {
+      sessionId: S,
+      startedAt: "2026-12-16T14:40:13.800Z",
+      status: "done",
+      exitCode: 0,
+      process: "mac:1:1",
+      claudeSessionId: sid,
+      program: "codex",
+    } as RunRecord;
+    const owed = JSON.parse(JSON.stringify(pendingSettle(rec, `blocked | ${WHY}`, true))) as NonNullable<ReturnType<typeof pendingSettle>>;
+    expect(owed.program).toBe("codex");
+    const h = runEndHeaders({ ...owed, sessionId: S })!;
+    expect(h["X-Synap-Conversation"]).toBe(`codex:${sid}`);
+    expect(h).not.toHaveProperty("X-Synap-Model-Provider");
+    // A Claude launch's owed end still names Claude Code.
+    const claude = pendingSettle({ ...rec, program: undefined }, "done — ok", true)!;
+    expect(claude).not.toHaveProperty("program");
+    expect(runEndHeaders({ ...claude, sessionId: S })!["X-Synap-Conversation"]).toBe(`claude-code:${sid}`);
   });
 });
 

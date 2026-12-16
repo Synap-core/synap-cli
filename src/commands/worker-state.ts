@@ -86,6 +86,11 @@ export interface RunRecord {
   keptTrees?: string[];
   /** The latest launch's process identity (`X-Synap-Process`), what its runner row is keyed by. */
   process?: string;
+  /**
+   * The latest launch's program engine (its template slug, `codex`), which names its conversation
+   * (`codex:<id>`, `programConversation`); absent for a Claude run (`claude-code:<id>`).
+   */
+  program?: string;
   /** The worker process that launched it (pid and start, ms): another worker leaves it alone while that one lives. */
   worker?: { pid: number; startedAt: number };
   /** The model the run's Claude Code said it runs (its stream's `init`), reported as `X-Synap-Model`. */

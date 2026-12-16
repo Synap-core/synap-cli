@@ -1002,7 +1002,12 @@ describe("the verdict, read for the session", () => {
     // The prompt's template echoed back names no status: no verdict.
     expect(parseVerdict("done | blocked | failed — <one sentence>")).toBeUndefined();
     expect(parseVerdict("done|blocked|failed")).toBeUndefined();
-    expect(parseVerdict("done | blocked")).toBeUndefined();
+    // Only the template itself is an echo: a status, a bar and a sentence that starts with a word like a status is a verdict.
+    expect(parseVerdict("done | failed tests fixed, PR #12 open")).toEqual({ status: "done", sentence: "failed tests fixed, PR #12 open" });
+    expect(parseVerdict("failed | blocked on missing token")).toEqual({ status: "failed", sentence: "blocked on missing token" });
+    // Markdown emphasis around the status is not part of it.
+    expect(parseVerdict("**done** — PR #9 is open")).toEqual({ status: "done", sentence: "PR #9 is open" });
+    expect(parseVerdict("_blocked_: no token")).toEqual({ status: "blocked", sentence: "no token" });
     // A bar after the status is a separator (Codex writes it so, finding cfc61337): the verdict stands.
     expect(parseVerdict("blocked | un environnement inscriptible est nécessaire")).toEqual({
       status: "blocked",

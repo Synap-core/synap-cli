@@ -201,12 +201,14 @@ export type VerdictStatus = "done" | "blocked" | "failed";
  * `done — <sentence>` (a `workerVerdict`) → its status and sentence; anything
  * else is no verdict. The separator may be a dash, a colon or a bar
  * (`blocked | <why>`, as Codex writes it, finding cfc61337). The prompt's own
- * template echoed back (`done | blocked | failed — …`: a status, a bar, another
- * status) names no status: it is no verdict.
+ * template echoed back (`done | blocked | failed — …`, exactly those three in
+ * that order) names no status: it is no verdict. `done | failed tests fixed`
+ * is `done`, with its sentence.
  */
 export function parseVerdict(verdict: string | undefined): { status: VerdictStatus; sentence: string } | undefined {
-  const text = verdict?.trim() ?? "";
-  if (/^(?:done|blocked|failed)\s*\|\s*(?:done|blocked|failed)\b/i.test(text)) return undefined;
+  // Markdown emphasis around the status (`**done** — …`) is not part of it.
+  const text = (verdict?.trim() ?? "").replace(/^([*_]{1,2})(done|blocked|failed)\1/i, "$2");
+  if (/^done\s*\|\s*blocked\s*\|\s*failed\b/i.test(text)) return undefined;
   const m = /^(done|blocked|failed)\b\s*(?:[—–:|-]+\s*)?(.*)$/i.exec(text);
   if (!m) return undefined;
   return { status: m[1].toLowerCase() as VerdictStatus, sentence: m[2].trim() };
@@ -234,8 +236,23 @@ export function verdictForExit(
  */
 export function unreadVerdictSentence(line: string): string {
   const said = line.replace(/\s+/g, " ").trim();
-  const sentence = `its result line named no verdict: ${said}`;
-  return sentence.length > 300 ? `${sentence.slice(0, 299)}…` : sentence;
+  return cutLine(`its result line named no verdict: ${said}`, 300);
+}
+
+/**
+ * `line` cut to at most `max` characters, `…` included, by whole code points:
+ * a cut never splits a surrogate pair (an emoji), which would make the reason
+ * a string no header can carry.
+ */
+export function cutLine(line: string, max: number): string {
+  const chars = Array.from(line);
+  return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : line;
+}
+
+/** The last `max` code points of `text`: never half of a surrogate pair. */
+export function lastChars(text: string, max: number): string {
+  const chars = Array.from(text);
+  return chars.length > max ? chars.slice(-max).join("") : text;
 }
 
 /** The one room line a verdict becomes. */
@@ -257,8 +274,7 @@ export function deadRunSentence(rec: Pick<RunRecord, "result" | "exitCode" | "ex
         ? `the run was stopped by ${rec.exitSignal} without a verdict`
         : "the run ended without a verdict";
   const why = (rec.result ?? "").replace(/\s+/g, " ").trim();
-  const line = why ? `${how}: ${why}` : how;
-  return line.length > 300 ? `${line.slice(0, 299)}…` : line;
+  return cutLine(why ? `${how}: ${why}` : how, 300);
 }
 
 // eslint-disable-next-line no-control-regex
@@ -276,7 +292,7 @@ export function scrubRunOutput(text: string, secrets: readonly string[]): string
 
 /** The last `max` characters of scrubbed output, on one line with no control characters. */
 export function outputTail(text: string, max: number): string {
-  return safeText(text).replace(/\s+/g, " ").trim().slice(-max);
+  return lastChars(safeText(text).replace(/\s+/g, " ").trim(), max);
 }
 
 /**
@@ -294,7 +310,7 @@ export function withKeptTrees(result: string | undefined, kept: readonly string[
  * person to judge, never a `done` that would claim a deliverable on prose.
  */
 export function noVerdictLine(program: string, printed: string | undefined, why?: string): string {
-  const tail = (printed ?? "").replace(/\s+/g, " ").trim().slice(-200);
+  const tail = lastChars((printed ?? "").replace(/\s+/g, " ").trim(), 200);
   return `blocked — ${program} ended without a WORKER-RESULT line${why ? ` (${why})` : ""}; ${tail ? `it printed: ${tail}` : "it printed nothing"}`;
 }
 
@@ -313,6 +329,11 @@ export interface PendingSettle {
   verdict?: { status: VerdictStatus; sentence: string };
   /** How the launch's process ended (`runExit`), sent as `X-Synap-Run-Exit`. */
   exit?: string;
+  /**
+   * The launch's program engine (`RunRecord.program`), saved with the end: the end names the
+   * conversation its busy row did, even when the worker restarted under another engine.
+   */
+  program?: string;
   /** The Result post's `idempotencyKey`: a retry returns the post that already landed. */
   key: string;
   attempts: number;
@@ -340,6 +361,7 @@ export function pendingSettle(rec: RunRecord, verdictLine: string | undefined, e
   return {
     process: rec.process,
     claudeSessionId: rec.claudeSessionId,
+    ...(rec.program ? { program: rec.program } : {}),
     ...(verdict ? { verdict } : {}),
     ...(exit ? { exit } : {}),
     key: `result:${rec.sessionId}:${rec.process ?? rec.launchedAt ?? rec.startedAt}`,
