@@ -76,10 +76,10 @@ export function loadGithubAppConfig(file: string = defaultGithubAppFile()): Gith
  * readable key). Missing or unusable (junk, no key) is `false`: a GitHub refusal then still stands.
  */
 export function githubAppUsable(file: string = defaultGithubAppFile()): boolean {
+  // empty-ok: unusable is not "absent", but either way no code run starts, so the refusal stays; the worker logs why.
   try {
     return loadGithubAppConfig(file) !== undefined;
   } catch {
-    // Unusable, not "absent": either way no code run starts, so the refusal stays (the worker says why).
     return false;
   }
 }
