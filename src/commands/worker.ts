@@ -1139,6 +1139,11 @@ export interface WorkerDeps {
   say?: (line: string) => void;
   /** The App's installation token (tests stub it); default: from the GitHub App file, when there is one. */
   githubToken?: InstallationTokenSource;
+  /**
+   * How the worker finds the App when it has none yet (tests stub it); default: the GitHub App file. Asked at
+   * start and, while there is none, at every tick: a code session refused for want of it starts once it is set up.
+   */
+  findGithubApp?: () => InstallationTokenSource | undefined;
   /** `git` for the worktree sweep (tests stub it). */
   git?: GitFn;
   /**
@@ -1216,15 +1221,16 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   }
 
   const githubAppFile = opts.githubApp ?? defaultGithubAppFile();
-  const githubToken: InstallationTokenSource | undefined =
-    deps.githubToken ??
+  const findGithubApp =
+    deps.findGithubApp ??
     (() => {
       const cfg = loadGithubAppConfig(githubAppFile);
-      return cfg ? createInstallationTokenSource(cfg, { fetchImpl: deps.fetchImpl, now }) : undefined;
-    })();
-  if (githubToken && !deps.githubToken) {
-    for (const f of githubAppFilesTooOpen(githubAppFile)) log(`warning: ${f} is readable by other users — chmod 600 it`);
-  }
+      if (!cfg) return undefined;
+      for (const f of githubAppFilesTooOpen(githubAppFile)) log(`warning: ${f} is readable by other users — chmod 600 it`);
+      return createInstallationTokenSource(cfg, { fetchImpl: deps.fetchImpl, now });
+    });
+  /** The App, once there is one (`lookForGithubApp`): never replaced by the person's login. */
+  let githubToken: InstallationTokenSource | undefined = deps.githubToken ?? findGithubApp();
 
   const state = loadState(agent);
   const upgraded = upgradeLegacyRuns(state, cwd);
@@ -1287,12 +1293,13 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   // The runs' GitHub helpers and the broker they ask for tokens (a token lasts 1 h; a run can last longer).
   let broker: TokenBroker | undefined;
   let githubRun: Omit<GithubRunEnv, "token" | "pass" | "ghConfigDir"> | undefined;
-  if (githubToken) {
+  const startGithub = (source: InstallationTokenSource) => {
     const binDir = path.join(stateDir(agent), "bin");
     const { gitHelper } = writeGithubHelpers(binDir, { realGh: findOnPath("gh", process.env.PATH, binDir) });
-    broker = startTokenBroker(githubToken);
+    broker = startTokenBroker(source);
     githubRun = { sock: broker.sock, binDir, gitHelper };
-  }
+  };
+  if (githubToken) startGithub(githubToken);
   /**
    * Each run's `gh` config folder, EMPTY at every launch: `gh` never reads the
    * person's hosts.yml, and nothing one run wrote there (a `gh auth login`)
@@ -1685,9 +1692,10 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       return false;
     }
     let ghToken: string | undefined;
-    if (githubToken) {
+    const app = githubToken;
+    if (app) {
       try {
-        ghToken = await githubToken.get();
+        ghToken = await app.get();
         await broker?.ready;
       } catch (err) {
         log(`session ${item.id}: no GitHub App token (${(err as Error).message}) — not launching; retrying next tick`);
@@ -2104,13 +2112,12 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
    * again by the next process. Once it expires the session is read again and,
    * still not this worker's, refused again (the room post is deduped by its key).
    */
-  const refusedNow = new Map<string, string>();
+  const refusedNow = new Map<string, { at: string; why?: "github" }>();
   const isRefused = (sessionId: string) =>
-    refusalStands(state.refused?.[sessionId], now()) ||
-    (refusedNow.has(sessionId) && refusalStands({ at: refusedNow.get(sessionId)! }, now()));
+    refusalStands(state.refused?.[sessionId], now()) || refusalStands(refusedNow.get(sessionId), now());
   const refuse = async (sessionId: string, protocol: WorkerProtocol, channelId: string | null | undefined, why: "protocol" | "github" = "protocol") => {
     if (isRefused(sessionId)) return;
-    refusedNow.set(sessionId, iso());
+    refusedNow.set(sessionId, { at: iso(), ...(why === "github" ? { why } : {}) });
     const keep = () => {
       (state.refused ??= {})[sessionId] = { protocol, at: iso(), ...(why === "github" ? { why } : {}) };
       save();
@@ -2125,6 +2132,30 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     log(`session ${sessionId}: a ${protocol} session — this worker takes ${[...takes].join(", ")} runs only (--protocols); not launched`);
     if (!channelId) return keep();
     if (await postRoomLine(sessionId, refusedProtocolLine(protocol, takes), `worker-refused:${agent}:${sessionId}`, channelId)) keep();
+  };
+  /**
+   * A worker that started with no App looks for one again at every tick (a long-running worker outlives
+   * the person setting it up). Once found, the code sessions refused for want of it no longer stand: this
+   * same tick reads and launches them. A file that is there but unusable is said once, and still no run
+   * falls back to the person's login.
+   */
+  const lookForGithubApp = () => {
+    if (githubToken) return;
+    let found: InstallationTokenSource | undefined;
+    try {
+      found = findGithubApp();
+    } catch (err) {
+      const msg = (err as Error).message;
+      sayOnce(`github-app:${msg}`, `${msg}; code runs stay refused until it is fixed`);
+      return;
+    }
+    if (!found) return;
+    githubToken = found;
+    startGithub(found);
+    log(`GitHub App found (${githubAppFile}): code runs start now, as the Synap Agent App`);
+    for (const [id, r] of refusedNow) if (r.why === "github") refusedNow.delete(id);
+    for (const [id, r] of Object.entries(state.refused ?? {})) if (r.why === "github") delete state.refused![id];
+    save();
   };
   /**
    * A handed session whose run here ended for good (`endedHere`) and that this look found nothing new for:
@@ -2249,6 +2280,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
 
   const tick = async () => {
     measuredThisTick = false;
+    lookForGithubApp();
     // The stamp rides on this poll only: it is what tells the pod a process serves this agent.
     const { text: res, headers } = await readHandedOrient();
     // Runs another run replaced: stopped before anything else.

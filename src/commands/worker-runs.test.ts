@@ -9,6 +9,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createWorker } from "./worker.js";
 import { refusedSessionIds } from "./worker-state.js";
+import { wakerRefusedSessions } from "./waker.js";
 import { sweepTreeFolder } from "./worker-worktrees.js";
 
 const git = (cwd: string, ...a: string[]) =>
@@ -84,7 +85,7 @@ const sessionText = JSON.stringify({ session: { id: "s", goal: "g" }, outcomes: 
 
 const mk = (
   ids: string[],
-  deps: { githubToken?: { get(): Promise<string> } } = {},
+  deps: { githubToken?: { get(): Promise<string> }; findGithubApp?: () => { get(): Promise<string> } | undefined } = {},
   o: { session?: string; claudeBin?: string; posts?: Array<Record<string, unknown>>; claims?: string[] } = {}
 ) => {
   const lines: string[] = [];
@@ -170,6 +171,44 @@ describe("a code run gets a tree folder of its own", () => {
     // The waker, which takes every protocol, still skips it while the refusal stands.
     expect([...refusedSessionIds("w1-test", new Set(["code", "work-folder"] as const))]).toEqual([SIDS.aaaaaaaa]);
     expect(lines.join("\n")).not.toMatch(/environment's GitHub login/);
+  });
+
+  it("once the App is set up, the refused code session starts on its own: the waker wakes it at its next poll, and its worker launches it", async () => {
+    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1" }, outcomes: { status: "ok", outcomes: [] } });
+    const posts: Array<Record<string, unknown>> = [];
+    const first = mk([SIDS.aaaaaaaa], {}, { session, posts });
+    expect((await first.worker.tick()).launched).toBe(0);
+    first.worker.stop();
+    const appFile = path.join(home, ".config", "synap-agent-app.env");
+    const takes = new Set(["code", "work-folder"] as const);
+    // No App on this computer: the waker skips the session (no wake every poll).
+    expect([...wakerRefusedSessions("w1-test", takes, appFile)]).toEqual([SIDS.aaaaaaaa]);
+    // The person sets the App up: the next poll no longer skips it, inside the 15 min the refusal stands.
+    fs.mkdirSync(path.dirname(appFile), { recursive: true });
+    fs.writeFileSync(appFile, "GITHUB_APP_ID=1\n", { mode: 0o600 });
+    expect([...wakerRefusedSessions("w1-test", takes, appFile)]).toEqual([]);
+    // The worker the waker starts has the App: the refusal is dropped and the session launched at once.
+    const second = mk([SIDS.aaaaaaaa], { githubToken: { get: async () => "ghs_app_token" } }, { session, posts });
+    expect(second.worker.state.refused?.[SIDS.aaaaaaaa]).toBeUndefined();
+    expect((await second.worker.tick()).launched).toBe(1);
+    await second.worker.waitForChildren();
+    const run = fs.readFileSync(path.join(out, "runs.log"), "utf8").trim().split("|");
+    expect(run[2]).toBe("ghs_app_token");
+    expect(posts.filter((p) => String(p.idempotencyKey).startsWith("worker-no-github"))).toHaveLength(1);
+  });
+
+  it("a long-running worker finds an App set up after it started, and launches the code session it refused at the next tick", async () => {
+    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1" }, outcomes: { status: "ok", outcomes: [] } });
+    let app: { get(): Promise<string> } | undefined;
+    const { worker, lines } = mk([SIDS.aaaaaaaa], { findGithubApp: () => app }, { session });
+    expect((await worker.tick()).launched).toBe(0);
+    expect(worker.state.refused?.[SIDS.aaaaaaaa]?.why).toBe("github");
+    app = { get: async () => "ghs_later" };
+    expect((await worker.tick()).launched).toBe(1);
+    await worker.waitForChildren();
+    expect(worker.state.refused?.[SIDS.aaaaaaaa]).toBeUndefined();
+    expect(fs.readFileSync(path.join(out, "runs.log"), "utf8").trim().split("|")[2]).toBe("ghs_later");
+    expect(lines.join("\n")).toMatch(/GitHub App found/);
   });
 
   it("without the App a non-code run still launches, and can reach none of the person's GitHub logins", async () => {

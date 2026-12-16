@@ -39,7 +39,8 @@ import { liveHolder, takeProcessFile } from "../lib/process-group.js";
 import { cliOutdatedOf, CliOutdatedError, OUTDATED_POLL_MS } from "../lib/cli-outdated.js";
 import { parseInterval, REWAKE_MS } from "./worker-timeouts.js";
 import { TRUSTED_FOLDERS_ENV, WAKER_HOSTS_ENV, WOKEN_FOR_ENV } from "./waker-env.js";
-import { liveRunsHere } from "./worker-state.js";
+import { liveRunsHere, refusedSessionIds, type WorkerProtocol } from "./worker-state.js";
+import { defaultGithubAppFile } from "./worker-github-app.js";
 import { outputTail, scrubRunOutput } from "./worker-run-report.js";
 import { itemIdempotencyKey } from "../lib/idempotency-key.js";
 import { ERROR_MARK } from "../utils/logger.js";
@@ -787,8 +788,23 @@ async function computerOfThisPod(): Promise<{ podUrl: string; computerKey: strin
   return { podUrl: cfg.podUrl, computerKey: enrol.computerKey };
 }
 
+/**
+ * The sessions the waker skips for agent `name`: those its worker refused and would refuse again. A code
+ * session refused for want of agent GitHub access stops being skipped at the first poll that finds this
+ * computer's App file (the waker's workers read the default one): the agent is woken, its worker finds the
+ * App and starts the session, as its room line said it would.
+ */
+export function wakerRefusedSessions(
+  name: string,
+  takes: ReadonlySet<WorkerProtocol>,
+  appFile: string = defaultGithubAppFile(),
+  now: number = Date.now()
+): Set<string> {
+  return refusedSessionIds(name, takes, now, fs.existsSync(appFile));
+}
+
 export async function wakerCommand(opts: { interval?: string; once?: boolean; protocols?: string }): Promise<void> {
-  const { endedSessionIds, launchedSince, parseProtocols, refusedSessionIds } = await import("./worker-state.js");
+  const { endedSessionIds, launchedSince, parseProtocols } = await import("./worker-state.js");
   const takes = parseProtocols(opts.protocols); // a typo stops here, not in every worker
   const intervalMs = parseWakerInterval(opts.interval, parseInterval);
   const { podUrl, computerKey } = await computerOfThisPod();
@@ -808,7 +824,8 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
     tellRoom: (name, sessionId, line, idempotencyKey) => postAsAgent({ name, wakerPodUrl: podUrl, sessionId, line, idempotencyKey }),
     launched: (name, sinceMs) => launchedSince(name, sinceMs),
     // Its workers take the same --protocols: a session they refused wakes nothing.
-    refused: (name) => refusedSessionIds(name, takes),
+    // A session refused for want of agent GitHub access: woken again once this computer has the App.
+    refused: (name) => wakerRefusedSessions(name, takes),
     // A session whose run here ended and was said to: not re-woken every 15 min (endedSessionIds).
     ended: (name) => endedSessionIds(name),
     // The poll (every 5-60 s) is the waker's timer: the report goes when due or when "Wakes agents" changed.

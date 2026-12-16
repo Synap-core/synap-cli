@@ -205,15 +205,20 @@ export function loadState(agent: string): WorkerState {
 /**
  * The sessions `agent`'s worker refused whose refusal still stands and that a
  * worker taking `takes` would refuse again: by protocol, or for want of agent
- * GitHub access (what the waker skips;
- * an expired one is wakeable). THROWS when the state file cannot be read: that
- * is not "nothing refused".
+ * GitHub access while this computer still has no App (`githubApp` false). What
+ * the waker skips; an expired one is wakeable, and a GitHub refusal is wakeable
+ * as soon as the App is there (its worker then starts the session). THROWS when
+ * the state file cannot be read: that is not "nothing refused".
  */
-export function refusedSessionIds(agent: string, takes: ReadonlySet<WorkerProtocol>, now: number = Date.now()): Set<string> {
+export function refusedSessionIds(
+  agent: string,
+  takes: ReadonlySet<WorkerProtocol>,
+  now: number = Date.now(),
+  githubApp = false
+): Set<string> {
   const refused = loadState(agent).refused ?? {};
-  return new Set(
-    Object.keys(refused).filter((id) => (refused[id].why === "github" || !takes.has(refused[id].protocol)) && refusalStands(refused[id], now))
-  );
+  const wouldRefuse = (r: RefusedRecord) => (r.why === "github" ? !githubApp : !takes.has(r.protocol));
+  return new Set(Object.keys(refused).filter((id) => wouldRefuse(refused[id]) && refusalStands(refused[id], now)));
 }
 
 /**
