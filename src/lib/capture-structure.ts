@@ -296,6 +296,16 @@ export interface StructureResult {
    * Absent on an older pod.
    */
   placement?: CapturePlacement | null;
+  /**
+   * The pod already imported this very file (same bytes) into this space, in
+   * a run whose work still stands: nothing is proposed, and this says where
+   * it lives. Absent on an older pod.
+   */
+  alreadyImported?: {
+    sessionId?: string | null;
+    documentId?: string | null;
+    fileSha256?: string;
+  } | null;
   /** True when the IS structurer is down and the server returned a raw fallback. */
   degraded?: boolean;
   degradedReason?: DegradedReason;
