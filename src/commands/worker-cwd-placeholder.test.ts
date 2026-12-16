@@ -23,21 +23,21 @@ afterEach(() => {
   for (const w of workers.splice(0)) w.stop();
 });
 
-const mcp: McpCallClient = {
+const mkMcp = (work?: string): McpCallClient => ({
   async call(tool) {
     if (tool === "synap_orient") {
       return { isError: false, text: JSON.stringify({ startHere: { handedToYou: { count: 1, countIsLowerBound: false, items: [{ id: S, goal: "g" }] } } }), headers: new Headers() };
     }
     if (tool === "synap_get_session") {
-      return { isError: false, text: JSON.stringify({ session: { id: S, goal: "g", channelId: "room-1" }, outcomes: { status: "ok", outcomes: [] } }) };
+      return { isError: false, text: JSON.stringify({ session: { id: S, goal: "g", channelId: "room-1", ...(work ? { work } : {}) }, outcomes: { status: "ok", outcomes: [] } }) };
     }
     if (tool === "synap_get_thread_context") return { isError: false, text: JSON.stringify({ messages: [] }) };
     return { isError: false, text: "{}" };
   },
-};
+});
 
-describe("a program engine run", () => {
-  it("is started with {cwd} = the worker's --cwd, beside {prompt}", async () => {
+describe("a program engine run: {cwd} by protocol (least privilege)", () => {
+  const run = async (work?: string) => {
     const argvFile = path.join(root, "argv");
     const prog = path.join(root, "fake-codex.sh");
     fs.writeFileSync(prog, `#!/bin/sh\nfor a in "$@"; do printf '%s\\n' "$a"; done > "${argvFile}.tmp" && mv "${argvFile}.tmp" "${argvFile}"\n`, { mode: 0o755 });
@@ -51,7 +51,7 @@ describe("a program engine run", () => {
     const worker = createWorker(
       { agent: "cwd-test", cwd: root, engine, protocols: "code,work-folder", workRoot: path.join(root, "work") },
       {
-        mcp,
+        mcp: mkMcp(work),
         podUrl: "https://pod.example",
         apiKey: "k",
         selfAgentId: "self",
@@ -63,7 +63,15 @@ describe("a program engine run", () => {
     workers.push(worker);
     await worker.tick();
     await worker.waitForChildren();
-    const argv = fs.readFileSync(argvFile, "utf8").split("\n");
-    expect(argv.slice(0, 3)).toEqual(["exec", "--add-dir", root]);
+    return fs.readFileSync(argvFile, "utf8").split("\n").slice(0, 3);
+  };
+  it("a code run gets the worker's --cwd (the repos folder)", async () => {
+    expect(await run("code")).toEqual(["exec", "--add-dir", root]);
+  }, 20_000);
+  it("a work-folder run gets its OWN folder, never the repos folder", async () => {
+    const argv = await run("work-folder");
+    expect(argv[1]).toBe("--add-dir");
+    expect(argv[2]).not.toBe(root);
+    expect(argv[2]).toBe(path.join(root, "work", S));
   }, 20_000);
 });
