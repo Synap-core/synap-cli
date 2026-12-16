@@ -35,6 +35,9 @@ import { readAgentTemplateWake, type AgentTemplateWake } from "../src/lib/agent-
 import { resolveInstalledCatalogRoot } from "../src/lib/catalog-templates.js";
 import type { McpCallClient } from "../src/lib/mcp-call.js";
 
+/** Code runs need agent GitHub access, never the person's login (decision proposal 8439805b): a fake App. */
+const TEST_APP = { get: async () => "ghs_test" };
+
 const SELF = "a9a9a9a9-0000-4000-8000-000000000009";
 const SID = "55555555-5555-4555-8555-555555555555";
 
@@ -152,7 +155,7 @@ async function runOnce(engine: WorkerEngine, extra: { runTimeout?: string } = {}
       engine,
       ...extra,
     },
-    { mcp: stubPod(posts), podUrl: "https://pod.example", apiKey: "k", selfAgentId: SELF, claim: async () => ({ kind: "unsupported" as const }), say: () => {} }
+    { mcp: stubPod(posts), podUrl: "https://pod.example", apiKey: "k", selfAgentId: SELF, claim: async () => ({ kind: "unsupported" as const }), githubToken: TEST_APP, say: () => {} }
   );
   await w.tick();
   await w.waitForChildren();

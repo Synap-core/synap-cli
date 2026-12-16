@@ -13,6 +13,9 @@ import type { McpCallClient } from "../lib/mcp-call.js";
 import { createWaker, TRUSTED_FOLDERS_ENV, workerEnvFromWaker, type WakeList } from "./waker.js";
 import { claudeRunArgs, createWorker, insideTrustedFolder, trustedFoldersFrom } from "./worker.js";
 
+/** Code runs need agent GitHub access, never the person's login (decision proposal 8439805b): a fake App. */
+const TEST_APP = { get: async () => "ghs_test" };
+
 describe("claudeRunArgs: the one argv builder", () => {
   const base = { prompt: "p", mcpConfigPath: "/m.json", sessionId: "s", allowedTools: ["Read"] };
   for (const mode of ["print", "bg"] as const) {
@@ -109,7 +112,7 @@ describe("the worker launches with its trusted folders", () => {
     };
     const w = createWorker(
       { agent: "trust-agent", cwd: o.cwd, claudeBin: claude, workRoot: o.workRoot, ...(o.trustedFolders ? { trustedFolders: o.trustedFolders } : {}) },
-      { mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), say: () => {} }
+      { mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), githubToken: TEST_APP, say: () => {} }
     );
     await w.tick();
     await w.waitForChildren();

@@ -171,20 +171,48 @@ export interface GithubRunEnv {
 }
 
 /**
+ * What git runs for ssh in every run: no key file (an explicit IdentityFile
+ * means no default ~/.ssh/id_*), no agent, no ~/.ssh/config (its keys, its
+ * keychain), never a prompt. Git over ssh can never sign in with the person's
+ * keys. A plain `ssh` (to the devbox) is not git's and is left alone.
+ */
+export const RUN_GIT_SSH_COMMAND =
+  "ssh -F /dev/null -o IdentityAgent=none -o IdentitiesOnly=yes -o IdentityFile=/dev/null -o BatchMode=yes";
+
+/**
+ * Every run's GitHub floor, App or not (founder, 16 Dec 2026, decision
+ * proposal 8439805b: an agent run never acts as the person's GitHub login):
+ * `gh` reads an EMPTY config folder (never the person's hosts.yml), git's
+ * credential-helper list is reset (the person's keychain, cache, store and
+ * `gh auth git-credential` helpers, URL-scoped ones included, are never
+ * asked), git never prompts, and git over ssh has no key. The person's
+ * GH_TOKEN, GITHUB_TOKEN and SSH_AUTH_SOCK never pass (workerEnv's allowlist).
+ */
+export function runIsolationEnv(ghConfigDir: string): NodeJS.ProcessEnv {
+  return {
+    GH_CONFIG_DIR: ghConfigDir,
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_SSH_COMMAND: RUN_GIT_SSH_COMMAND,
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "credential.helper",
+    GIT_CONFIG_VALUE_0: "",
+  };
+}
+
+/**
  * The environment that makes `gh` AND `git push` (https) act as the App for
  * the whole run: both ask the broker for a fresh token each time, and the
  * credential-helper list is reset first, so a helper holding a person's login
- * is never asked.
+ * is never asked. Built on {@link runIsolationEnv}.
  */
 export function githubRunEnv(g: GithubRunEnv, basePath: string | undefined): NodeJS.ProcessEnv {
   return {
+    ...runIsolationEnv(g.ghConfigDir),
     PATH: [g.binDir, basePath].filter(Boolean).join(path.delimiter),
     SYNAP_GH_SOCK: g.sock,
     ...(g.pass ? { SYNAP_GH_RUN: g.pass } : {}),
-    GH_CONFIG_DIR: g.ghConfigDir,
     GH_TOKEN: g.token,
     GITHUB_TOKEN: g.token,
-    GIT_TERMINAL_PROMPT: "0",
     GIT_CONFIG_COUNT: "2",
     GIT_CONFIG_KEY_0: "credential.helper",
     GIT_CONFIG_VALUE_0: "",

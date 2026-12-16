@@ -118,5 +118,8 @@ describe("githubRunEnv", () => {
     expect(e.GH_TOKEN).toBe("ghs_x");
     expect([e.GIT_CONFIG_KEY_0, e.GIT_CONFIG_VALUE_0]).toEqual(["credential.helper", ""]);
     expect(e.GIT_CONFIG_VALUE_1).toBe("!/b/git-credential-synap");
+    expect(e.GIT_CONFIG_COUNT).toBe("2");
+    expect(e.GIT_TERMINAL_PROMPT).toBe("0");
+    expect(e.GIT_SSH_COMMAND).toContain("IdentityFile=/dev/null");
   });
 });

@@ -451,6 +451,26 @@ describe("workerEnv with a GitHub token", () => {
   it("without the App, an inherited GH_TOKEN is NOT passed on", () => {
     expect(workerEnv({ GH_TOKEN: "founder" }).GH_TOKEN).toBeUndefined();
   });
+  it("a run without the App reaches none of the person's GitHub logins: empty gh config, no credential helper, no ssh key", () => {
+    const env = workerEnv(
+      { PATH: "/usr/bin", HOME: "/h", GH_TOKEN: "founder", GITHUB_TOKEN: "founder", GH_ENTERPRISE_TOKEN: "founder", SSH_AUTH_SOCK: "/ssh" },
+      undefined,
+      undefined,
+      undefined,
+      "/run-gh"
+    );
+    expect(env.GH_CONFIG_DIR).toBe("/run-gh");
+    expect([env.GIT_CONFIG_COUNT, env.GIT_CONFIG_KEY_0, env.GIT_CONFIG_VALUE_0]).toEqual(["1", "credential.helper", ""]);
+    expect(env.GIT_TERMINAL_PROMPT).toBe("0");
+    expect(env.GIT_SSH_COMMAND).toMatch(/-F \/dev\/null .*IdentityAgent=none.*IdentityFile=\/dev\/null/);
+    for (const k of ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "SSH_AUTH_SOCK"]) expect(env[k], k).toBeUndefined();
+  });
+  it("with the App, the run's own gh config and the ssh floor hold too", () => {
+    const env = workerEnv({ PATH: "/usr/bin" }, undefined, undefined, { ...g, ghConfigDir: "/run-gh" }, "/run-gh");
+    expect(env.GH_CONFIG_DIR).toBe("/run-gh");
+    expect(env.GIT_SSH_COMMAND).toContain("IdentityFile=/dev/null");
+    expect([env.GIT_CONFIG_VALUE_0, env.GIT_CONFIG_VALUE_1]).toEqual(["", "!/bin-synap/h"]);
+  });
 });
 
 describe("workerEnv is an allowlist: a secret in the worker's env never reaches a run", () => {

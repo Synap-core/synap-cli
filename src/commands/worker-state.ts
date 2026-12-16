@@ -125,9 +125,15 @@ export interface RunRecord {
   settledAt?: string;
 }
 
-/** A handed session this worker does not take (`--protocols`): not read or launched again while it stands. */
+/**
+ * A handed session this worker does not take (`--protocols`), or a code
+ * session it may not run because its agents have no GitHub access of their own
+ * (`why: "github"`): not read or launched again while it stands.
+ */
 export interface RefusedRecord {
   protocol: WorkerProtocol;
+  /** Absent: refused by protocol. `github`: code work with no agent GitHub access (never the person's login). */
+  why?: "github";
   /** When it was refused; it stands for {@link REWAKE_MS} from then (`refusalStands`). */
   at: string;
 }
@@ -197,14 +203,17 @@ export function loadState(agent: string): WorkerState {
 }
 
 /**
- * The sessions `agent`'s worker refused by protocol whose refusal still stands
- * and that a worker taking `takes` would refuse again (what the waker skips;
+ * The sessions `agent`'s worker refused whose refusal still stands and that a
+ * worker taking `takes` would refuse again: by protocol, or for want of agent
+ * GitHub access (what the waker skips;
  * an expired one is wakeable). THROWS when the state file cannot be read: that
  * is not "nothing refused".
  */
 export function refusedSessionIds(agent: string, takes: ReadonlySet<WorkerProtocol>, now: number = Date.now()): Set<string> {
   const refused = loadState(agent).refused ?? {};
-  return new Set(Object.keys(refused).filter((id) => !takes.has(refused[id].protocol) && refusalStands(refused[id], now)));
+  return new Set(
+    Object.keys(refused).filter((id) => (refused[id].why === "github" || !takes.has(refused[id].protocol)) && refusalStands(refused[id], now))
+  );
 }
 
 /**
