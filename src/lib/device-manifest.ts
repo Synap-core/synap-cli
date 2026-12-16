@@ -25,6 +25,7 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import os from "node:os";
 import { READ_CONFINEMENTS, type ReadConfinement } from "./host/confine.js";
+import { clientHeader } from "./conversation-headers.js";
 
 export const DEVICE_MANIFEST_VERSION = 1 as const;
 /** The expensive probes (disks, GPUs) run at most this often. */
@@ -436,7 +437,12 @@ export function createDeviceReporter(deps: DeviceReporterDeps): DeviceReporter {
       if (capabilities !== undefined) lastSentCapabilities = capabilities;
       const res = await f(`${podUrl.replace(/\/+$/, "")}/api/hub/computers/me/report`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${computerKey}`, "Content-Type": "application/json" },
+        // The reporting process names itself (`synap-<reporter>/<v>`), as its other calls do.
+        headers: {
+          Authorization: `Bearer ${computerKey}`,
+          "Content-Type": "application/json",
+          ...clientHeader(`synap-${reporter}` as const),
+        },
         body: JSON.stringify({ reporter, manifest: m }),
         signal: AbortSignal.timeout(15_000),
       });

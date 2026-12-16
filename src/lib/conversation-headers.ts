@@ -23,7 +23,13 @@ export const CONVERSATION_CWD_HEADER = "X-Synap-Conversation-Cwd";
  * can be told apart. Never an identity: it only labels the count.
  */
 export const CLIENT_HEADER = "X-Synap-Client";
-export type SynapClientName = "synap-cli" | "synap-cli-mcp" | "synap-worker" | "synap-waker";
+export type SynapClientName =
+  | "synap-cli"
+  | "synap-cli-mcp"
+  | "synap-worker"
+  | "synap-waker"
+  // The host runner (`synap host`, lease and job calls on the computer key).
+  | "synap-host";
 
 /** A header value must be visible ASCII: an odd version reads `unknown` and never fails the call. */
 function headerVersion(version: string): string {
