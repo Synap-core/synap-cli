@@ -57,8 +57,19 @@ describe("registerClaudeCodeMcp", () => {
     registerClaudeCodeMcp(URL, KEY, "synap-test");
     const args = addCall();
     expect(args.indexOf("synap-test")).toBeLessThan(args.indexOf("-e"));
-    expect(args[args.indexOf("-e") + 1]).toBe(`SYNAP_MCP_API_KEY=${KEY}`);
+    expect(args[args.indexOf("-e") + 1]).toBe(`SYNAP_MCP_API_KEY_FILE=${path.join(home, ".synap", "mcp-keys", "synap-test.key")}`);
     expect(args.indexOf("--")).toBeGreaterThan(args.indexOf("-e"));
+  });
+
+  // Finding 27c553bf: a key in argv is printed by any `ps` / `pgrep -fl`.
+  it("bridge add never puts the key in a command line: it goes to a 0600 file", () => {
+    useTransport("bridge");
+    registerClaudeCodeMcp(URL, KEY, "synap-test");
+    expect(exec).toHaveBeenCalled();
+    for (const [, argv] of exec.mock.calls) for (const a of argv as string[]) expect(a).not.toContain(KEY);
+    const file = path.join(home, ".synap", "mcp-keys", "synap-test.key");
+    expect(fs.readFileSync(file, "utf8").trim()).toBe(KEY);
+    if (process.platform !== "win32") expect(fs.statSync(file).mode & 0o777).toBe(0o600);
   });
 
   it("bridge add names the installed bin, not the checkout it may resolve to", () => {
@@ -87,7 +98,7 @@ describe("registerClaudeCodeMcp", () => {
     });
     registerClaudeCodeMcp(URL, KEY, "synap-test");
     const printed = vi.mocked(log.dim).mock.calls.map((c) => String(c[0])).join("\n");
-    expect(printed).toContain("claude mcp add --scope user synap-test -e SYNAP_MCP_API_KEY=");
+    expect(printed).toContain("claude mcp add --scope user synap-test -e SYNAP_MCP_API_KEY_FILE=");
     expect(printed).not.toContain("--transport http");
     expect(printed).toContain("UNREGISTERED");
     expect(printed).not.toContain(KEY);

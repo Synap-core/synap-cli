@@ -23,6 +23,7 @@ import { log } from "../utils/logger.js";
 import { isPresenceRefusal, needsYouInPodAdmin } from "./presence-refusal.js";
 import {
   writeSecretFile,
+  writeSecretFileNoFollow,
   ensureSecretDir,
   readClientConfig,
   writeClientConfig,
@@ -888,6 +889,28 @@ export async function writeClaudeCodeEnv(
   }
 }
 
+/** Where `synap connect` keeps the MCP keys it hands to Claude Code (0700). */
+function mcpKeyDir(): string {
+  return path.join(os.homedir(), ".synap", "mcp-keys");
+}
+
+function safeServerFileName(serverName: string): string {
+  return serverName.replace(/[^A-Za-z0-9_-]/g, "_");
+}
+
+/**
+ * Write the bridge's key to `~/.synap/mcp-keys/<server>.key` (0600, never
+ * following a planted link) and return its path: the bridge is registered with
+ * `SYNAP_MCP_API_KEY_FILE=<path>`, so no command line or MCP config carries the key.
+ */
+export function writeMcpKeyFile(serverName: string, apiKey: string): string {
+  const dir = mcpKeyDir();
+  ensureSecretDir(dir);
+  const file = path.join(dir, `${safeServerFileName(serverName)}.key`);
+  writeSecretFileNoFollow(file, `${apiKey}\n`);
+  return file;
+}
+
 /**
  * Register the Synap MCP server with Claude Code via the official CLI, into the
  * user-scope registry (`claude mcp list` truth). Idempotent: drops any prior
@@ -903,6 +926,11 @@ export function registerClaudeCodeMcp(mcpUrl: string, apiKey: string, serverName
   const bridge = claudeCodeMcpTransport() === "bridge";
   const invocation = bridge ? resolveBridgeInvocation() : null;
   const bridgeCommand = invocation ? synapBridgeCommand(mcpUrl, invocation) : [];
+  // The bridge reads its key from a 0600 file, never from argv: `claude mcp add
+  // -e KEY=<value>` put the key in the command line of the `claude` child (any
+  // `ps` prints it) and in the bridge's own environment, which macOS `pgrep -fl`
+  // shows for a process that renames itself (finding 27c553bf).
+  const keyFile = bridge ? writeMcpKeyFile(serverName, apiKey) : null;
   try {
     // Remove legacy single-name entry and any prior pod-derived name.
     for (const name of new Set(["synap", serverName])) {
@@ -916,11 +944,11 @@ export function registerClaudeCodeMcp(mcpUrl: string, apiKey: string, serverName
       "claude",
       bridge
         ? // Stdio: Claude Code hands a stdio server its own session id, which
-          // the bridge forwards — see lib/mcp-bridge.ts. The key rides in the
-          // server's env, as the header does for http.
+          // the bridge forwards — see lib/mcp-bridge.ts. Only the key FILE's
+          // path rides in the server's env.
           // `-e` is variadic in Claude Code's CLI: the server name must come
           // BEFORE it, or `-e` swallows it as an env var.
-          ["mcp", "add", "--scope", "user", serverName, "-e", `SYNAP_MCP_API_KEY=${apiKey}`, "--", ...bridgeCommand]
+          ["mcp", "add", "--scope", "user", serverName, "-e", `SYNAP_MCP_API_KEY_FILE=${keyFile}`, "--", ...bridgeCommand]
         : ["mcp", "add", "--transport", "http", serverName, mcpUrl, "--header", header, "--scope", "user"],
       { stdio: "ignore" }
     );
@@ -937,22 +965,23 @@ export function registerClaudeCodeMcp(mcpUrl: string, apiKey: string, serverName
       log.dim("  synap connect --target=claude-code --name=team");
     }
   } catch {
-    // Never print the key (terminal scrollback / shell history). Claude Code
-    // expands ${VAR} in an http header at launch, so the printed command names
-    // an env var; the key itself goes to a 0600 file the user sources.
-    const keyFile = path.join(os.homedir(), ".synap", "mcp-keys", `${serverName.replace(/[^A-Za-z0-9_-]/g, "_")}.env`);
+    // Never print the key (terminal scrollback / shell history). The bridge
+    // form names the 0600 key file already written above. Claude Code expands
+    // ${VAR} in an http header at launch, so the http form names an env var;
+    // the key itself goes to a 0600 file the user sources.
     try {
-      ensureSecretDir(path.dirname(keyFile));
-      writeSecretFile(keyFile, `export SYNAP_MCP_KEY='${apiKey}'\n`);
       log.dim(
         `Could not run \`claude mcp add\` (is the claude CLI on PATH?). The '${serverName}' MCP server may now be UNREGISTERED in Claude Code. Register it by hand (the key is in a 0600 file, not on this screen):`
       );
-      log.dim(`  source ${keyFile}`);
-      log.dim(
-        bridge
-          ? `  claude mcp add --scope user ${serverName} -e SYNAP_MCP_API_KEY="$SYNAP_MCP_KEY" -- ${bridgeCommand.map(shellQuote).join(" ")}`
-          : `  claude mcp add --transport http ${serverName} ${mcpUrl} --header 'Authorization: Bearer \${SYNAP_MCP_KEY}' --scope user`
-      );
+      if (keyFile) {
+        log.dim(`  claude mcp add --scope user ${serverName} -e SYNAP_MCP_API_KEY_FILE=${shellQuote(keyFile)} -- ${bridgeCommand.map(shellQuote).join(" ")}`);
+      } else {
+        const envFile = path.join(mcpKeyDir(), `${safeServerFileName(serverName)}.env`);
+        ensureSecretDir(path.dirname(envFile));
+        writeSecretFile(envFile, `export SYNAP_MCP_KEY='${apiKey}'\n`);
+        log.dim(`  source ${envFile}`);
+        log.dim(`  claude mcp add --transport http ${serverName} ${mcpUrl} --header 'Authorization: Bearer \${SYNAP_MCP_KEY}' --scope user`);
+      }
     } catch {
       log.dim("Could not run `claude mcp add` (is the claude CLI on PATH?) and could not save the key file — run `synap mcp url` instead.");
     }
