@@ -1587,7 +1587,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
 
   /**
    * A run of a PROGRAM engine (`worker-engine.ts`): the template's argv with
-   * `{prompt}` filled, spawned in the run's folder, stopped after the run
+   * `{prompt}` and `{cwd}` (the repos folder, the worker's --cwd, for a code or design run; the run's own folder for a work-folder run) filled, spawned in the run's folder, stopped after the run
    * timeout. Its stdout and stderr go to the run log; its verdict is its
    * `WORKER-RESULT:` line, else the tail of what it printed on either stream, and it ends
    * through the same `settle` as a Claude run. No conversation is kept, so a
@@ -1608,7 +1608,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     if (engine.kind !== "program") throw new Error("launchProgram runs a program engine only");
     let args: string[];
     try {
-      args = renderWakeArgs(engine.wake, { prompt });
+      args = renderWakeArgs(engine.wake, { prompt, cwd: protocol === "work-folder" ? (workDir ?? runCwd) : cwd });
     } catch (err) {
       record.status = "failed";
       record.finishedAt = iso();
@@ -2694,7 +2694,9 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   // What starts its runs: the agent's template, as the pod names it (never a guess, never Claude by default).
   const engine = await resolveWorkerEngine(agent, mcp, selfAgentId, process.env.PATH);
   // What the pod serves becomes a program run HERE: only the command this computer agreed to (the pin).
-  const pin = checkEnginePin(os.homedir(), agent, engine, { approvedOnPod: () => wakeApprovedOnPod(engine) });
+  const pin = checkEnginePin(os.homedir(), agent, engine, { approvedOnPod: () => wakeApprovedOnPod(engine),
+    cwd: path.resolve(opts.cwd ?? path.join(os.homedir(), "Documents", "Code", "synap")),
+  });
   if (pin.status === "accepted") {
     say(`${agent}'s wake changed on your pod (approved there): now runs ${pin.to}`);
     const woken = wokenForFrom(process.env[WOKEN_FOR_ENV]);

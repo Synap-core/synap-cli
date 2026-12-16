@@ -165,7 +165,29 @@ export function engineFor(
       `${program} is not installed here (the "${tpl.slug}" template starts "${agent}" with it, and it is not on PATH). Install it, then start the worker again.`
     );
   }
+  const unfillable = unfillableInWake(tpl.wake);
+  if (unfillable) {
+    throw new Error(
+      `The agent template "${tpl.slug}" starts "${agent}" with a wake this synap cannot fill (${unfillable}). Update it (npm install -g @synap-core/cli@latest), then start the worker again.`
+    );
+  }
   return { kind: "program", template: tpl.slug, program, programPath, wake: tpl.wake };
+}
+
+/** The placeholders this CLI fills in a wake's argv: a template using another is refused when the engine is resolved. */
+export const WAKE_PLACEHOLDERS: readonly string[] = ["prompt", "cwd"];
+
+/** The first thing in a wake this CLI cannot fill (an unknown `{name}` in an arg, or a required param it never gives), else null. */
+export function unfillableInWake(wake: AgentWakeSpec): string | null {
+  for (const arg of wake.args) {
+    for (const m of arg.matchAll(PLACEHOLDER)) {
+      if (!WAKE_PLACEHOLDERS.includes(m[1])) return `the arg "${arg}" needs {${m[1]}}`;
+    }
+  }
+  for (const [name, p] of Object.entries(wake.params)) {
+    if (p?.required && !WAKE_PLACEHOLDERS.includes(name)) return `it needs the param "${name}"`;
+  }
+  return null;
 }
 
 const PLACEHOLDER = /\{([A-Za-z_][A-Za-z0-9_-]*)\}/g;
@@ -174,6 +196,9 @@ const PLACEHOLDER = /\{([A-Za-z_][A-Za-z0-9_-]*)\}/g;
  * The argv a wake runs with: each `{name}` replaced by that param's value. A
  * placeholder the run gives no value for, or a required param left out, THROWS:
  * a half-rendered argv would run the program with a literal `{prompt}`.
+ * The worker gives `{prompt}` and `{cwd}` (its --cwd: the repos folder a run
+ * works in, for a program that must be told which folders it may write, e.g.
+ * `--add-dir {cwd}`). The pin hashes the TEMPLATE argv, never the rendered one.
  */
 export function renderWakeArgs(wake: AgentWakeSpec, values: Record<string, string>): string[] {
   for (const [name, p] of Object.entries(wake.params)) {
@@ -361,7 +386,8 @@ export function checkEnginePin(
   home: string,
   agent: string,
   e: WorkerEngine,
-  opts: { approvedOnPod?: () => boolean; now?: Date } = {}
+  /** `cwd`: the worker's folder, shown in place of `{cwd}` in a refusal's message only (the hash stays on the template). */
+  opts: { approvedOnPod?: () => boolean; now?: Date; cwd?: string } = {}
 ): PinCheck {
   const { now } = opts;
   const file = enginePinPath(home, agent);
@@ -392,7 +418,8 @@ export function checkEnginePin(
     }
     // The command this start wanted waits beside the pin: accepting it pins exactly this, by its fingerprint.
     writePinFile(enginePendingPath(home, agent), want);
-    throw new WakeNotAcceptedError(agent, shownCommand(commandOf(pin), home), shownCommand(commandOf(want), home), wakeHash(want));
+    const shown = (c: string) => shownCommand(opts.cwd ? c.split("{cwd}").join(opts.cwd) : c, home);
+    throw new WakeNotAcceptedError(agent, shown(commandOf(pin)), shown(commandOf(want)), wakeHash(want));
   }
   if (pin.version !== want.version) {
     writeEnginePin(home, agent, e, now);
