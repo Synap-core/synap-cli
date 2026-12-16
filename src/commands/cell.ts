@@ -93,6 +93,8 @@ export const CONTENT_KINDS = [
   "entity-profile",
   "collection",
   "widget",
+  "document",
+  "command-bar",
 ] as const;
 
 export type ContentKind = (typeof CONTENT_KINDS)[number];

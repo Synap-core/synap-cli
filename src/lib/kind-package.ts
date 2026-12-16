@@ -659,8 +659,8 @@ function scaffoldDefinition(
             // WHAT this cell renders + which profile assignment it fills.
             // SSOT: `CONTENT_KINDS` in
             // synap-backend/packages/database/src/schema/widget-definitions.ts
-            // — the five legal values are "entity-detail", "entity-card",
-            // "entity-profile", "collection", "widget". Omitting this field
+            // — "entity-detail", "entity-card", "entity-profile",
+            // "collection", "widget", "document", "command-bar". Omitting this field
             // is NOT neutral: the CP schema strips an undeclared
             // `contentKind`, so the cell installs silently as the
             // content-agnostic "widget" default and can never be picked as
