@@ -174,7 +174,8 @@ describe("a run cut off by a usage limit resumes on the next account", () => {
 
     // No token anywhere the worker writes or prints.
     const files = workerFiles("night");
-    expect(files.map((f) => f.file).sort()).toEqual([`mcp-${S1}.json`, `runs/${S1}.jsonl`, "state.json"]);
+    // (bin/: the App's gh wrapper and git helper, which hold no token either.)
+    expect(files.map((f) => f.file).filter((f) => !f.startsWith("bin/")).sort()).toEqual([`mcp-${S1}.json`, `runs/${S1}.jsonl`, "state.json"]);
     expect(files.find((f) => f.file === "state.json")?.text).toContain('"accountId": "b"');
     for (const f of files) for (const t of Object.values(TOK)) expect(f.text, f.file).not.toContain(t);
     for (const t of Object.values(TOK)) expect(said.join("\n")).not.toContain(t);
