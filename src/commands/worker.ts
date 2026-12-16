@@ -77,7 +77,9 @@ import {
   githubRunEnv,
   type GithubRunEnv,
   loadGithubAppConfig,
+  netrcNamesGithub,
   runIsolationEnv,
+  withGithubFloor,
   type InstallationTokenSource,
 } from "./worker-github-app.js";
 import { findOnPath, startTokenBroker, writeGithubHelpers, type TokenBroker } from "./worker-github-broker.js";
@@ -1229,6 +1231,14 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       for (const f of githubAppFilesTooOpen(githubAppFile)) log(`warning: ${f} is readable by other users — chmod 600 it`);
       return createInstallationTokenSource(cfg, { fetchImpl: deps.fetchImpl, now });
     });
+  // A ~/.netrc naming github.com is read by git over https with no helper: said, not changed (it is the person's file).
+  try {
+    if (netrcNamesGithub(fs.readFileSync(path.join(os.homedir(), ".netrc"), "utf8"))) {
+      log(`warning: ~/.netrc names github.com: git over https in a run can sign in with it. Remove that entry to keep runs off your GitHub login`);
+    }
+  } catch {
+    /* no ~/.netrc (or unreadable): nothing to say */
+  }
   /** The App, once there is one (`lookForGithubApp`): never replaced by the person's login. */
   let githubToken: InstallationTokenSource | undefined = deps.githubToken ?? findGithubApp();
 
@@ -1607,7 +1617,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     const out = fs.createWriteStream(path.join(runsDir, `${item.id}.jsonl`), { flags: "a", mode: 0o600 });
     const child = spawn(engine.programPath, args, {
       cwd: runCwd,
-      env: stripWakeEnv(baseEnv, engine.wake.envStrip),
+      // The template's env.strip edits the run's env, never its GitHub floor (re-applied last).
+      env: withGithubFloor(stripWakeEnv(baseEnv, engine.wake.envStrip), baseEnv),
       // stdin closed: a program that reads "additional input from stdin" (codex exec) gets EOF, never a wait.
       stdio: ["ignore", "pipe", "pipe"],
       detached: OWN_GROUP,
@@ -2123,10 +2134,12 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       save();
     };
     if (why === "github") {
-      // Every code session is said in its room (found from the session when the caller has no room id).
+      // Kept whether or not its room heard it (no room, a failed post): the waker must not wake the agent every
+      // poll for it. A failed post is said again when the refusal expires (deduped by its key).
+      keep();
       log(`session ${sessionId}: code work, and no GitHub App for agents (${githubAppFile}); not launched: a run never uses the person's GitHub login`);
       const line = noAgentGithubLine(deps.computerName ?? "this computer");
-      if (await postRoomLine(sessionId, line, `worker-no-github:${agent}:${sessionId}`, channelId ?? undefined)) keep();
+      await postRoomLine(sessionId, line, `worker-no-github:${agent}:${sessionId}`, channelId ?? undefined);
       return;
     }
     log(`session ${sessionId}: a ${protocol} session — this worker takes ${[...takes].join(", ")} runs only (--protocols); not launched`);
@@ -2317,8 +2330,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       const design = rec.mode === "bg";
       const account = await pick(design);
       if (account === null) continue;
-      await launch(item, { kind: "limitResume", claudeSessionId: rec.claudeSessionId }, design, rec.protocol ?? "code", account);
-      launched++;
+      if (await launch(item, { kind: "limitResume", claudeSessionId: rec.claudeSessionId }, design, rec.protocol ?? "code", account)) launched++;
     }
 
     // 2. Sessions never launched (or due a relaunch).

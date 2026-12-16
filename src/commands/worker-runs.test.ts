@@ -173,6 +173,15 @@ describe("a code run gets a tree folder of its own", () => {
     expect(lines.join("\n")).not.toMatch(/environment's GitHub login/);
   });
 
+  it("a refusal its room could not hear is still kept: the waker does not wake the agent for it every poll", async () => {
+    // No room on the session: the post fails.
+    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g" }, outcomes: { status: "ok", outcomes: [] } });
+    const { worker } = mk([SIDS.aaaaaaaa], {}, { session });
+    expect((await worker.tick()).launched).toBe(0);
+    expect(worker.state.refused?.[SIDS.aaaaaaaa]?.why).toBe("github");
+    expect([...wakerRefusedSessions("w1-test", new Set(["code", "work-folder"] as const), path.join(home, "no-app.env"))]).toEqual([SIDS.aaaaaaaa]);
+  });
+
   it("once the App is set up, the refused code session starts on its own: the waker wakes it at its next poll, and its worker launches it", async () => {
     const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1" }, outcomes: { status: "ok", outcomes: [] } });
     const posts: Array<Record<string, unknown>> = [];
@@ -229,6 +238,7 @@ describe("a code run gets a tree folder of its own", () => {
   echo "ghconfig=$GH_CONFIG_DIR"
   echo "ghfiles=$(ls -A "$GH_CONFIG_DIR" 2>&1)"
   echo "ssh=$GIT_SSH_COMMAND"
+  echo "askpass=\${GIT_ASKPASS+set}[$GIT_ASKPASS]"
   printf 'protocol=https\nhost=github.com\n\n' | git credential fill 2>/dev/null | sed -n 's/^password=/password=/p'
 } > "${out}/probe.log"
 `,
@@ -240,7 +250,9 @@ describe("a code run gets a tree folder of its own", () => {
     expect((await worker.tick()).launched).toBe(1);
     await worker.waitForChildren();
     const probed = fs.readFileSync(path.join(out, "probe.log"), "utf8");
-    expect(probed).toContain("token=||\n");
+    // gh holds a token GitHub refuses, so it never reads the person's keychain token; no other token passes.
+    expect(probed).toContain("token=synap-no-agent-github||\n");
+    expect(probed).toContain("askpass=set[]\n");
     const ghConfig = /ghconfig=(.*)/.exec(probed)![1];
     expect(ghConfig).toBe(path.join(home, ".synap", "worker", "w1-test", "gh-config", SIDS.aaaaaaaa));
     expect(probed).toContain("ghfiles=\n"); // empty: the person's hosts.yml is not there

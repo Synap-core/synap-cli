@@ -20,6 +20,7 @@ import {
 import { parseVerdict, RUN_MCP_SERVER, runEndHeaders, runExit, runMcpConfig, verdictForExit } from "./worker-run-report.js";
 import { failureReason, foldRunEvent as foldOne, workerVerdict } from "./worker-run-stream.js";
 import { parseInterval } from "./worker-timeouts.js";
+import { NO_AGENT_GITHUB_TOKEN } from "./worker-github-app.js";
 import { createMcpClient, lastJsonPayload } from "../lib/mcp-call.js";
 
 const orient = (handed: unknown) =>
@@ -463,7 +464,10 @@ describe("workerEnv with a GitHub token", () => {
     expect([env.GIT_CONFIG_COUNT, env.GIT_CONFIG_KEY_0, env.GIT_CONFIG_VALUE_0]).toEqual(["1", "credential.helper", ""]);
     expect(env.GIT_TERMINAL_PROMPT).toBe("0");
     expect(env.GIT_SSH_COMMAND).toMatch(/-F \/dev\/null .*IdentityAgent=none.*IdentityFile=\/dev\/null/);
-    for (const k of ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "SSH_AUTH_SOCK"]) expect(env[k], k).toBeUndefined();
+    expect(env.GIT_ASKPASS).toBe("");
+    // gh takes GH_TOKEN before hosts.yml and the keychain: a value GitHub refuses, never the person's token.
+    expect(env.GH_TOKEN).toBe(NO_AGENT_GITHUB_TOKEN);
+    for (const k of ["GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "SSH_AUTH_SOCK"]) expect(env[k], k).toBeUndefined();
   });
   it("with the App, the run's own gh config and the ssh floor hold too", () => {
     const env = workerEnv({ PATH: "/usr/bin" }, undefined, undefined, { ...g, ghConfigDir: "/run-gh" }, "/run-gh");

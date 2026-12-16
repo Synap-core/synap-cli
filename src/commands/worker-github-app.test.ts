@@ -7,6 +7,10 @@ import {
   createInstallationTokenSource,
   githubAppFilesTooOpen,
   githubRunEnv,
+  netrcNamesGithub,
+  RUN_GITHUB_FLOOR_KEYS,
+  runIsolationEnv,
+  withGithubFloor,
   loadGithubAppConfig,
   parseEnvFile,
   signAppJwt,
@@ -121,5 +125,27 @@ describe("githubRunEnv", () => {
     expect(e.GIT_CONFIG_COUNT).toBe("2");
     expect(e.GIT_TERMINAL_PROMPT).toBe("0");
     expect(e.GIT_SSH_COMMAND).toContain("IdentityFile=/dev/null");
+    expect(e.GIT_ASKPASS).toBe("");
+  });
+});
+
+describe("withGithubFloor", () => {
+  it("puts back every floor key an edit removed or changed, and drops one the run never had", () => {
+    const full = { PATH: "/p", ...runIsolationEnv("/run-gh") };
+    const edited: NodeJS.ProcessEnv = { ...full, GH_TOKEN: "x", GITHUB_TOKEN: "person" };
+    for (const k of ["GH_CONFIG_DIR", "GIT_CONFIG_COUNT", "GIT_SSH_COMMAND", "GIT_ASKPASS"]) delete edited[k];
+    const out = withGithubFloor(edited, full);
+    for (const k of RUN_GITHUB_FLOOR_KEYS) expect(out[k], k).toBe(full[k]);
+    expect(out.GITHUB_TOKEN).toBeUndefined();
+    expect(out.PATH).toBe("/p");
+  });
+});
+
+describe("netrcNamesGithub", () => {
+  it("finds a github.com machine entry, and only that", () => {
+    expect(netrcNamesGithub("machine github.com login me password x")).toBe(true);
+    expect(netrcNamesGithub("default\nmachine api.github.com\n  login me")).toBe(true);
+    expect(netrcNamesGithub("machine gitlab.com login me")).toBe(false);
+    expect(netrcNamesGithub("machine notgithub.com.example login me")).toBe(false);
   });
 });

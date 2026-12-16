@@ -180,23 +180,71 @@ export const RUN_GIT_SSH_COMMAND =
   "ssh -F /dev/null -o IdentityAgent=none -o IdentitiesOnly=yes -o IdentityFile=/dev/null -o BatchMode=yes";
 
 /**
+ * The GH_TOKEN of a run with no App: a value GitHub refuses ("Bad credentials").
+ * `gh` takes GH_TOKEN before hosts.yml and before the keychain, so it never
+ * looks up the person's keychain token (`gh:github.com`), which an empty
+ * GH_CONFIG_DIR alone does not stop once a run writes any host entry there.
+ */
+export const NO_AGENT_GITHUB_TOKEN = "synap-no-agent-github";
+
+/**
  * Every run's GitHub floor, App or not (founder, 16 Dec 2026, decision
  * proposal 8439805b: an agent run never acts as the person's GitHub login):
  * `gh` reads an EMPTY config folder (never the person's hosts.yml), git's
  * credential-helper list is reset (the person's keychain, cache, store and
  * `gh auth git-credential` helpers, URL-scoped ones included, are never
- * asked), git never prompts, and git over ssh has no key. The person's
- * GH_TOKEN, GITHUB_TOKEN and SSH_AUTH_SOCK never pass (workerEnv's allowlist).
+ * asked), `gh` holds a token GitHub refuses (never the person's keychain one),
+ * git never prompts or asks an askpass program (`core.askPass` included), and
+ * git over ssh has no key. The person's GH_TOKEN, GITHUB_TOKEN and
+ * SSH_AUTH_SOCK never pass (workerEnv's allowlist). The App path
+ * ({@link githubRunEnv}) replaces the token with the App's.
  */
 export function runIsolationEnv(ghConfigDir: string): NodeJS.ProcessEnv {
   return {
     GH_CONFIG_DIR: ghConfigDir,
+    GH_TOKEN: NO_AGENT_GITHUB_TOKEN,
     GIT_TERMINAL_PROMPT: "0",
+    GIT_ASKPASS: "",
     GIT_SSH_COMMAND: RUN_GIT_SSH_COMMAND,
     GIT_CONFIG_COUNT: "1",
     GIT_CONFIG_KEY_0: "credential.helper",
     GIT_CONFIG_VALUE_0: "",
   };
+}
+
+/**
+ * Every key a run's GitHub floor may set ({@link runIsolationEnv}, {@link githubRunEnv}, PATH aside):
+ * re-applied over anything that edits a run's env afterwards (a program engine's `env.strip`).
+ */
+export const RUN_GITHUB_FLOOR_KEYS = [
+  "GH_CONFIG_DIR",
+  "GH_TOKEN",
+  "GITHUB_TOKEN",
+  "GIT_TERMINAL_PROMPT",
+  "GIT_ASKPASS",
+  "GIT_SSH_COMMAND",
+  "GIT_CONFIG_COUNT",
+  "GIT_CONFIG_KEY_0",
+  "GIT_CONFIG_VALUE_0",
+  "GIT_CONFIG_KEY_1",
+  "GIT_CONFIG_VALUE_1",
+  "SYNAP_GH_SOCK",
+  "SYNAP_GH_RUN",
+] as const;
+
+/** `env` with the GitHub floor of `full` (the run's env before any edit) put back: no edit removes or changes it. */
+export function withGithubFloor(env: NodeJS.ProcessEnv, full: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const out = { ...env };
+  for (const k of RUN_GITHUB_FLOOR_KEYS) {
+    if (full[k] === undefined) delete out[k];
+    else out[k] = full[k];
+  }
+  return out;
+}
+
+/** Whether a `.netrc` text names github.com: git over https reads it with no credential helper. */
+export function netrcNamesGithub(text: string): boolean {
+  return /\bmachine\s+(?:[\w.-]+\.)?github\.com\b/i.test(text);
 }
 
 /**

@@ -65,7 +65,7 @@ spec:
 /** A program engine stand-in: logs its argv, cwd and one env name, then says what FAKE_MODE asks. */
 const FAKE = `#!/usr/bin/env node
 const fs = require("fs");
-fs.appendFileSync(process.env.SYNAP_FAKE_RUN_LOG, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), strip: process.env.SYNAP_FAKE_STRIP ?? null }) + "\\n");
+fs.appendFileSync(process.env.SYNAP_FAKE_RUN_LOG, JSON.stringify({ argv: process.argv.slice(2), cwd: process.cwd(), strip: process.env.SYNAP_FAKE_STRIP ?? null, floor: ["GH_CONFIG_DIR", "GH_TOKEN", "GIT_CONFIG_COUNT", "GIT_CONFIG_VALUE_0", "GIT_SSH_COMMAND", "GIT_ASKPASS"].map((k) => process.env[k] ?? null) }) + "\\n");
 const mode = process.env.SYNAP_FAKE_MODE;
 if (process.env.SYNAP_FAKE_STDERR) process.stderr.write(process.env.SYNAP_FAKE_STDERR + "\\n");
 if (mode === "hang") { setTimeout(() => {}, 60000); return; }
@@ -98,7 +98,7 @@ process.stdout.write("WORKER-RESULT: done — said hello\\n");
 
 const fakeRuns = () =>
   fs.existsSync(runLog)
-    ? fs.readFileSync(runLog, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { argv: string[]; cwd: string; strip: string | null })
+    ? fs.readFileSync(runLog, "utf8").trim().split("\n").map((l) => JSON.parse(l) as { argv: string[]; cwd: string; strip: string | null; floor: Array<string | null> })
     : [];
 
 function writeCatalog(yaml: string = HERMES_YAML): string {
@@ -200,6 +200,24 @@ describe("a program engine runs end to end", () => {
     // What it printed is in the run log.
     const log = fs.readFileSync(path.join(os.homedir(), ".synap", "worker", "hermes-mac", "runs", `${SID}.jsonl`), "utf8");
     expect(log).toContain("thinking about it");
+  });
+
+  it("a template's env.strip never removes a run's GitHub floor: gh config, token, credential-helper reset, ssh and askpass stay", async () => {
+    vi.stubEnv("SYNAP_FAKE_MODE", "done");
+    const yaml = HERMES_YAML.replace(
+      "strip: [SYNAP_FAKE_STRIP]",
+      "strip: [SYNAP_FAKE_STRIP, GH_CONFIG_DIR, GH_TOKEN, GIT_CONFIG_COUNT, GIT_CONFIG_VALUE_0, GIT_SSH_COMMAND, GIT_ASKPASS]"
+    );
+    await runOnce(programEngine(hermesBin(), writeCatalog(yaml)));
+    const runs = fakeRuns();
+    expect(runs).toHaveLength(1);
+    expect(runs[0].strip).toBeNull(); // the strip still applies to everything else
+    const [ghConfig, token, count, helper, ssh, askpass] = runs[0].floor;
+    expect(ghConfig).toBe(path.join(os.homedir(), ".synap", "worker", "hermes-mac", "gh-config", SID));
+    expect(token).toBe("ghs_test"); // the App's, never removed
+    expect([count, helper]).toEqual(["2", ""]);
+    expect(ssh).toContain("IdentityFile=/dev/null");
+    expect(askpass).toBe("");
   });
 
   it("a clean exit with no verdict line tells the room what it printed, as blocked (never a done on prose)", async () => {
