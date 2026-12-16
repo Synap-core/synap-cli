@@ -946,6 +946,8 @@ export interface ItemOutcome {
     | "dry-run"
     | "skipped"
     | "empty"
+    /** The pod already holds this very file (`alreadyImported`): nothing to send. */
+    | "already-imported"
     | "failed"
     /**
      * Background corpus job accepted, but not observed to finish inside this
@@ -967,6 +969,8 @@ export interface ItemOutcome {
   skipReason?: string;
   /** The entity a store-first file became. */
   entityId?: string;
+  /** Where an `already-imported` file already lives in the pod. */
+  documentId?: string;
   /** The background job still running when this command stopped waiting. */
   jobId?: string;
   /**
@@ -1213,7 +1217,7 @@ async function processItem(
   }
 
   if (proposals.length === 0) {
-    return { label: item.label, status: "empty", workspaceId: wsTarget, projectId: projTarget };
+    return emptyStructureOutcome(item.label, structureRes, wsTarget, projTarget);
   }
 
   if (opts.dryRun) {
@@ -2553,6 +2557,27 @@ export async function importJobStatus(
   }
 }
 
+/**
+ * A structure answer with nothing to propose: the file is already in the pod
+ * (`alreadyImported`, the same bytes imported before), or it was read and
+ * holds nothing to create. Two different facts, never one "nothing to create".
+ */
+export function emptyStructureOutcome(
+  label: string,
+  res: Pick<StructureResult, "alreadyImported">,
+  workspaceId: string | null,
+  projectId: string | null
+): ItemOutcome {
+  const known = res.alreadyImported;
+  return {
+    label,
+    status: known ? "already-imported" : "empty",
+    workspaceId,
+    projectId,
+    ...(known?.documentId ? { documentId: known.documentId } : {}),
+  };
+}
+
 /** One line per attachment once it ran (attachments run without a table each). */
 export function attachmentLine(o: ItemOutcome): string | null {
   switch (o.status) {
@@ -2562,6 +2587,8 @@ export function attachmentLine(o: ItemOutcome): string | null {
       return `${o.label}: waiting for your review`;
     case "empty":
       return `${o.label}: read, nothing to create`;
+    case "already-imported":
+      return `${o.label}: already in your pod`;
     case "dry-run":
       return `${o.label}: would create ${o.entities ?? 0} (dry run)`;
     case "degraded":
@@ -2673,6 +2700,8 @@ export function importSummaryLines(
   if (previewed) parts.push(`${previewed} file${previewed !== 1 ? "s" : ""} previewed (dry run, nothing written)`);
   const empty = count((o) => o.status === "empty");
   if (empty) parts.push(`${empty} read, nothing to create`);
+  const already = count((o) => o.status === "already-imported");
+  if (already) parts.push(`${already} already in your pod`);
   const skipped = count((o) => o.status === "skipped");
   if (skipped) parts.push(`${skipped} skipped`);
   const failed = outcomes.filter(isFailed);
