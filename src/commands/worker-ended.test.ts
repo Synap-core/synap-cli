@@ -87,6 +87,8 @@ const mk = (
       apiKey: "k",
       selfAgentId: "self",
       claim: o.claim ?? (async () => ({ kind: "claimed", epoch: 1 })),
+      // Code runs need agent GitHub access (never the person's login): a fake App.
+      githubToken: { get: async () => "ghs_test" },
       say: () => {},
       computerName: "Studio Mac",
       ...(o.fetchImpl ? { fetchImpl: o.fetchImpl } : {}),

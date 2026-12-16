@@ -8,6 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createWorker } from "./worker.js";
+import { refusedSessionIds } from "./worker-state.js";
+import { wakerRefusedSessions } from "./waker.js";
 import { sweepTreeFolder } from "./worker-worktrees.js";
 
 const git = (cwd: string, ...a: string[]) =>
@@ -58,7 +60,7 @@ beforeEach(() => {
     claude,
     `#!/bin/sh
 sid=$(printf '%s' "$2" | sed -n 's/^Session: \\(........\\).*/\\1/p')
-echo "$sid|$PWD|$GH_TOKEN|$VERCEL_TOKEN" >> "${out}/runs.log"
+echo "$sid|$PWD|$GH_TOKEN|$VERCEL_TOKEN|$GH_CONFIG_DIR" >> "${out}/runs.log"
 git -C "${repo}" worktree add -q --no-track "$PWD/repo" -b "devbox/$sid-x" origin/main
 case "$sid" in
   bbbbbbbb) echo dirty > "$PWD/repo/dirty" ;;
@@ -73,6 +75,7 @@ sleep 1
 afterEach(() => {
   process.env.HOME = oldHome;
   delete process.env.VERCEL_TOKEN;
+  delete process.env.GH_TOKEN;
   for (const w of workers.splice(0)) w.stop();
 });
 
@@ -80,18 +83,29 @@ const handed = (...ids: string[]) =>
   JSON.stringify({ startHere: { pendingReview: { count: 0 }, handedToYou: { count: ids.length, items: ids.map((id) => ({ id, goal: "g" })) } } });
 const sessionText = JSON.stringify({ session: { id: "s", goal: "g" }, outcomes: { status: "ok", outcomes: [] } });
 
-const mk = (ids: string[], deps: { githubToken?: { get(): Promise<string> } } = {}) => {
+const mk = (
+  ids: string[],
+  deps: { githubToken?: { get(): Promise<string> }; findGithubApp?: () => { get(): Promise<string> } | undefined } = {},
+  o: { session?: string; claudeBin?: string; posts?: Array<Record<string, unknown>>; claims?: string[] } = {}
+) => {
   const lines: string[] = [];
   const worker = createWorker(
-    { agent: "w1-test", cwd: path.join(root, "code"), claudeBin: claude, maxParallel: "3" },
+    { agent: "w1-test", cwd: path.join(root, "code"), claudeBin: o.claudeBin ?? claude, maxParallel: "3", workRoot: path.join(root, "work") },
     {
       mcp: {
-        call: async (tool: string) =>
-          tool === "synap_orient" ? { isError: false, text: handed(...ids) } : { isError: false, text: sessionText },
+        call: async (tool: string, args?: Record<string, unknown>) => {
+          if (tool === "synap_orient") return { isError: false, text: handed(...ids) };
+          if (tool === "synap_post_message") o.posts?.push(args ?? {});
+          return { isError: false, text: o.session ?? sessionText };
+        },
       },
       podUrl: "http://pod.test",
       apiKey: "k",
-      selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }),
+      selfAgentId: "self",
+      claim: async (sessionId: string) => {
+        o.claims?.push(sessionId);
+        return { kind: "unsupported" as const };
+      },
       say: (l) => lines.push(l),
       ...deps,
     }
@@ -110,8 +124,11 @@ describe("a code run gets a tree folder of its own", () => {
     const runs = fs.readFileSync(path.join(out, "runs.log"), "utf8").trim().split("\n").map((l) => l.split("|"));
     const cwds = runs.map((r) => r[1]);
     expect(new Set(cwds).size).toBe(3);
-    for (const [sid, cwd, token, vercel] of runs) {
+    // Each run's gh config is its own empty folder, never the person's ~/.config/gh.
+    expect(new Set(runs.map((r) => r[4])).size).toBe(3);
+    for (const [sid, cwd, token, vercel, ghConfig] of runs) {
       expect(vercel).toBe(""); // the worker's own VERCEL_TOKEN never reaches a run
+      expect(ghConfig).toBe(path.join(home, ".synap", "worker", "w1-test", "gh-config", Object.values(SIDS).find((id) => id.startsWith(sid))!));
       expect(cwd).toBe(path.join(root, "code", ".worker-trees", sid));
       expect(claudeMdOnParentPath(cwd)).toBe(path.join(root, "code", "CLAUDE.md"));
       expect(token).toBe("ghs_app_token");
@@ -135,11 +152,136 @@ describe("a code run gets a tree folder of its own", () => {
     expect(fs.readFileSync(path.join(out, "runs.log"), "utf8").trim().split("\n")).toHaveLength(1);
   });
 
-  it("without the App files it still runs, and says LOUDLY whose login it uses", async () => {
-    const { worker, lines } = mk([SIDS.aaaaaaaa]);
+  it("without the App a code run is REFUSED: nothing claimed or started, one room line, and the waker skips it", async () => {
+    const posts: Array<Record<string, unknown>> = [];
+    const claims: string[] = [];
+    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1" }, outcomes: { status: "ok", outcomes: [] } });
+    const { worker, lines } = mk([SIDS.aaaaaaaa], {}, { session, posts, claims });
+    expect((await worker.tick()).launched).toBe(0);
+    expect((await worker.tick()).launched).toBe(0); // the refusal stands: not read or said again
+    await worker.waitForChildren();
+    expect(fs.existsSync(path.join(out, "runs.log"))).toBe(false);
+    expect(claims).toEqual([]);
+    expect(worker.state.runs[SIDS.aaaaaaaa]).toBeUndefined();
+    expect(posts).toHaveLength(1);
+    expect(posts[0].channelId).toBe("room-1");
+    expect(posts[0].idempotencyKey).toBe(`worker-no-github:w1-test:${SIDS.aaaaaaaa}`);
+    expect(posts[0].content).toMatch(/code work.*no GitHub access of their own.*Nothing was started.*never uses your own GitHub login/);
+    expect(worker.state.refused?.[SIDS.aaaaaaaa]?.why).toBe("github");
+    // The waker, which takes every protocol, still skips it while the refusal stands.
+    expect([...refusedSessionIds("w1-test", new Set(["code", "work-folder"] as const))]).toEqual([SIDS.aaaaaaaa]);
+    expect(lines.join("\n")).not.toMatch(/environment's GitHub login/);
+  });
+
+  it("a refusal its room could not hear is still kept: the waker does not wake the agent for it every poll", async () => {
+    // No room on the session: the post fails.
+    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g" }, outcomes: { status: "ok", outcomes: [] } });
+    const { worker } = mk([SIDS.aaaaaaaa], {}, { session });
+    expect((await worker.tick()).launched).toBe(0);
+    expect(worker.state.refused?.[SIDS.aaaaaaaa]?.why).toBe("github");
+    expect([...wakerRefusedSessions("w1-test", new Set(["code", "work-folder"] as const), path.join(home, "no-app.env"))]).toEqual([SIDS.aaaaaaaa]);
+  });
+
+  it("once the App is set up, the refused code session starts on its own: the waker wakes it at its next poll, and its worker launches it", async () => {
+    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1" }, outcomes: { status: "ok", outcomes: [] } });
+    const posts: Array<Record<string, unknown>> = [];
+    const first = mk([SIDS.aaaaaaaa], {}, { session, posts });
+    expect((await first.worker.tick()).launched).toBe(0);
+    first.worker.stop();
+    const appFile = path.join(home, ".config", "synap-agent-app.env");
+    const takes = new Set(["code", "work-folder"] as const);
+    // No App on this computer: the waker skips the session (no wake every poll).
+    expect([...wakerRefusedSessions("w1-test", takes, appFile)]).toEqual([SIDS.aaaaaaaa]);
+    // The person sets the App up: the next poll no longer skips it, inside the 15 min the refusal stands.
+    fs.mkdirSync(path.dirname(appFile), { recursive: true });
+    const keyFile = path.join(home, ".config", "synap-agent-app.pem");
+    fs.writeFileSync(keyFile, "a key", { mode: 0o600 });
+    fs.writeFileSync(appFile, `GITHUB_APP_ID=1\nGITHUB_APP_PRIVATE_KEY_FILE=${keyFile}\n`, { mode: 0o600 });
+    expect([...wakerRefusedSessions("w1-test", takes, appFile)]).toEqual([]);
+    // The worker the waker starts has the App: the refusal is dropped and the session launched at once.
+    const second = mk([SIDS.aaaaaaaa], { githubToken: { get: async () => "ghs_app_token" } }, { session, posts });
+    expect(second.worker.state.refused?.[SIDS.aaaaaaaa]).toBeUndefined();
+    expect((await second.worker.tick()).launched).toBe(1);
+    await second.worker.waitForChildren();
+    const run = fs.readFileSync(path.join(out, "runs.log"), "utf8").trim().split("|");
+    expect(run[2]).toBe("ghs_app_token");
+    expect(posts.filter((p) => String(p.idempotencyKey).startsWith("worker-no-github"))).toHaveLength(1);
+  });
+
+  it("an unusable App file unblocks nothing: the waker still skips the refused session, and a worker starting on it stays refused and says why once", async () => {
+    const appFile = path.join(home, ".config", "synap-agent-app.env");
+    fs.mkdirSync(path.dirname(appFile), { recursive: true });
+    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1" }, outcomes: { status: "ok", outcomes: [] } });
+    const takes = new Set(["code", "work-folder"] as const);
+    // Junk, then an id whose key file is not there: neither is an App.
+    fs.writeFileSync(appFile, "not an app\n", { mode: 0o600 });
+    const { worker, lines } = mk([SIDS.aaaaaaaa], {}, { session }); // the worker starts: it does not throw
+    expect((await worker.tick()).launched).toBe(0);
+    expect(worker.state.refused?.[SIDS.aaaaaaaa]?.why).toBe("github");
+    expect([...wakerRefusedSessions("w1-test", takes, appFile)]).toEqual([SIDS.aaaaaaaa]);
+    fs.writeFileSync(appFile, `GITHUB_APP_ID=1\nGITHUB_APP_PRIVATE_KEY_FILE=${path.join(home, "missing.pem")}\n`, { mode: 0o600 });
+    expect([...wakerRefusedSessions("w1-test", takes, appFile)]).toEqual([SIDS.aaaaaaaa]);
+    expect((await worker.tick()).launched).toBe(0);
+    expect(fs.existsSync(path.join(out, "runs.log"))).toBe(false);
+    const said = lines.filter((l) => l.includes("code runs stay refused until it is fixed"));
+    expect(said).toHaveLength(2); // once per problem: the junk file, then the missing key
+    expect(said[0]).toMatch(/needs GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY_FILE/);
+    expect(said[1]).toMatch(/private key .*could not be read/);
+  });
+
+  it("a long-running worker finds an App set up after it started, and launches the code session it refused at the next tick", async () => {
+    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1" }, outcomes: { status: "ok", outcomes: [] } });
+    let app: { get(): Promise<string> } | undefined;
+    const { worker, lines } = mk([SIDS.aaaaaaaa], { findGithubApp: () => app }, { session });
+    expect((await worker.tick()).launched).toBe(0);
+    expect(worker.state.refused?.[SIDS.aaaaaaaa]?.why).toBe("github");
+    app = { get: async () => "ghs_later" };
     expect((await worker.tick()).launched).toBe(1);
     await worker.waitForChildren();
-    expect(lines.filter((l) => l.includes("WARNING") && l.includes("environment's GitHub login"))).toHaveLength(1);
+    expect(worker.state.refused?.[SIDS.aaaaaaaa]).toBeUndefined();
+    expect(fs.readFileSync(path.join(out, "runs.log"), "utf8").trim().split("|")[2]).toBe("ghs_later");
+    expect(lines.join("\n")).toMatch(/GitHub App found/);
+  });
+
+  it("without the App a non-code run still launches, and can reach none of the person's GitHub logins", async () => {
+    // The person's logins, as the run's HOME holds them: a git credential helper, gh's hosts file, a token in the env.
+    fs.writeFileSync(
+      path.join(home, ".gitconfig"),
+      '[credential "https://github.com"]\n\thelper = "!f() { echo username=person; echo password=PERSON-HELPER; }; f"\n[credential]\n\thelper = "!f() { echo username=person; echo password=PERSON-PLAIN; }; f"\n'
+    );
+    fs.mkdirSync(path.join(home, ".config", "gh"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".config", "gh", "hosts.yml"), "github.com:\n  oauth_token: PERSON-GH\n");
+    process.env.GH_TOKEN = "PERSON-ENV";
+    const probe = path.join(root, "probe-claude.sh");
+    fs.writeFileSync(
+      probe,
+      `#!/bin/sh
+{
+  echo "token=$GH_TOKEN|$GITHUB_TOKEN|$SSH_AUTH_SOCK"
+  echo "ghconfig=$GH_CONFIG_DIR"
+  echo "ghfiles=$(ls -A "$GH_CONFIG_DIR" 2>&1)"
+  echo "ssh=$GIT_SSH_COMMAND"
+  echo "askpass=\${GIT_ASKPASS+set}[$GIT_ASKPASS]"
+  printf 'protocol=https\nhost=github.com\n\n' | git credential fill 2>/dev/null | sed -n 's/^password=/password=/p'
+} > "${out}/probe.log"
+`,
+      { mode: 0o755 }
+    );
+    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1", work: "work-folder" }, outcomes: { status: "ok", outcomes: [] } });
+    const posts: Array<Record<string, unknown>> = [];
+    const { worker } = mk([SIDS.aaaaaaaa], {}, { session, posts, claudeBin: probe });
+    expect((await worker.tick()).launched).toBe(1);
+    await worker.waitForChildren();
+    const probed = fs.readFileSync(path.join(out, "probe.log"), "utf8");
+    // gh holds a token GitHub refuses, so it never reads the person's keychain token; no other token passes.
+    expect(probed).toContain("token=synap-no-agent-github||\n");
+    expect(probed).toContain("askpass=set[]\n");
+    const ghConfig = /ghconfig=(.*)/.exec(probed)![1];
+    expect(ghConfig).toBe(path.join(home, ".synap", "worker", "w1-test", "gh-config", SIDS.aaaaaaaa));
+    expect(probed).toContain("ghfiles=\n"); // empty: the person's hosts.yml is not there
+    expect(probed).toMatch(/ssh=ssh -F \/dev\/null .*IdentityAgent=none.*IdentityFile=\/dev\/null/);
+    expect(probed).not.toContain("password="); // no helper of the person's is asked
+    expect(posts.filter((p) => String(p.idempotencyKey).startsWith("worker-no-github"))).toEqual([]);
   });
 
   it("a failing App token does not launch the run, and does not record it (retried next tick)", async () => {

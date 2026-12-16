@@ -77,6 +77,9 @@ import {
   githubRunEnv,
   type GithubRunEnv,
   loadGithubAppConfig,
+  netrcNamesGithub,
+  runIsolationEnv,
+  withGithubFloor,
   type InstallationTokenSource,
 } from "./worker-github-app.js";
 import { findOnPath, startTokenBroker, writeGithubHelpers, type TokenBroker } from "./worker-github-broker.js";
@@ -698,13 +701,17 @@ export const RUN_ENV_ALLOWLIST: RegExp[] = [
  * The launched environment, built from an ALLOWLIST: a secret in the worker's
  * own environment (its env file holds deploy tokens) never reaches a run's
  * Bash. The subscription, never a stray API key. With an account picked, its
- * token REPLACES any token the worker inherited. GitHub: only the App's.
+ * token REPLACES any token the worker inherited. GitHub: only the App's, and
+ * a RUN (`ghConfigDir` or `github` given) never reaches the person's GitHub
+ * login (`runIsolationEnv`): with no App it has no GitHub at all. The worker's
+ * own calls to `claude` (stop, list) pass neither.
  */
 export function workerEnv(
   base: NodeJS.ProcessEnv,
   claudeConfigDir?: string,
   oauthToken?: string,
-  github?: GithubRunEnv
+  github?: GithubRunEnv,
+  ghConfigDir?: string
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(base)) {
@@ -717,6 +724,7 @@ export function workerEnv(
     delete env.CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR;
   }
   if (github) Object.assign(env, githubRunEnv(github, env.PATH));
+  else if (ghConfigDir) Object.assign(env, runIsolationEnv(ghConfigDir));
   return env;
 }
 
@@ -852,6 +860,22 @@ export function sessionProtocol(getSessionText: string, onSource?: (source: "dec
 export function refusedProtocolLine(protocol: WorkerProtocol, takes: ReadonlySet<WorkerProtocol>): string {
   const kind = protocol === "code" ? "code work (a session with no playbook, or a repo, branch or pull request to make)" : "a playbook run over pod data";
   return `This computer's worker does not take ${kind}: it takes ${[...takes].join(" and ")} runs only. Nothing was launched. Hand this session to an agent on a computer that runs ${protocol === "code" ? "code (the devbox)" : "playbook runs"}.`;
+}
+
+/**
+ * A code run needs GitHub, and an agent run never uses the person's own login
+ * (founder, 16 Dec 2026, decision proposal 8439805b): with no GitHub access of
+ * the agents' own (the Synap Agent App), a code run is refused. A design run
+ * (protocol `code`, no repository work) and a work-folder run still run, with
+ * no GitHub at all.
+ */
+export function needsAgentGithub(protocol: WorkerProtocol, design: boolean): boolean {
+  return protocol === "code" && !design;
+}
+
+/** The one room line a code session gets when this computer's agents have no GitHub access of their own. */
+export function noAgentGithubLine(computer: string): string {
+  return `This session is code work, and agents on ${computer} have no GitHub access of their own yet. Nothing was started: an agent never uses your own GitHub login. Once GitHub access for agents is set up on ${computer}, the session starts on its own.`;
 }
 
 /** A work-folder run's folder: `<root>/<sessionId>`. */
@@ -1117,6 +1141,11 @@ export interface WorkerDeps {
   say?: (line: string) => void;
   /** The App's installation token (tests stub it); default: from the GitHub App file, when there is one. */
   githubToken?: InstallationTokenSource;
+  /**
+   * How the worker finds the App when it has none yet (tests stub it); default: the GitHub App file. Asked at
+   * start and, while there is none, at every tick: a code session refused for want of it starts once it is set up.
+   */
+  findGithubApp?: () => InstallationTokenSource | undefined;
   /** `git` for the worktree sweep (tests stub it). */
   git?: GitFn;
   /**
@@ -1194,14 +1223,39 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   }
 
   const githubAppFile = opts.githubApp ?? defaultGithubAppFile();
-  const githubToken: InstallationTokenSource | undefined =
-    deps.githubToken ??
+  const findGithubApp =
+    deps.findGithubApp ??
     (() => {
       const cfg = loadGithubAppConfig(githubAppFile);
-      return cfg ? createInstallationTokenSource(cfg, { fetchImpl: deps.fetchImpl, now }) : undefined;
-    })();
-  if (githubToken && !deps.githubToken) {
-    for (const f of githubAppFilesTooOpen(githubAppFile)) log(`warning: ${f} is readable by other users — chmod 600 it`);
+      if (!cfg) return undefined;
+      for (const f of githubAppFilesTooOpen(githubAppFile)) log(`warning: ${f} is readable by other users — chmod 600 it`);
+      return createInstallationTokenSource(cfg, { fetchImpl: deps.fetchImpl, now });
+    });
+  // A ~/.netrc naming github.com is read by git over https with no helper: said, not changed (it is the person's file).
+  try {
+    if (netrcNamesGithub(fs.readFileSync(path.join(os.homedir(), ".netrc"), "utf8"))) {
+      log(`warning: ~/.netrc names github.com: git over https in a run can sign in with it. Remove that entry to keep runs off your GitHub login`);
+    }
+  } catch {
+    /* no ~/.netrc (or unreadable): nothing to say */
+  }
+  /** The App, once there is one (`lookForGithubApp`): never replaced by the person's login. */
+  /** What was last said about an App file that is there but unusable (said once per problem). */
+  let githubAppProblem: string | undefined;
+  const sayGithubAppProblem = (err: unknown) => {
+    const msg = (err as Error).message;
+    if (msg === githubAppProblem) return;
+    githubAppProblem = msg;
+    log(`${msg}; code runs stay refused until it is fixed (never run on the person's login)`);
+  };
+  let githubToken: InstallationTokenSource | undefined = deps.githubToken;
+  if (!githubToken) {
+    try {
+      githubToken = findGithubApp();
+    } catch (err) {
+      // An unusable App file: refused, said once; the worker still serves non-code runs.
+      sayGithubAppProblem(err);
+    }
   }
 
   const state = loadState(agent);
@@ -1250,8 +1304,11 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     // Its runner never heard it end and its room never heard why: both are owed (the first tick settles them).
     r.unsettled = pendingSettle(r, undefined, false);
   }
-  // A session refused under other --protocols is read again by a worker that takes it.
-  for (const [id, r] of Object.entries(state.refused ?? {})) if (takes.has(r.protocol)) delete state.refused![id];
+  // A session refused under other --protocols is read again by a worker that takes it; one refused for
+  // want of agent GitHub access, by a worker that has it.
+  for (const [id, r] of Object.entries(state.refused ?? {})) {
+    if (r.why === "github" ? !!githubToken : takes.has(r.protocol)) delete state.refused![id];
+  }
   saveState(agent, state);
   const save = () => saveState(agent, state);
 
@@ -1261,15 +1318,27 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   const treesRoot = path.join(cwd, ".worker-trees");
   // The runs' GitHub helpers and the broker they ask for tokens (a token lasts 1 h; a run can last longer).
   let broker: TokenBroker | undefined;
-  let githubRun: Omit<GithubRunEnv, "token" | "pass"> | undefined;
-  if (githubToken) {
+  let githubRun: Omit<GithubRunEnv, "token" | "pass" | "ghConfigDir"> | undefined;
+  const startGithub = (source: InstallationTokenSource) => {
     const binDir = path.join(stateDir(agent), "bin");
-    const ghConfigDir = path.join(stateDir(agent), "gh-config");
-    fs.mkdirSync(ghConfigDir, { recursive: true, mode: 0o700 });
     const { gitHelper } = writeGithubHelpers(binDir, { realGh: findOnPath("gh", process.env.PATH, binDir) });
-    broker = startTokenBroker(githubToken);
-    githubRun = { sock: broker.sock, binDir, gitHelper, ghConfigDir };
-  }
+    broker = startTokenBroker(source);
+    githubRun = { sock: broker.sock, binDir, gitHelper };
+  };
+  if (githubToken) startGithub(githubToken);
+  /**
+   * Each run's `gh` config folder, EMPTY at every launch: `gh` never reads the
+   * person's hosts.yml, and nothing one run wrote there (a `gh auth login`)
+   * reaches the next.
+   */
+  const freshGhConfigDir = (sessionId: string): string => {
+    const dir = path.join(stateDir(agent), "gh-config", sessionId);
+    if (!opts.dryRun) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    }
+    return dir;
+  };
   const appendRunLog = (sessionId: string, line: Record<string, unknown>) => {
     fs.mkdirSync(runsDir, { recursive: true, mode: 0o700 });
     fs.appendFileSync(path.join(runsDir, `${sessionId}.jsonl`), `${JSON.stringify({ ...line, at: iso() })}\n`, { mode: 0o600 });
@@ -1296,7 +1365,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     : accountsFile
     ? `accounts ${accountsFile.accounts.map((a) => `${a.id}${a.design ? " (design)" : ""}`).join(", ")} · reserve ${accountsFile.reserve}, runs stopped after ${runTimeoutLabel}`
     : `the environment's Claude login, runs stopped after ${runTimeoutLabel}`;
-  log(`agent ${agent} → ${deps.podUrl} · MCP server "${mcpServer}" · cwd ${cwd} · work folders ${workRoot} · max ${maxParallel} parallel${takesAll ? "" : ` · takes ${[...takes].join(", ")} runs only`} · ${who} · GitHub as ${githubToken ? "the Synap Agent App" : "THE ENVIRONMENT'S LOGIN"}`);
+  log(`agent ${agent} → ${deps.podUrl} · MCP server "${mcpServer}" · cwd ${cwd} · work folders ${workRoot} · max ${maxParallel} parallel${takesAll ? "" : ` · takes ${[...takes].join(", ")} runs only`} · ${who} · GitHub as ${githubToken ? "the Synap Agent App" : `nobody: no ${githubAppFile}, so code runs are refused (never the person's login)`}`);
 
   // ── accounts ──
   const saidOnce = new Set<string>();
@@ -1564,7 +1633,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     const out = fs.createWriteStream(path.join(runsDir, `${item.id}.jsonl`), { flags: "a", mode: 0o600 });
     const child = spawn(engine.programPath, args, {
       cwd: runCwd,
-      env: stripWakeEnv(baseEnv, engine.wake.envStrip),
+      // The template's env.strip edits the run's env, never its GitHub floor (re-applied last).
+      env: withGithubFloor(stripWakeEnv(baseEnv, engine.wake.envStrip), baseEnv),
       // stdin closed: a program that reads "additional input from stdin" (codex exec) gets EOF, never a wait.
       stdio: ["ignore", "pipe", "pipe"],
       detached: OWN_GROUP,
@@ -1642,20 +1712,22 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     protocol: WorkerProtocol,
     account: AccountSpec | undefined
   ): Promise<boolean> => {
-    // Who `gh` and `git push` act as in this run: the App, or (loudly) the login the worker runs under.
+    // Who `gh` and `git push` act as in this run: the App, or nobody. Never the person's login: a code
+    // run with no App is refused before it is claimed (resumes and hand-backs included).
+    if (!githubToken && needsAgentGithub(protocol, design)) {
+      await refuse(item.id, protocol, undefined, "github");
+      return false;
+    }
     let ghToken: string | undefined;
-    if (githubToken) {
+    const app = githubToken;
+    if (app) {
       try {
-        ghToken = await githubToken.get();
+        ghToken = await app.get();
         await broker?.ready;
       } catch (err) {
         log(`session ${item.id}: no GitHub App token (${(err as Error).message}) — not launching; retrying next tick`);
         return false;
       }
-    } else {
-      log(
-        `WARNING: session ${item.id} runs with the environment's GitHub login, not an App: ${githubAppFile} is missing. If that login is an org admin, this run can merge past the ruleset.`
-      );
     }
     const resumeId = how.kind === "fresh" ? undefined : how.claudeSessionId;
     // A work-folder run works in its own folder; a resume reuses the folder it
@@ -1740,11 +1812,13 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     // A dry run starts nothing: it gets no pass.
     const pass = !opts.dryRun && ghToken && githubRun ? broker?.admit() : undefined;
     if (pass) passes.set(item.id, pass);
+    const ghConfigDir = freshGhConfigDir(item.id);
     const env = workerEnv(
       process.env,
       opts.claudeConfigDir,
       account?.token,
-      ghToken && githubRun ? { ...githubRun, token: ghToken, pass } : undefined
+      ghToken && githubRun ? { ...githubRun, ghConfigDir, token: ghToken, pass } : undefined,
+      ghConfigDir
     );
 
     if (engine.kind === "program") {
@@ -2065,20 +2139,51 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
    * again by the next process. Once it expires the session is read again and,
    * still not this worker's, refused again (the room post is deduped by its key).
    */
-  const refusedNow = new Map<string, string>();
+  const refusedNow = new Map<string, { at: string; why?: "github" }>();
   const isRefused = (sessionId: string) =>
-    refusalStands(state.refused?.[sessionId], now()) ||
-    (refusedNow.has(sessionId) && refusalStands({ at: refusedNow.get(sessionId)! }, now()));
-  const refuse = async (sessionId: string, protocol: WorkerProtocol, channelId: string | null | undefined) => {
+    refusalStands(state.refused?.[sessionId], now()) || refusalStands(refusedNow.get(sessionId), now());
+  const refuse = async (sessionId: string, protocol: WorkerProtocol, channelId: string | null | undefined, why: "protocol" | "github" = "protocol") => {
     if (isRefused(sessionId)) return;
-    refusedNow.set(sessionId, iso());
-    log(`session ${sessionId}: a ${protocol} session — this worker takes ${[...takes].join(", ")} runs only (--protocols); not launched`);
+    refusedNow.set(sessionId, { at: iso(), ...(why === "github" ? { why } : {}) });
     const keep = () => {
-      (state.refused ??= {})[sessionId] = { protocol, at: iso() };
+      (state.refused ??= {})[sessionId] = { protocol, at: iso(), ...(why === "github" ? { why } : {}) };
       save();
     };
+    if (why === "github") {
+      // Kept whether or not its room heard it (no room, a failed post): the waker must not wake the agent every
+      // poll for it. A failed post is said again when the refusal expires (deduped by its key).
+      keep();
+      log(`session ${sessionId}: code work, and no GitHub App for agents (${githubAppFile}); not launched: a run never uses the person's GitHub login`);
+      const line = noAgentGithubLine(deps.computerName ?? "this computer");
+      await postRoomLine(sessionId, line, `worker-no-github:${agent}:${sessionId}`, channelId ?? undefined);
+      return;
+    }
+    log(`session ${sessionId}: a ${protocol} session — this worker takes ${[...takes].join(", ")} runs only (--protocols); not launched`);
     if (!channelId) return keep();
     if (await postRoomLine(sessionId, refusedProtocolLine(protocol, takes), `worker-refused:${agent}:${sessionId}`, channelId)) keep();
+  };
+  /**
+   * A worker that started with no App looks for one again at every tick (a long-running worker outlives
+   * the person setting it up). Once found, the code sessions refused for want of it no longer stand: this
+   * same tick reads and launches them. A file that is there but unusable is said once, and still no run
+   * falls back to the person's login.
+   */
+  const lookForGithubApp = () => {
+    if (githubToken) return;
+    let found: InstallationTokenSource | undefined;
+    try {
+      found = findGithubApp();
+    } catch (err) {
+      sayGithubAppProblem(err);
+      return;
+    }
+    if (!found) return;
+    githubToken = found;
+    startGithub(found);
+    log(`GitHub App found (${githubAppFile}): code runs start now, as the Synap Agent App`);
+    for (const [id, r] of refusedNow) if (r.why === "github") refusedNow.delete(id);
+    for (const [id, r] of Object.entries(state.refused ?? {})) if (r.why === "github") delete state.refused![id];
+    save();
   };
   /**
    * A handed session whose run here ended for good (`endedHere`) and that this look found nothing new for:
@@ -2203,6 +2308,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
 
   const tick = async () => {
     measuredThisTick = false;
+    lookForGithubApp();
     // The stamp rides on this poll only: it is what tells the pod a process serves this agent.
     const { text: res, headers } = await readHandedOrient();
     // Runs another run replaced: stopped before anything else.
@@ -2239,8 +2345,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       const design = rec.mode === "bg";
       const account = await pick(design);
       if (account === null) continue;
-      await launch(item, { kind: "limitResume", claudeSessionId: rec.claudeSessionId }, design, rec.protocol ?? "code", account);
-      launched++;
+      if (await launch(item, { kind: "limitResume", claudeSessionId: rec.claudeSessionId }, design, rec.protocol ?? "code", account)) launched++;
     }
 
     // 2. Sessions never launched (or due a relaunch).
@@ -2251,6 +2356,10 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       if (shape === undefined) continue;
       if (!takes.has(shape.protocol)) {
         await refuse(item.id, shape.protocol, shape.channelId);
+        continue;
+      }
+      if (!githubToken && needsAgentGithub(shape.protocol, shape.design)) {
+        await refuse(item.id, shape.protocol, shape.channelId, "github");
         continue;
       }
       // An expired refusal whose session is now this worker's: it no longer stands.
@@ -2325,6 +2434,10 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         await refuse(item.id, shape.protocol, shape.channelId);
         continue;
       }
+      if (!githubToken && needsAgentGithub(shape.protocol, shape.design)) {
+        await refuse(item.id, shape.protocol, shape.channelId, "github");
+        continue;
+      }
       const stamp = (useUp: boolean) => {
         const r = state.runs[item.id]!;
         if (useUp) r.signalSince = item.handedAt;
@@ -2367,6 +2480,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       }
       // A replaced run is never resumed: its session is another run's now.
       if (!rec || rec.status === "running" || rec.status === "limited" || rec.status === "superseded" || !rec.finishedAt) continue;
+      // Refused here (no agent GitHub access for code work): its room is not read again while that stands.
+      if (isRefused(item.id)) continue;
       // No conversation to resume (a program engine's run, one that failed before Claude started): nothing new can start it.
       if (!rec.claudeSessionId) {
         await noteEnded(item, rec, "no-conversation");
