@@ -1002,6 +1002,13 @@ describe("the verdict, read for the session", () => {
     // The prompt's template echoed back names no status: no verdict.
     expect(parseVerdict("done | blocked | failed — <one sentence>")).toBeUndefined();
     expect(parseVerdict("done|blocked|failed")).toBeUndefined();
+    expect(parseVerdict("done | blocked")).toBeUndefined();
+    // A bar after the status is a separator (Codex writes it so, finding cfc61337): the verdict stands.
+    expect(parseVerdict("blocked | un environnement inscriptible est nécessaire")).toEqual({
+      status: "blocked",
+      sentence: "un environnement inscriptible est nécessaire",
+    });
+    expect(parseVerdict("done|PR #9 is open")).toEqual({ status: "done", sentence: "PR #9 is open" });
     expect(parseVerdict("maybe — later")).toBeUndefined();
     expect(parseVerdict(undefined)).toBeUndefined();
   });

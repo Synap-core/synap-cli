@@ -93,6 +93,34 @@ export const SESSION_HEADER = "X-Synap-Session";
  */
 export const RUN_EXIT_HEADER = "X-Synap-Run-Exit";
 export const RUN_VERDICT_HEADER = "X-Synap-Run-Verdict";
+/**
+ * Why, with the verdict: its one-line sentence (`blocked — <why>`), percent-encoded
+ * UTF-8 (`encodeRunReason`: a header value must be a ByteString, and a run's reason
+ * is often not ASCII). The pod stores it beside the verdict; an older pod ignores it.
+ */
+export const RUN_REASON_HEADER = "X-Synap-Run-Reason";
+
+/** The longest reason sent, in characters, and the longest encoded value (the pod drops a longer header). */
+export const RUN_REASON_MAX = 300;
+const RUN_REASON_ENCODED_MAX = 2048;
+
+/**
+ * A run's reason as `X-Synap-Run-Reason` carries it: one line (control characters
+ * and runs of whitespace made one space), at most `RUN_REASON_MAX` characters, then
+ * percent-encoded, cut by whole characters until the encoded value fits. `undefined`
+ * for an empty reason.
+ */
+export function encodeRunReason(reason: string | undefined): string | undefined {
+  // eslint-disable-next-line no-control-regex
+  const line = (reason ?? "").replace(/[\x00-\x1F\x7F]+/g, " ").replace(/\s+/g, " ").trim();
+  const chars = Array.from(line).slice(0, RUN_REASON_MAX);
+  let encoded = encodeURIComponent(chars.join(""));
+  while (encoded.length > RUN_REASON_ENCODED_MAX && chars.length) {
+    chars.pop();
+    encoded = encodeURIComponent(chars.join(""));
+  }
+  return encoded || undefined;
+}
 
 /**
  * A computer's waker's stamp, `synap-waker/<version>`: sent ONLY by `synap

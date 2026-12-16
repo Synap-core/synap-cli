@@ -1623,7 +1623,11 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     const owed = rec.unsettled;
     if (!owed || settling.has(rec.sessionId)) return;
     settling.add(rec.sessionId);
-    const headers = runEndHeaders({ ...owed, sessionId: rec.sessionId }, runnerMode);
+    // A program engine's run names its own harness and no provider (finding cfc61337).
+    const headers = runEndHeaders(
+      { ...owed, sessionId: rec.sessionId, program: engine.kind === "program" ? engine.template : undefined },
+      runnerMode
+    );
     const verdict = owed.verdict;
     try {
       const s = await deps.mcp.call("synap_get_session", { sessionId: rec.sessionId, detail: "lean" }, { headers });
@@ -1969,6 +1973,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       runMcpConfig(deps.podUrl, deps.apiKey, runSessionId, processIdentity, resumeId ? prior?.model : undefined, {
         sessionId: item.id,
         mode: runnerMode,
+        program: engine.kind === "program" ? engine.template : undefined,
       }),
       `mcp-${item.id}.json`
     );
