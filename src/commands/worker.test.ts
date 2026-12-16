@@ -268,12 +268,25 @@ describe("the handed role in the kickoff prompt", () => {
     const capped = code({ ...role, instructions: `x${"😀".repeat(ROLE_INSTRUCTIONS_MAX_CHARS)}` });
     expect(capped).toContain("[cut here: read the whole role");
     expect(capped).not.toMatch(LONE_SURROGATE);
-    // The budget cut: past the 12,000 cap, quotes and emoji still weigh more than the room left.
-    const tight = code({ ...role, instructions: '"😀'.repeat(ROLE_INSTRUCTIONS_MAX_CHARS), skills: skills20 });
-    expect(argvWeight(tight)).toBeLessThanOrEqual(PROMPT_ARGV_MAX);
-    expect(argvWeight(tight)).toBeGreaterThan(PROMPT_ARGV_MAX - 50);
-    expect(tight).toContain(`]]\n${ROLE_END}`);
-    expect(tight).not.toMatch(LONE_SURROGATE);
+    // The budget cut: a long goal leaves the role block less room than its 12,000 capped characters. The room
+    // is the same for both prefixes, so a cut by code unit would halve an emoji in one of them.
+    const goal = "g".repeat(10_000);
+    for (const prefix of ["", "x"]) {
+      const tight = buildWorkerPrompt({
+        sessionId: "c5a34b78-0000",
+        goal,
+        agentName: "cc",
+        cwd: "/w",
+        mcpServer: "m",
+        role: { ...role, instructions: `${prefix}${"😀".repeat(ROLE_INSTRUCTIONS_MAX_CHARS)}`, skills: skills20 },
+      });
+      expect(argvWeight(tight)).toBeLessThanOrEqual(PROMPT_ARGV_MAX);
+      expect(argvWeight(tight)).toBeGreaterThan(PROMPT_ARGV_MAX - 50);
+      // The role block shrank, not the goal.
+      expect(tight).toContain(`Goal as handed: ${goal}\n`);
+      expect(tight).toContain(`]]\n${ROLE_END}`);
+      expect(tight).not.toMatch(LONE_SURROGATE);
+    }
   });
 
   it("the room line for a role the run goes on without", () => {
