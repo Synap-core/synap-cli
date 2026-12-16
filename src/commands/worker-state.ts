@@ -159,6 +159,14 @@ export interface WorkerState {
    * handed, or when a worker that takes its protocol starts.
    */
   refused?: Record<string, RefusedRecord>;
+  /**
+   * Sessions whose fresh launch waited one tick for a handed role the pod
+   * could not read (session id → role slug), kept across processes: a
+   * `--once` worker's next tick is the next wake. The next launch with the
+   * same role still unread runs without it. Dropped once the run starts, or
+   * when the session is no longer handed.
+   */
+  roleDeferred?: Record<string, string>;
 }
 
 // ─── state ────────────────────────────────────────────────────────────────────

@@ -4,8 +4,13 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   buildWorkerPrompt,
+  argvWeight,
+  claudeRunArgs,
+  DEFAULT_ALLOWED_TOOLS,
   handedRolePrompt,
+  PROMPT_ARGV_MAX,
   ROLE_BEGIN,
+  ROLE_CLOSE,
   ROLE_END,
   ROLE_INSTRUCTIONS_MAX_CHARS,
   unreadableRoleLine,
@@ -175,6 +180,11 @@ describe("the handed role in the kickoff prompt", () => {
       expect(p).toContain('synap_load_skill {ref: "system/synap/review"}');
       // Nothing of the role comes before the protocol ends.
       expect(p.slice(0, step7)).not.toContain("Reviewer");
+      // It ends on the line that restates the protocol, after the markers and the skills.
+      expect(p.endsWith(`\n${ROLE_CLOSE}`)).toBe(true);
+      expect(p.indexOf(ROLE_CLOSE)).toBeGreaterThan(p.indexOf("synap_load_skill"));
+      expect(p.indexOf("synap_load_skill")).toBeGreaterThan(p.indexOf(ROLE_END));
+      expect(p.split(ROLE_CLOSE)).toHaveLength(2);
     }
   });
 
@@ -183,6 +193,7 @@ describe("the handed role in the kickoff prompt", () => {
     expect(code({ slug: "reviewer", label: "Reviewer", unreadable: "not-read" })).toBe(code());
     expect(folder({ slug: "reviewer", label: "Reviewer", unreadable: "not-wearable" })).toBe(folder());
     expect(code()).not.toContain(ROLE_BEGIN);
+    expect(code()).not.toContain(ROLE_CLOSE);
     expect(handedRolePrompt(undefined, "s")).toEqual([]);
   });
 
@@ -206,6 +217,63 @@ describe("the handed role in the kickoff prompt", () => {
     const p = code({ ...role, instructions: "  ", skills: [] });
     expect(p).not.toContain("synap_load_skill");
     expect(p).toContain(`${ROLE_BEGIN}\n(this role has no written instructions)\n${ROLE_END}`);
+  });
+
+  // ─── one Windows command-line argument (32,767 at most, `"` and `\\` escaped) ───
+  const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  const skills20 = Array.from({ length: 20 }, (_, i) => `system/${String(i).padStart(2, "0")}/${"s".repeat(190)}`);
+
+  it("argvWeight counts each quote and backslash twice, plus the wrapping quotes", () => {
+    expect(argvWeight("ab")).toBe(4);
+    expect(argvWeight('a"b\\c')).toBe(9);
+  });
+
+  it("the worst case (quoted instructions, 20 long skills, a long goal with quotes) stays under the cap, whole argv included", () => {
+    const worst = { slug: "reviewer", label: '"'.repeat(200), instructions: '"\\'.repeat(10_000), skills: skills20 } satisfies HandedRole;
+    const goal = `${'say "x" \\ '.repeat(4_000)}😀`;
+    for (const p of [
+      buildWorkerPrompt({ sessionId: "c5a34b78-0000", goal, agentName: "cc", cwd: "/w", mcpServer: "m", role: worst, treeDir: "/t/c5a34b78" }),
+      buildWorkFolderPrompt({ sessionId: "c5a34b78-0000", goal, agentName: "cc", workDir: "/work/x", mcpServer: "m", role: worst }),
+    ]) {
+      expect(argvWeight(p)).toBeLessThanOrEqual(PROMPT_ARGV_MAX);
+      expect(p).toContain("7. End your final message");
+      expect(p).toContain("[cut here: read the whole goal on the session]");
+      expect(p.endsWith(`\n${ROLE_CLOSE}`)).toBe(true);
+      expect(p).not.toMatch(LONE_SURROGATE);
+      const argv = claudeRunArgs({
+        mode: "print",
+        prompt: p,
+        mcpConfigPath: `C:\\Users\\${"u".repeat(60)}\\.synap\\worker\\${"a".repeat(60)}\\mcp-c5a34b78-0000-4000-8000-000000000000.json`,
+        sessionId: "c5a34b78-0000-4000-8000-000000000000",
+        allowedTools: [...DEFAULT_ALLOWED_TOOLS, "Skill", "mcp__synap-worker"],
+        trusted: false,
+      });
+      const line = [`C:\\${"p".repeat(200)}\\claude.exe`, ...argv].reduce((n, a) => n + argvWeight(a) + 1, 0);
+      expect(line).toBeLessThan(32_767);
+    }
+  });
+
+  it("instructions too heavy for the room left are cut (the role block shrinks first), keeping the markers and the pointer", () => {
+    const p = code({ ...role, instructions: '"'.repeat(ROLE_INSTRUCTIONS_MAX_CHARS) });
+    expect(argvWeight(p)).toBeLessThanOrEqual(PROMPT_ARGV_MAX);
+    expect(p).toContain(`\n[cut here: read the whole role in synap_get_session {sessionId: "c5a34b78-0000"}, roster.roles["reviewer"]]\n${ROLE_END}`);
+    expect(p).toContain(`${ROLE_BEGIN}\n""""`);
+    // The goal as handed is whole: only the role was cut.
+    expect(p).toContain("Goal as handed: g\n");
+    expect(p.endsWith(`\n${ROLE_CLOSE}`)).toBe(true);
+  });
+
+  it("a cut never splits a surrogate pair", () => {
+    // 12,000 characters cap: an emoji is 2 code units, so an odd cap must not halve one.
+    const capped = code({ ...role, instructions: `x${"😀".repeat(ROLE_INSTRUCTIONS_MAX_CHARS)}` });
+    expect(capped).toContain("[cut here: read the whole role");
+    expect(capped).not.toMatch(LONE_SURROGATE);
+    // The budget cut: past the 12,000 cap, quotes and emoji still weigh more than the room left.
+    const tight = code({ ...role, instructions: '"😀'.repeat(ROLE_INSTRUCTIONS_MAX_CHARS), skills: skills20 });
+    expect(argvWeight(tight)).toBeLessThanOrEqual(PROMPT_ARGV_MAX);
+    expect(argvWeight(tight)).toBeGreaterThan(PROMPT_ARGV_MAX - 50);
+    expect(tight).toContain(`]]\n${ROLE_END}`);
+    expect(tight).not.toMatch(LONE_SURROGATE);
   });
 
   it("the room line for a role the run goes on without", () => {
