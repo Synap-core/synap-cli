@@ -174,6 +174,9 @@ const PLACEHOLDER = /\{([A-Za-z_][A-Za-z0-9_-]*)\}/g;
  * The argv a wake runs with: each `{name}` replaced by that param's value. A
  * placeholder the run gives no value for, or a required param left out, THROWS:
  * a half-rendered argv would run the program with a literal `{prompt}`.
+ * The worker gives `{prompt}` and `{cwd}` (its --cwd: the repos folder a run
+ * works in, for a program that must be told which folders it may write, e.g.
+ * `--add-dir {cwd}`). The pin hashes the TEMPLATE argv, never the rendered one.
  */
 export function renderWakeArgs(wake: AgentWakeSpec, values: Record<string, string>): string[] {
   for (const [name, p] of Object.entries(wake.params)) {

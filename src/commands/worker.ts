@@ -1587,7 +1587,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
 
   /**
    * A run of a PROGRAM engine (`worker-engine.ts`): the template's argv with
-   * `{prompt}` filled, spawned in the run's folder, stopped after the run
+   * `{prompt}` and `{cwd}` (the worker's --cwd: the repos folder) filled, spawned in the run's folder, stopped after the run
    * timeout. Its stdout and stderr go to the run log; its verdict is its
    * `WORKER-RESULT:` line, else the tail of what it printed on either stream, and it ends
    * through the same `settle` as a Claude run. No conversation is kept, so a
@@ -1608,7 +1608,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     if (engine.kind !== "program") throw new Error("launchProgram runs a program engine only");
     let args: string[];
     try {
-      args = renderWakeArgs(engine.wake, { prompt });
+      args = renderWakeArgs(engine.wake, { prompt, cwd });
     } catch (err) {
       record.status = "failed";
       record.finishedAt = iso();
