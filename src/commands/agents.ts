@@ -468,9 +468,12 @@ export async function agentsAdd(kind: string | undefined, opts: AgentsAddOpts = 
 }
 
 /**
- * `synap agents add <engine> --as "<job>"` (plan 31470fd5, flow 2a): one agent
- * with a job on this computer, minted with the computer's key and approved by
- * the person; nothing else on the computer is re-keyed (`lib/role-agent.ts`).
+ * `synap agents add <engine> --as "<job>"` (plan 31470fd5, flow 2a): on a pod
+ * that keeps one agent per program per computer (0530), the engine's agent on
+ * this computer wears the job (its working key reused, nothing minted);
+ * on an older pod one agent with a job, minted with the computer's key and
+ * approved by the person. Nothing else on the computer is re-keyed
+ * (`lib/role-agent.ts`).
  */
 async function agentsAddWithJob(engine: string | undefined, label: string, opts: AgentsAddOpts): Promise<void> {
   const { planRoleAgent, addRoleAgent, printRoleAgentAdded } = await import("../lib/role-agent.js");
@@ -509,7 +512,7 @@ async function agentsAddWithJob(engine: string | undefined, label: string, opts:
     process.exitCode = 1;
     return;
   }
-  printRoleAgentAdded(added.job, engine);
+  printRoleAgentAdded(added.job, engine, { mode: added.mode, role: added.role });
 }
 
 /**
