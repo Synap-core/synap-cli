@@ -4,7 +4,6 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   buildWorkerPrompt,
-  buildWorkFolderPrompt,
   handedRolePrompt,
   ROLE_BEGIN,
   ROLE_END,
@@ -156,7 +155,7 @@ describe("parseHandedToYou: the role a session was handed in (backend #1987)", (
 });
 
 describe("the handed role in the kickoff prompt", () => {
-  const role: HandedRole = { slug: "reviewer", label: "Reviewer", instructions: "Review only.\nNever write code.", skills: ["system/synap/review"] };
+  const role = { slug: "reviewer", label: "Reviewer", instructions: "Review only.\nNever write code.", skills: ["system/synap/review"] } satisfies HandedRole;
   const code = (r?: HandedRole) =>
     buildWorkerPrompt({ sessionId: "c5a34b78-0000", goal: "g", agentName: "cc", cwd: "/w", mcpServer: "m", role: r });
   const folder = (r?: HandedRole) =>
