@@ -1240,7 +1240,23 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     /* no ~/.netrc (or unreadable): nothing to say */
   }
   /** The App, once there is one (`lookForGithubApp`): never replaced by the person's login. */
-  let githubToken: InstallationTokenSource | undefined = deps.githubToken ?? findGithubApp();
+  /** What was last said about an App file that is there but unusable (said once per problem). */
+  let githubAppProblem: string | undefined;
+  const sayGithubAppProblem = (err: unknown) => {
+    const msg = (err as Error).message;
+    if (msg === githubAppProblem) return;
+    githubAppProblem = msg;
+    log(`${msg}; code runs stay refused until it is fixed (never run on the person's login)`);
+  };
+  let githubToken: InstallationTokenSource | undefined = deps.githubToken;
+  if (!githubToken) {
+    try {
+      githubToken = findGithubApp();
+    } catch (err) {
+      // An unusable App file: refused, said once; the worker still serves non-code runs.
+      sayGithubAppProblem(err);
+    }
+  }
 
   const state = loadState(agent);
   const upgraded = upgradeLegacyRuns(state, cwd);
@@ -2158,8 +2174,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     try {
       found = findGithubApp();
     } catch (err) {
-      const msg = (err as Error).message;
-      sayOnce(`github-app:${msg}`, `${msg}; code runs stay refused until it is fixed`);
+      sayGithubAppProblem(err);
       return;
     }
     if (!found) return;

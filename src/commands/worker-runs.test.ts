@@ -194,7 +194,9 @@ describe("a code run gets a tree folder of its own", () => {
     expect([...wakerRefusedSessions("w1-test", takes, appFile)]).toEqual([SIDS.aaaaaaaa]);
     // The person sets the App up: the next poll no longer skips it, inside the 15 min the refusal stands.
     fs.mkdirSync(path.dirname(appFile), { recursive: true });
-    fs.writeFileSync(appFile, "GITHUB_APP_ID=1\n", { mode: 0o600 });
+    const keyFile = path.join(home, ".config", "synap-agent-app.pem");
+    fs.writeFileSync(keyFile, "a key", { mode: 0o600 });
+    fs.writeFileSync(appFile, `GITHUB_APP_ID=1\nGITHUB_APP_PRIVATE_KEY_FILE=${keyFile}\n`, { mode: 0o600 });
     expect([...wakerRefusedSessions("w1-test", takes, appFile)]).toEqual([]);
     // The worker the waker starts has the App: the refusal is dropped and the session launched at once.
     const second = mk([SIDS.aaaaaaaa], { githubToken: { get: async () => "ghs_app_token" } }, { session, posts });
@@ -204,6 +206,27 @@ describe("a code run gets a tree folder of its own", () => {
     const run = fs.readFileSync(path.join(out, "runs.log"), "utf8").trim().split("|");
     expect(run[2]).toBe("ghs_app_token");
     expect(posts.filter((p) => String(p.idempotencyKey).startsWith("worker-no-github"))).toHaveLength(1);
+  });
+
+  it("an unusable App file unblocks nothing: the waker still skips the refused session, and a worker starting on it stays refused and says why once", async () => {
+    const appFile = path.join(home, ".config", "synap-agent-app.env");
+    fs.mkdirSync(path.dirname(appFile), { recursive: true });
+    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1" }, outcomes: { status: "ok", outcomes: [] } });
+    const takes = new Set(["code", "work-folder"] as const);
+    // Junk, then an id whose key file is not there: neither is an App.
+    fs.writeFileSync(appFile, "not an app\n", { mode: 0o600 });
+    const { worker, lines } = mk([SIDS.aaaaaaaa], {}, { session }); // the worker starts: it does not throw
+    expect((await worker.tick()).launched).toBe(0);
+    expect(worker.state.refused?.[SIDS.aaaaaaaa]?.why).toBe("github");
+    expect([...wakerRefusedSessions("w1-test", takes, appFile)]).toEqual([SIDS.aaaaaaaa]);
+    fs.writeFileSync(appFile, `GITHUB_APP_ID=1\nGITHUB_APP_PRIVATE_KEY_FILE=${path.join(home, "missing.pem")}\n`, { mode: 0o600 });
+    expect([...wakerRefusedSessions("w1-test", takes, appFile)]).toEqual([SIDS.aaaaaaaa]);
+    expect((await worker.tick()).launched).toBe(0);
+    expect(fs.existsSync(path.join(out, "runs.log"))).toBe(false);
+    const said = lines.filter((l) => l.includes("code runs stay refused until it is fixed"));
+    expect(said).toHaveLength(2); // once per problem: the junk file, then the missing key
+    expect(said[0]).toMatch(/needs GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY_FILE/);
+    expect(said[1]).toMatch(/private key .*could not be read/);
   });
 
   it("a long-running worker finds an App set up after it started, and launches the code session it refused at the next tick", async () => {

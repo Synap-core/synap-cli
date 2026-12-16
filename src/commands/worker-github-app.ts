@@ -71,6 +71,19 @@ export function loadGithubAppConfig(file: string = defaultGithubAppFile()): Gith
   return { appId, privateKey, installationId: env.GITHUB_APP_INSTALLATION_ID || undefined };
 }
 
+/**
+ * Whether `file` holds an App the worker can start with (`loadGithubAppConfig` succeeds: an id and a
+ * readable key). Missing or unusable (junk, no key) is `false`: a GitHub refusal then still stands.
+ */
+export function githubAppUsable(file: string = defaultGithubAppFile()): boolean {
+  try {
+    return loadGithubAppConfig(file) !== undefined;
+  } catch {
+    // Unusable, not "absent": either way no code run starts, so the refusal stays (the worker says why).
+    return false;
+  }
+}
+
 /** The files a person must keep owner-only: any that others can read. */
 export function githubAppFilesTooOpen(file: string = defaultGithubAppFile()): string[] {
   const open: string[] = [];

@@ -40,7 +40,7 @@ import { cliOutdatedOf, CliOutdatedError, OUTDATED_POLL_MS } from "../lib/cli-ou
 import { parseInterval, REWAKE_MS } from "./worker-timeouts.js";
 import { TRUSTED_FOLDERS_ENV, WAKER_HOSTS_ENV, WOKEN_FOR_ENV } from "./waker-env.js";
 import { liveRunsHere, refusedSessionIds, type WorkerProtocol } from "./worker-state.js";
-import { defaultGithubAppFile } from "./worker-github-app.js";
+import { defaultGithubAppFile, githubAppUsable } from "./worker-github-app.js";
 import { outputTail, scrubRunOutput } from "./worker-run-report.js";
 import { itemIdempotencyKey } from "../lib/idempotency-key.js";
 import { ERROR_MARK } from "../utils/logger.js";
@@ -790,9 +790,10 @@ async function computerOfThisPod(): Promise<{ podUrl: string; computerKey: strin
 
 /**
  * The sessions the waker skips for agent `name`: those its worker refused and would refuse again. A code
- * session refused for want of agent GitHub access stops being skipped at the first poll that finds this
- * computer's App file (the waker's workers read the default one): the agent is woken, its worker finds the
- * App and starts the session, as its room line said it would.
+ * session refused for want of agent GitHub access stops being skipped at the first poll that finds a
+ * USABLE App file on this computer (read as the worker reads it; the waker's workers read the default
+ * one): the agent is woken, its worker finds the App and starts the session, as its room line said it
+ * would. A junk file unblocks nothing.
  */
 export function wakerRefusedSessions(
   name: string,
@@ -800,7 +801,7 @@ export function wakerRefusedSessions(
   appFile: string = defaultGithubAppFile(),
   now: number = Date.now()
 ): Set<string> {
-  return refusedSessionIds(name, takes, now, fs.existsSync(appFile));
+  return refusedSessionIds(name, takes, now, githubAppUsable(appFile));
 }
 
 export async function wakerCommand(opts: { interval?: string; once?: boolean; protocols?: string }): Promise<void> {
