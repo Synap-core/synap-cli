@@ -131,7 +131,7 @@ describe("githubRunEnv", () => {
 
 describe("withGithubFloor", () => {
   it("puts back every floor key an edit removed or changed, and drops one the run never had", () => {
-    const full = { PATH: "/p", ...runIsolationEnv("/run-gh") };
+    const full: NodeJS.ProcessEnv = { PATH: "/p", ...runIsolationEnv("/run-gh") };
     const edited: NodeJS.ProcessEnv = { ...full, GH_TOKEN: "x", GITHUB_TOKEN: "person" };
     for (const k of ["GH_CONFIG_DIR", "GIT_CONFIG_COUNT", "GIT_SSH_COMMAND", "GIT_ASKPASS"]) delete edited[k];
     const out = withGithubFloor(edited, full);
