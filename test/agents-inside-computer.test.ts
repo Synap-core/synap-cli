@@ -322,8 +322,13 @@ describe("agents add claude-code --as \"CRM worker\"", () => {
     });
   });
 
-  it("a 0530 pod: the key this OS user holds for the engine is reused, nothing minted, the job worn", async () => {
-    const provision = vi.fn(async () => ({ hubApiKey: "held-key", agentUserId: "agent-cc", reused: true }));
+  it("a 0530 pod: the key this OS user holds for the engine is reused, nothing minted, the pod's answer passed on", async () => {
+    const provision = vi.fn(async () => ({
+      hubApiKey: "held-key",
+      agentUserId: "agent-cc",
+      reused: true,
+      role: { slug: "crm-worker", label: "CRM worker", state: "worn" as const },
+    }));
     const out = await addRoleAgent(
       { podUrl, computerKey: "computer-key", podName: "home" },
       "claude-code",
@@ -342,9 +347,17 @@ describe("agents add claude-code --as \"CRM worker\"", () => {
       surfaceName: "claude-code",
       instanceId: "m-claude-code",
       idempotent: true,
+      // Never the mint-fresh fallback that would revoke the engine's key.
+      wearJob: true,
       job: { role: "crm-worker", roleLabel: "CRM worker" },
     });
-    expect(out).toMatchObject({ ok: true, name: "crm-worker", agentUserId: "agent-cc", worn: true });
+    expect(out).toMatchObject({
+      ok: true,
+      name: "crm-worker",
+      agentUserId: "agent-cc",
+      mode: "wear",
+      role: { slug: "crm-worker", state: "worn" },
+    });
     expect(saved).toEqual([
       ["crm-worker", expect.objectContaining({ apiKey: "held-key", agentUserId: "agent-cc", role: "crm-worker" })],
     ]);

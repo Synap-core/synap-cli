@@ -2520,7 +2520,7 @@ async function firstRunOrThrow(agent: string, unknown: string, opts: WorkerOptio
     plan.job
   );
   if (!added.ok) throw new Error(added.error);
-  printRoleAgentAdded(added.job, plan.engine, { worn: added.worn });
+  printRoleAgentAdded(added.job, plan.engine, { mode: added.mode, role: added.role });
 }
 
 /**

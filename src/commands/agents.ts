@@ -512,7 +512,7 @@ async function agentsAddWithJob(engine: string | undefined, label: string, opts:
     process.exitCode = 1;
     return;
   }
-  printRoleAgentAdded(added.job, engine, { worn: added.worn });
+  printRoleAgentAdded(added.job, engine, { mode: added.mode, role: added.role });
 }
 
 /**

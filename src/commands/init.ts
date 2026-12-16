@@ -43,6 +43,7 @@ import {
   DeviceJobRefusedError,
   DeviceStartError,
   saveDeviceGrant,
+  printDeviceNotWorn,
   wireApprovedAgents,
   type DeviceGrant,
 } from "../lib/device-connect.js";
@@ -556,6 +557,7 @@ async function connectStep(
     await saveDeviceGrant(podUrl, grant, { name: podProfileName(podUrl), podId });
     setActivePod(podProfileName(podUrl));
     log.success(`${grant.computer.name} connected`);
+    printDeviceNotWorn(grant);
   };
 
   if (!apiKey) await connectComputer();

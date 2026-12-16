@@ -14,7 +14,10 @@
  * second agent. The CLI asks for the ENGINE with the job, `idempotent`, on the
  * engine's own instance and pending record: when this OS user's key for the
  * engine works, the pod mints nothing and that key is reused as is; only
- * without one is a key minted (the person approves it).
+ * when the engine has no live key here is one minted (the person approves
+ * it). A live key this OS user does not hold is never replaced: the person
+ * runs `synap connect <engine>` first. The pod says what it did with the job
+ * (`role.state`), and only that is printed.
  *
  * An older pod (0395, `agent-seats` only): the job is another agent than the
  * engine's plain one, with its own key, permissions and history, minted with
@@ -38,6 +41,7 @@ import { parseAgentJob, type AgentJob } from "./agent-jobs.js";
 import { deviceAgentsFor } from "./device-connect.js";
 import { jobRefusal, podKeepsOneAgentPerProgram, podKnowsAgentSeats, type PodFeature } from "./pod-features.js";
 import { fetchPodDuties, resolveDutyJob, type PodDuty } from "./agent-duties.js";
+import type { SetupAgentRoleAnswer } from "./targets.js";
 
 export interface RoleAgentPod {
   podUrl: string;
@@ -64,8 +68,10 @@ export type RoleAgentOutcome =
       agentUserId: string;
       keyId?: string;
       job: AgentJob;
-      /** The engine's agent on this computer wears the job, with the key this OS user already held (0530). */
-      worn?: boolean;
+      /** What was asked: the engine's agent wears the job (0530), or an agent of its own (0395). */
+      mode: "wear" | "own-agent";
+      /** What the pod did with the job (0530); absent when it said nothing. */
+      role?: SetupAgentRoleAnswer;
     }
   | { ok: false; error: string };
 
@@ -144,6 +150,8 @@ export async function addRoleAgent(
             surfaceName: engine,
             instanceId: instanceId(engine),
             idempotent: true,
+            // Never a fresh mint that revokes that key; the role always reaches the pod.
+            wearJob: true,
             job,
           }
         : {
@@ -159,6 +167,10 @@ export async function addRoleAgent(
     );
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+  // The pod refused the job: nothing changed, so nothing is saved under it.
+  if (minted.role?.state === "not_wearable") {
+    return { ok: false, error: notWearableMessage(engine, minted.role) };
   }
 
   (deps.save ?? addAgent)(job.role, {
@@ -179,17 +191,44 @@ export async function addRoleAgent(
     agentUserId: minted.agentUserId,
     keyId: minted.keyId,
     job,
-    ...(worn && minted.reused ? { worn: true } : {}),
+    mode: worn ? "wear" : "own-agent",
+    ...(minted.role ? { role: minted.role } : {}),
   };
 }
 
-/** The lines printed once the agent is added. */
-export function printRoleAgentAdded(job: AgentJob, engine: string, opts: { worn?: boolean } = {}): void {
-  log.success(
-    opts.worn
-      ? `${engine} on this computer is also ${job.roleLabel ?? job.role} now: the same agent, no new key.`
-      : `${job.roleLabel ?? job.role} (${engine}) is on this computer.`
-  );
+const notWearableMessage = (engine: string, role: SetupAgentRoleAnswer): string =>
+  `The pod does not let ${engine} on this computer be ${role.label ?? role.slug}: nothing changed.`;
+
+/**
+ * The lines printed once the agent is added. Worn only when the POD says so
+ * (`role.state`): a pod that did not say is never read as having given it.
+ */
+export function printRoleAgentAdded(
+  job: AgentJob,
+  engine: string,
+  opts: { mode?: "wear" | "own-agent"; role?: SetupAgentRoleAnswer } = {}
+): void {
+  const role = opts.role;
+  const name = role ? (role.label ?? role.slug) : (job.roleLabel ?? job.role);
+  if (role?.state === "not_wearable") {
+    log.error(notWearableMessage(engine, role));
+    process.exitCode = 1;
+    return;
+  }
+  if (role?.state === "worn" || role?.state === "already") {
+    log.success(`${engine} on this computer is also ${name} now: the same agent, no new key.`);
+  } else if (role?.state === "on_approval") {
+    // It rode on the connection request, and the CLI returns only once the
+    // person approved that (`provisionAgentKey` waits): given, with a new key.
+    log.success(`${engine} on this computer is also ${name} now: given with the connection you approved.`);
+  } else if (role?.state === "proposed") {
+    log.info(`${engine} on this computer asked to also be ${name} (waiting for your approval).`);
+    if (role.reviewUrl) log.dim(role.reviewUrl);
+  } else if (opts.mode === "wear") {
+    log.warn(`${engine} on this computer asked to also be ${name}; the pod did not confirm it.`);
+  } else {
+    log.success(`${name} (${engine}) is on this computer.`);
+  }
   log.dim(`Run it:  synap worker --agent ${job.role}`);
   log.dim(`Or as it, once:  SYNAP_AGENT=${job.role} synap <command>`);
   log.dim("Its duty is shown on the pod; a duty never renames the agent.");
