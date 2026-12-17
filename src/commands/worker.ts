@@ -877,6 +877,7 @@ export function buildWorkerPrompt(p: {
     `Synap tools are on the MCP server "${p.mcpServer}" (mcp__${p.mcpServer}__synap_*).`,
     ``,
     `Session: ${p.sessionId}`,
+    sessionWritesLine(p.sessionId),
     `${GOAL_PREFIX}${p.goal ?? "(read it from the session)"}`,
     ...(p.design ? [`This is a DESIGN run: the deliverable is a design made with the Artifact tool.`] : []),
     ``,
@@ -905,6 +906,22 @@ export const ASK_WAIT_MINUTES = 30;
  * human-owned slot with an ask (what Content Studio, Relay and the Needs-you
  * list show), never a room `QUESTION:` line.
  */
+/**
+ * The environment variable that names a run's session to the `synap` CLI it calls (`hub-client.ts`
+ * `resolveActiveSessionId`: it wins over every lens). Set on every run's environment (`launch`).
+ */
+export const RUN_SESSION_ENV = "SYNAP_SESSION_ID";
+
+/**
+ * The prompt's line that names the session on every write. The pod files an MCP write in the session its
+ * `sessionId` names; a client that names none (a program engine's MCP client carries no conversation) is
+ * filed in a session grouped for its key, where the person never looks (finding 5913b741). The `synap` CLI
+ * names it by itself (`RUN_SESSION_ENV`).
+ */
+export function sessionWritesLine(sessionId: string): string {
+  return `Every Synap tool call that writes (create, update, upload, store_file, request_upload, capture, post) passes sessionId: "${sessionId}", so what you make is filed in this session and shows on its page. The \`synap\` CLI already names it.`;
+}
+
 export function buildWorkFolderPrompt(p: {
   sessionId: string;
   goal: string | null;
@@ -920,6 +937,7 @@ export function buildWorkFolderPrompt(p: {
     `Synap tools are on the MCP server "${p.mcpServer}" (mcp__${p.mcpServer}__synap_*). The \`synap\` CLI in Bash acts as the same agent.`,
     ``,
     `Session: ${p.sessionId}`,
+    sessionWritesLine(p.sessionId),
     `${GOAL_PREFIX}${p.goal ?? "(read it from the session)"}`,
     `Work folder: ${p.workDir}`,
     ``,
@@ -2111,6 +2129,11 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       ghToken && githubRun ? { ...githubRun, ghConfigDir, token: ghToken, pass } : undefined,
       ghConfigDir
     );
+    // The run works THIS session: the `synap` CLI it calls (`synap upload`, any hub write) names it on every
+    // call (`SYNAP_SESSION_ID` → `X-Session-Id`, `resolveActiveSessionId`), whatever the worker inherited.
+    // Without it a program engine's writes, which carry no conversation, were filed in a session grouped for
+    // its key (finding 5913b741).
+    env[RUN_SESSION_ENV] = item.id;
 
     if (engine.kind === "program") {
       const secrets = [ghToken, pass, account?.token].filter((s): s is string => !!s);
