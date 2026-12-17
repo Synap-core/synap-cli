@@ -1,14 +1,14 @@
 /**
  * synap automation — Create, manage, and inspect pod automations
  *
- * Subcommands: list, describe, create, enable, disable, delete, schema
+ * Subcommands: list, describe, create, update, enable, disable, delete, schema
  */
 
 import chalk from "chalk";
 import ora from "ora";
 import prompts from "prompts";
 import { readFileSync, mkdirSync, writeFileSync, existsSync } from "fs";
-import { resolveHubConfig, resolveUserId, hubGet, hubPost, renderHubError } from "../lib/hub-client.js";
+import { resolveHubConfig, resolveUserId, hubGet, hubPost, hubPatch, renderHubError } from "../lib/hub-client.js";
 import { unwrapList } from "../lib/unwrapList.js";
 import { log } from "../utils/logger.js";
 
@@ -658,6 +658,133 @@ export async function automationDisable(id: string, opts: DisableOpts): Promise<
 
   spinner.stop();
   console.log(`  ${chalk.red("⊘")} Automation ${chalk.bold(id)} paused`);
+}
+
+// ── Public: automationUpdate ──────────────────────────────────────────────────
+
+export interface UpdateOpts {
+  name?: string;
+  description?: string;
+  status?: string;
+  from?: string;
+  reason?: string;
+  workspace?: string;
+  json?: boolean;
+}
+
+/** The fields of an automation an edit may send; anything else is ignored. */
+const UPDATE_FIELDS = [
+  "name",
+  "description",
+  "triggerType",
+  "triggerConfig",
+  "flowDefinition",
+  "status",
+  "metadata",
+] as const;
+
+/**
+ * The change an `update` sends, from flags and an optional file. The file uses
+ * `create --from`'s shape (`trigger` or `triggerType`, `flow` or
+ * `flowDefinition`) and may hold only what changes. A flag wins over the file.
+ * Exported for the test.
+ */
+export function buildUpdatePayload(
+  opts: UpdateOpts,
+  file?: Record<string, unknown>
+): Record<string, unknown> {
+  const change: Record<string, unknown> = {};
+  if (file) {
+    const fields: Record<string, unknown> = {
+      name: file.name,
+      description: file.description,
+      triggerType: file.triggerType ?? file.trigger,
+      triggerConfig: file.triggerConfig,
+      flowDefinition: file.flowDefinition ?? file.flow,
+      status: file.status,
+      metadata: file.metadata,
+    };
+    for (const key of UPDATE_FIELDS) {
+      if (fields[key] !== undefined) change[key] = fields[key];
+    }
+  }
+  if (opts.name !== undefined) change.name = opts.name;
+  if (opts.description !== undefined) change.description = opts.description;
+  if (opts.status !== undefined) change.status = opts.status;
+  return change;
+}
+
+/**
+ * `synap automation update <id>` — edit an automation's steps, trigger, name,
+ * description or status through the governed door (`PATCH
+ * /api/hub/automations/:id` → `automations.update`): the door validates the
+ * steps, and an agent key's edit is a proposal a person approves.
+ */
+export async function automationUpdate(id: string, opts: UpdateOpts): Promise<void> {
+  let cfg: HubCfg;
+  try {
+    cfg = await resolveHubConfig();
+  } catch (err) {
+    renderHubError(err);
+    process.exit(1);
+  }
+
+  const workspaceId = opts.workspace ?? cfg.workspaceId;
+  if (!workspaceId) {
+    log.error("Editing an automation needs its workspace: pass --workspace <id>.");
+    process.exit(1);
+  }
+
+  let file: Record<string, unknown> | undefined;
+  if (opts.from) {
+    try {
+      file = interpolateEnv(parseYamlOrJson(opts.from)) as Record<string, unknown>;
+    } catch (err) {
+      log.error(`Failed to read ${opts.from}`);
+      renderHubError(err);
+      process.exit(1);
+    }
+  }
+  const change = buildUpdatePayload(opts, file);
+  if (Object.keys(change).length === 0) {
+    log.error(
+      "Nothing to change: pass --name, --description, --status or --from <file> (steps, trigger, ...)."
+    );
+    process.exit(1);
+  }
+
+  const spinner = ora({ text: "Updating automation…", color: "cyan" }).start();
+  let result: { status?: string; proposalId?: string; message?: string } & Record<string, unknown>;
+  try {
+    const userId = await resolveUserId(cfg);
+    result = (await hubPatch(
+      `/automations/${encodeURIComponent(id)}`,
+      {
+        userId,
+        workspaceId,
+        ...change,
+        ...(opts.reason ? { reasoning: opts.reason } : {}),
+      },
+      cfg
+    )) as typeof result;
+  } catch (err) {
+    spinner.fail(chalk.red("Failed to update automation"));
+    renderHubError(err);
+    process.exit(1);
+  }
+
+  spinner.stop();
+  if (opts.json) {
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+  if (result.status === "proposed") {
+    // An agent key proposes the change; a person approves it.
+    log.success(`Change to ${chalk.bold(id)} proposed for review`);
+    if (result.proposalId) log.dim(`proposal ${result.proposalId}`);
+    return;
+  }
+  log.success(`Automation ${chalk.bold(id)} updated (${Object.keys(change).join(", ")})`);
 }
 
 // ── Public: automationDelete ──────────────────────────────────────────────────

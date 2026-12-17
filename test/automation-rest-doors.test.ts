@@ -167,3 +167,73 @@ describe("automation commands use the Hub REST door (S7)", () => {
     ]);
   });
 });
+
+describe("automation update edits through the governed PATCH door", () => {
+  it("update → PATCH /automations/:id with the change, the workspace and the reason", async () => {
+    vi.stubGlobal(
+      "fetch",
+      podStub((m, u) =>
+        m === "PATCH" && u.pathname === `/api/hub/automations/${AUTO}`
+          ? { status: "updated", id: AUTO }
+          : undefined
+      )
+    );
+    const { automationUpdate } = await import("../src/commands/automation.js");
+    await automationUpdate(AUTO, { name: "Renamed", reason: "Shorter" });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].method).toBe("PATCH");
+    expect(calls[0].body).toEqual({
+      userId: "user-1",
+      workspaceId: WS,
+      name: "Renamed",
+      reasoning: "Shorter",
+    });
+    expect(hubTrpcMutations()).toEqual([]);
+    expect(out.join("\n")).toMatch(/updated \(name\)/);
+  });
+
+  it("an agent key's edit says it was proposed — never 'updated'", async () => {
+    vi.stubGlobal(
+      "fetch",
+      podStub((m) =>
+        m === "PATCH" ? { status: "proposed", proposalId: "prop-9" } : undefined
+      )
+    );
+    const { automationUpdate } = await import("../src/commands/automation.js");
+    await automationUpdate(AUTO, { status: "paused" });
+    const text = out.join("\n");
+    expect(text).toMatch(/proposed for review/);
+    expect(text).toContain("prop-9");
+    expect(text).not.toMatch(/updated/);
+  });
+
+  it("nothing to change fails before calling the pod", async () => {
+    vi.stubGlobal("fetch", podStub(() => ({ status: "updated" })));
+    const { automationUpdate } = await import("../src/commands/automation.js");
+    await expect(automationUpdate(AUTO, {})).rejects.toThrow(/process\.exit\(1\)/);
+    expect(out.join("\n")).toMatch(/Nothing to change/);
+    expect(calls.filter((c) => c.url.includes("/automations/"))).toEqual([]);
+  });
+
+  it("no workspace fails before calling the pod (the door needs one)", async () => {
+    vi.stubEnv("SYNAP_WORKSPACE_ID", "");
+    vi.stubGlobal("fetch", podStub(() => ({ status: "updated" })));
+    const { automationUpdate } = await import("../src/commands/automation.js");
+    await expect(automationUpdate(AUTO, { name: "x" })).rejects.toThrow(
+      /process\.exit\(1\)/
+    );
+    expect(calls.filter((c) => c.url.includes("/automations/"))).toEqual([]);
+    expect(out.join("\n")).toMatch(/--workspace/);
+  });
+
+  it("a file sends only what it holds, in create's shape; a flag wins", async () => {
+    const { buildUpdatePayload } = await import("../src/commands/automation.js");
+    const flow = { nodes: [], edges: [] };
+    expect(
+      buildUpdatePayload(
+        { name: "From flag" },
+        { name: "From file", flow, trigger: "event", unrelated: 1 }
+      )
+    ).toEqual({ name: "From flag", flowDefinition: flow, triggerType: "event" });
+  });
+});
