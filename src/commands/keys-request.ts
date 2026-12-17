@@ -18,12 +18,14 @@ import path from "node:path";
 import chalk from "chalk";
 import {
   resolveHubConfig,
+  type HubConfig,
   hubGet,
   hubPost,
   HubError,
   HubNetworkError,
 } from "../lib/hub-client.js";
 import { writeFileAtomic } from "../lib/atomic-file.js";
+import { getPodOverride, listPodProfiles } from "../lib/pod.js";
 
 export const EXIT_APPROVED = 0;
 export const EXIT_DENIED = 1;
@@ -178,6 +180,7 @@ export async function runKeysRequest(opts: KeysRequestOpts, deps: KeysRequestDep
     return EXIT_DENIED;
   }
   const deadline = deps.now() + waitMs;
+  deps.log(`Requesting a key on ${podHost(deps.podUrl)}`);
 
   for (;;) {
     // 1. FILE, or resume the request saved beside --out
@@ -228,7 +231,7 @@ export async function runKeysRequest(opts: KeysRequestOpts, deps: KeysRequestDep
         writeFileAtomic(statePath(opts.out), JSON.stringify(state), { mode: 0o600 });
       }
     }
-    deps.log(`Approve the key here: ${filed.review_url}`);
+    deps.log(`Approve the key on ${podHost(deps.podUrl)}: ${filed.review_url}`);
     deps.log(`Request ${filed.request_id}`);
     if (opts.noWait) {
       deps.log(`Saved to ${statePath(opts.out!)}. Run the same command to collect the key once it is approved.`);
@@ -299,8 +302,89 @@ function deliver(opts: KeysRequestOpts, deps: KeysRequestDeps, key: KeyCollected
 
 // ── CLI entry points ─────────────────────────────────────────────────────────
 
+/** The host a person recognises their pod by (`menteo-test.pod.synap.live`). */
+export function podHost(podUrl: string): string {
+  try {
+    return new URL(podUrl).host;
+  } catch {
+    return podUrl;
+  }
+}
+
+const normUrl = (u: string) => u.replace(/\/+$/, "").toLowerCase();
+
+export interface KeysTargetInput {
+  /** What `resolveHubConfig` answered (the saved active pod when no env key is set), or null when it threw. */
+  cfg: HubConfig | null;
+  /** The pod the person NAMED: `--pod`, else SYNAP_POD_URL. */
+  named?: string;
+  /** Saved pod profiles, to find the key issued for the named pod. */
+  saved: Array<{ name: string; podUrl: string; hubApiKey: string; agentUserId?: string }>;
+}
+
+export type KeysTarget = { ok: true; cfg: HubConfig } | { ok: false; message: string };
+
+/**
+ * The pod and key a `keys request` runs against. A key request is approved by
+ * the person for ONE pod, so the pod they named always wins: the resolved
+ * config is used only when it is that pod, else the saved key issued for that
+ * pod, else a refusal. Never another pod's key, never a silent fall back to
+ * the active pod (SYNAP_POD_URL without SYNAP_HUB_API_KEY used to do both:
+ * `resolveHubConfig` skips the env rung without a key).
+ */
+export function chooseKeysTarget({ cfg, named, saved }: KeysTargetInput): KeysTarget {
+  if (!named) {
+    return cfg ? { ok: true, cfg } : { ok: false, message: "No pod configured. Run: synap pods add" };
+  }
+  if (cfg && normUrl(cfg.podUrl) === normUrl(named)) return { ok: true, cfg };
+  const profile = saved.find((p) => normUrl(p.podUrl) === normUrl(named));
+  if (profile?.hubApiKey) {
+    return {
+      ok: true,
+      cfg: {
+        podUrl: profile.podUrl,
+        apiKey: profile.hubApiKey,
+        userId: "cli",
+        agentUserId: profile.agentUserId || undefined,
+      },
+    };
+  }
+  const other = cfg ? ` The saved active pod is ${podHost(cfg.podUrl)}; its key is not sent to another pod.` : "";
+  return {
+    ok: false,
+    message:
+      `You named ${podHost(named)}, but this machine has no key saved for it.${other} ` +
+      `Save one with: synap pods add (or set SYNAP_HUB_API_KEY together with SYNAP_POD_URL).`,
+  };
+}
+
+async function resolveKeysTarget(): Promise<HubConfig> {
+  let cfg: HubConfig | null = null;
+  try {
+    cfg = await resolveHubConfig({});
+  } catch {
+    cfg = null;
+  }
+  const named = getPodOverride()?.podUrl || process.env.SYNAP_POD_URL || undefined;
+  const target = chooseKeysTarget({
+    cfg,
+    named,
+    saved: listPodProfiles().map((p) => ({
+      name: p.name,
+      podUrl: p.config.podUrl,
+      hubApiKey: p.config.hubApiKey,
+      agentUserId: p.config.agentUserId,
+    })),
+  });
+  if (!target.ok) {
+    console.error(target.message);
+    process.exit(EXIT_DENIED);
+  }
+  return target.cfg;
+}
+
 export async function keysRequest(opts: KeysRequestOpts): Promise<void> {
-  const cfg = await resolveHubConfig({});
+  const cfg = await resolveKeysTarget();
   const out = opts.out ? path.resolve(opts.out) : undefined;
   const code = await runKeysRequest(
     { ...opts, out },
@@ -325,7 +409,8 @@ interface TemplateRow {
 }
 
 export async function keysListTemplates(): Promise<void> {
-  const cfg = await resolveHubConfig({});
+  const cfg = await resolveKeysTarget();
+  console.error(`Templates on ${podHost(cfg.podUrl)}`);
   const res = (await hubGet("/keys/templates", {}, cfg)) as { templates: TemplateRow[] };
   for (const t of res.templates) {
     const life = t.expiresInDays ? `${t.expiresInDays}d` : "no expiry";

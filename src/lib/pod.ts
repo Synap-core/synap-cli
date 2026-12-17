@@ -270,7 +270,9 @@ export function getPodOverride(): LocalPodConfig | null {
 /** Resolve a saved pod profile by name and set it as this invocation's override. */
 export function setPodOverrideByName(name: string): LocalPodConfig {
   const config = readMultiConfig();
-  const pod = config.pods[name];
+  // `--pod https://x.pod.synap.live` names a saved pod by its URL too.
+  const byUrl = /^https?:\/\//i.test(name) ? findPodNameByUrl(name) : undefined;
+  const pod = config.pods[byUrl ?? name];
   if (!pod) throw podNotFoundError(name);
   _podOverride = pod;
   return pod;
