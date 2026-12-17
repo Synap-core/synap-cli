@@ -81,6 +81,7 @@ import { formatLaneLine, resolveWorkspaceName, type LaneReport } from "../lib/ca
 import {
   isDegraded,
   degradedMessage,
+  podSaid,
   readCaptureExecute,
   formatWorkspaceRouting,
   formatPendingWorkspaceSwitch,
@@ -984,6 +985,11 @@ export interface ItemOutcome {
    */
   degradedReason?: string;
   /**
+   * What the pod said about the degraded read, in its own words (`podSaid`:
+   * the extraction's warning), printed instead of a guessed cause.
+   */
+  degradedSaid?: string;
+  /**
    * What happened to the ORIGINAL file under `--keep-raw`. Absent when nothing
    * was kept. Never collapsed to a boolean: `denied` (policy said no) and
    * `failed` (storage broke) are different problems, and `proposed` means the
@@ -1055,7 +1061,19 @@ export function degradedOutcome(
     workspaceId,
     projectId,
     ...(res.degradedReason ? { degradedReason: res.degradedReason } : {}),
+    ...(podSaid(res) ? { degradedSaid: podSaid(res) } : {}),
   };
+}
+
+/** The degraded line of an outcome: its reason, and what the pod said. */
+function outcomeDegradedMessage(o: ItemOutcome): string {
+  return degradedMessage({
+    degraded: true,
+    degradedReason: o.degradedReason,
+    ...(o.degradedSaid
+      ? { extraction: { kind: "file", extractor: "pod", warnings: [o.degradedSaid] } }
+      : {}),
+  } as StructureResult);
 }
 
 /**
@@ -2592,7 +2610,7 @@ export function attachmentLine(o: ItemOutcome): string | null {
     case "dry-run":
       return `${o.label}: would create ${o.entities ?? 0} (dry run)`;
     case "degraded":
-      return `${o.label}: failed — ${degradedMessage({ degraded: true, degradedReason: o.degradedReason } as StructureResult)}`;
+      return `${o.label}: failed — ${outcomeDegradedMessage(o)}`;
     default:
       // skipped / failed already said their line where they happened.
       return null;
@@ -2724,9 +2742,7 @@ export function importSummaryLines(
     (o) =>
       `✗ ${displayLabel(o)}: ${
         o.error ??
-        (o.degradedReason
-          ? degradedMessage({ degraded: true, degradedReason: o.degradedReason } as StructureResult)
-          : "unknown error")
+        (o.degradedReason ? outcomeDegradedMessage(o) : "unknown error")
       }`
   );
   for (const row of cappedList(failedRows)) dim(row);

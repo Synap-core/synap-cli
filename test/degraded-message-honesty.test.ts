@@ -42,6 +42,9 @@ const POD_REASONS = [
   "is_empty_result",
   // IS spend guard (routes/structure.ts) — a named, recoverable refusal.
   "llm_budget_exceeded",
+  // The pod's own: an AVIF / HEIC photo the image model does not read,
+  // told by its bytes (backend capture-file-media.ts).
+  "image_format_not_read",
 ] as const;
 
 const ALL_REASONS = [...IS_REASONS, ...POD_REASONS];
@@ -54,6 +57,7 @@ const PERMANENT_STATES = [
   "unsupported_type",
   "docx_empty",
   "html_empty",
+  "image_format_not_read",
 ] as const;
 
 describe("degraded copy: never leak a token, never lie about retrying", () => {
@@ -108,6 +112,51 @@ describe("degraded copy: never leak a token, never lie about retrying", () => {
     expect(msg).not.toContain("ocr_budget_exhausted");
     expect(msg).not.toContain("undefined");
     expect(msg.length).toBeGreaterThan(20);
+  });
+
+  it("a failed vision step says what the pod said, never an assumed outage (finding be596c79)", () => {
+    // The measured case: the model read other images and refused an AVIF
+    // named .png; the line said the AI could not be reached.
+    const failed = degradedMessage({
+      degraded: true,
+      degradedReason: "vision_provider_failed",
+      extraction: {
+        kind: "image",
+        extractor: "vision",
+        warnings: ["The vision model could not read the photo; it can be rerun later"],
+      },
+    });
+    expect(failed).toContain(
+      "The pod says: The vision model could not read the photo; it can be rerun later."
+    );
+    expect(failed).not.toMatch(/outage|couldn't reach|unfunded/i);
+    // With no words from the pod, still no outage claimed.
+    const bare = degradedMessage({ degraded: true, degradedReason: "vision_provider_failed" });
+    expect(bare).not.toMatch(/outage|couldn't reach|unfunded/i);
+    expect(bare).toContain("nothing was created");
+
+    const format = degradedMessage({
+      degraded: true,
+      degradedReason: "image_format_not_read",
+      extraction: {
+        kind: "image",
+        extractor: "vision",
+        warnings: [
+          "winesafeTech.png is an AVIF image (its name says image/png), a format the image model does not read: kept as this import's source, its picture is not described. Save it as PNG or JPEG to have it read.",
+        ],
+      },
+    });
+    expect(format).toContain("winesafeTech.png is an AVIF image");
+    expect(format).not.toMatch(/outage|retry/i);
+  });
+
+  it("never echoes a machine token the pod put where its words go", () => {
+    const msg = degradedMessage({
+      degraded: true,
+      degradedReason: "vision_provider_failed",
+      extraction: { kind: "image", extractor: "vision", warnings: ["media_processing_failed"] },
+    });
+    expect(msg).not.toContain("media_processing_failed");
   });
 
   it("handles a missing reason without inventing a cause", () => {

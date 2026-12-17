@@ -1,5 +1,10 @@
 import { describe, it, expect } from "vitest";
-import { importExitCode, degradedOutcome, type ItemOutcome } from "../src/commands/import.js";
+import {
+  attachmentLine,
+  importExitCode,
+  degradedOutcome,
+  type ItemOutcome,
+} from "../src/commands/import.js";
 
 const o = (status: ItemOutcome["status"]): { status: ItemOutcome["status"] } => ({ status });
 
@@ -69,5 +74,31 @@ describe("degradedOutcome carries degradedReason into --json", () => {
   it("omits the key entirely when the server sent no reason (no invented cause)", () => {
     const outcome: ItemOutcome = degradedOutcome("note.md", { degraded: true }, "ws-1", null);
     expect("degradedReason" in outcome).toBe(false);
+  });
+});
+
+describe("an attachment's failed read says what the pod said (finding be596c79)", () => {
+  it("carries the pod's words onto the outcome and prints them, not an outage", () => {
+    const outcome = degradedOutcome(
+      "5. Projects/Started projects/WineSafe/winesafeTech.png",
+      {
+        degraded: true,
+        degradedReason: "image_format_not_read",
+        extraction: {
+          kind: "image",
+          extractor: "vision",
+          warnings: [
+            "winesafeTech.png is an AVIF image (its name says image/png), a format the image model does not read: kept as this import's source, its picture is not described. Save it as PNG or JPEG to have it read.",
+          ],
+        },
+      },
+      null,
+      null
+    );
+    expect(outcome.degradedReason).toBe("image_format_not_read");
+    expect(outcome.degradedSaid).toMatch(/^winesafeTech\.png is an AVIF image/);
+    const line = attachmentLine(outcome);
+    expect(line).toContain("winesafeTech.png is an AVIF image");
+    expect(line).not.toMatch(/outage|couldn't reach/i);
   });
 });
