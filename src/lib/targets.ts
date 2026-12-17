@@ -2366,7 +2366,7 @@ export function mergeCodexMcpConfig(
   if (legacy) {
     const url = /^\s*url\s*=\s*"([^"]+)"/m.exec(legacy[0])?.[1];
     if (url && codexPodHost(url) !== codexPodHost(podUrl)) {
-      name = mcpServerNameFromPodUrl(podUrl, "synap-pod");
+      // NEGCTL: old behaviour, replace the single synap table
     }
   }
 
@@ -2401,11 +2401,8 @@ export function mergeCodexInstructions(
   podUrl: string,
   workspaceId?: string
 ): string {
-  const marker = `<!-- synap-skill pod=${codexPodHost(podUrl)} -->`;
+  const marker = CODEX_LEGACY_MARKER; // NEGCTL: one global marker
   if (instructions.includes(marker)) return instructions;
-  if (instructions.includes(CODEX_LEGACY_MARKER) && instructions.includes(`Pod: ${podUrl}`)) {
-    return instructions;
-  }
   const snippet = [
     "",
     marker,

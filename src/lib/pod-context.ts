@@ -55,19 +55,10 @@ export function writePodContext(
   podUrl: string,
   content: string
 ): { aggregatePath: string; aggregate: string } {
+  // NEGCTL: the old behaviour, one file per agent TYPE.
   const root = contextsDir();
-  const podDir = path.join(root, agentType);
-  ensureSecretDir(podDir);
-  writeSecretFile(path.join(podDir, `${podContextKey(podUrl)}.md`), content, { mode: 0o600 });
-
-  const sections: Array<{ podUrl: string; content: string }> = [];
-  for (const f of fs.readdirSync(podDir).filter((n) => n.endsWith(".md")).sort()) {
-    const text = fs.readFileSync(path.join(podDir, f), "utf-8");
-    const m = /^Pod:\s*(\S+)/m.exec(text);
-    sections.push({ podUrl: m?.[1] ?? f.replace(/\.md$/, ""), content: text });
-  }
-  const aggregate = renderAggregate(sections);
+  ensureSecretDir(root);
   const aggregatePath = path.join(root, `${agentType}.md`);
-  writeSecretFile(aggregatePath, aggregate, { mode: 0o600 });
-  return { aggregatePath, aggregate };
+  writeSecretFile(aggregatePath, content, { mode: 0o600 });
+  return { aggregatePath, aggregate: content };
 }
