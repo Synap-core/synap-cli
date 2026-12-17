@@ -481,6 +481,7 @@ export type DegradedReason =
   | "docx_empty"
   | "html_empty"
   | "unsupported_type"
+  | "image_format_not_read"
   | (string & {});
 
 /**
@@ -540,8 +541,17 @@ export function describeDegradedReason(reason: DegradedReason | undefined): {
     case "vision_provider_failed":
       return {
         title: "Couldn't reach the AI that reads images",
+        // Not an outage by default: a model that reads other images refuses
+        // one in a format it does not take (finding be596c79). What the pod
+        // said is printed beside this (`degradedMessage`).
         detail:
-          "A vision model is configured but the call failed (an outage, an unfunded key or an unknown model). Re-run this import later; `synap doctor` checks the pod.",
+          "A vision model is set up, but it did not read this image. If other images read fine, check this file is a PNG, JPEG, GIF or WebP image; else `synap doctor` checks the pod, then re-run this import.",
+      };
+    case "image_format_not_read":
+      return {
+        title: "The image model doesn't read this image's format",
+        detail:
+          "It reads PNG, JPEG, GIF and WebP; this file is another format (such as AVIF or HEIC). Save it as PNG or JPEG and re-run this import, or keep it as a file with `synap upload <file>`.",
       };
     case "image_missing_binary":
       return {
@@ -614,5 +624,32 @@ export function describeDegradedReason(reason: DegradedReason | undefined): {
  */
 export function degradedMessage(res: StructureResult): string {
   const { title, detail } = describeDegradedReason(res.degradedReason);
-  return `${title} — nothing was created. ${detail}`;
+  const said = podSaid(res);
+  // A vision step that failed is not assumed to be an outage: the pod says
+  // why when it knows (finding be596c79: an AVIF named .png was refused by a
+  // working model, and this line said the AI could not be reached).
+  const lead =
+    res.degradedReason === "vision_provider_failed"
+      ? "The AI that reads images did not read this one"
+      : title;
+  return said
+    ? `${lead} — nothing was created. The pod says: ${said} ${detail}`
+    : `${lead} — nothing was created. ${detail}`;
+}
+
+/**
+ * What the pod said about a degraded read, in its own words: the
+ * extraction's first warning (the Intelligence Service's or the pod's own,
+ * e.g. "winesafeTech.png is an AVIF image …"). A sentence for a person, never
+ * a machine token; absent when the pod said none.
+ */
+export function podSaid(res: Pick<StructureResult, "extraction">): string | undefined {
+  const first = res.extraction?.warnings?.find(
+    (w) => typeof w === "string" && w.trim() !== ""
+  );
+  if (!first) return undefined;
+  const text = first.trim();
+  // A raw token is not words (the honesty rule: never a token at a person).
+  if (/^[a-z]+(?:_[a-z]+)+$/.test(text)) return undefined;
+  return /[.!?]$/.test(text) ? text : `${text}.`;
 }
