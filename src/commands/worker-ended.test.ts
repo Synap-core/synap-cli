@@ -57,7 +57,7 @@ function pod(room: Array<Record<string, unknown>> = [], item: Record<string, unk
         return { isError: false, text: JSON.stringify({ startHere: { handedToYou: { count: 1, items: [item] } } }), headers: new Headers() };
       }
       if (tool === "synap_get_session") {
-        return { isError: false, text: JSON.stringify({ session: { id: S, goal: "g", channelId: "room-1" }, outcomes: { status: "ok", outcomes: [] } }) };
+        return { isError: false, text: JSON.stringify({ session: { id: S, goal: "g", channelId: "room-1", work: "code" }, outcomes: { status: "ok", outcomes: [] } }) };
       }
       if (tool === "synap_get_thread_context") return { isError: false, text: JSON.stringify({ messages: room }) };
       return { isError: false, text: "{}" };

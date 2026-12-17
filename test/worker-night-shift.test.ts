@@ -94,7 +94,7 @@ function stubPod(sessions: Record<string, { goal: string; outcomes: unknown }>):
       }
       if (tool === "synap_get_session") {
         const s = sessions[args.sessionId as string];
-        return { isError: false, text: JSON.stringify({ session: { id: args.sessionId, channelId: null }, outcomes: s.outcomes }) };
+        return { isError: false, text: JSON.stringify({ session: { id: args.sessionId, channelId: null, work: "code" }, outcomes: s.outcomes }) };
       }
       throw new Error(`unexpected tool ${tool}`);
     },

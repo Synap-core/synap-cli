@@ -758,7 +758,6 @@ import {
   ASK_WAIT_MINUTES,
   buildWorkFolderPrompt,
   CODE_OUTPUT_KINDS,
-  REPO_PARAM_KEYS,
   sessionProtocol,
   workFolderFor,
 } from "./worker.js";
@@ -785,19 +784,24 @@ describe("sessionProtocol: which protocol a handed session gets", () => {
     expect(sessionProtocol(read({ playbookId: "pb", metadata: {}, stages: [] }))).toBe("work-folder");
   });
 
-  it("an ad-hoc hand-off (no playbook) keeps the code protocol, whatever it declares", () => {
-    expect(sessionProtocol(read({ playbookId: null }))).toBe("code");
-    expect(sessionProtocol(read({}))).toBe("code");
-    expect(sessionProtocol(read({ playbookId: null, expectedOutputs: [{ kind: "document", label: "Report" }] }))).toBe("code");
+  it("the default is general work: an ad-hoc hand-off (no playbook) with no code context gets the work folder (founder, 17 Dec 2026)", () => {
+    expect(sessionProtocol(read({ playbookId: null }))).toBe("work-folder");
+    expect(sessionProtocol(read({}))).toBe("work-folder");
+    expect(sessionProtocol(read({ playbookId: null, expectedOutputs: [{ kind: "document", label: "Report" }] }))).toBe("work-folder");
   });
 
-  it("a playbook run whose params name a repo or a branch is code (the keys the dispatch path mounts)", () => {
-    expect([...REPO_PARAM_KEYS]).toEqual(["repo", "repos", "branch"]);
-    for (const params of [{ repo: "Synap-core/backend" }, { repos: ["Synap-core/synap-cli"] }, { branch: "fix/x" }]) {
-      expect(sessionProtocol(read({ ...produceContent, metadata: { params } })), JSON.stringify(params)).toBe("code");
+  it("an ad-hoc hand-off is code when it names its code deliverable, as the pod reads it (`kind`, else a template's `type`)", () => {
+    for (const kind of CODE_OUTPUT_KINDS) {
+      expect(sessionProtocol(read({ playbookId: null, expectedOutputs: [{ kind, label: "x" }] })), kind).toBe("code");
     }
-    // Blank values name nothing.
-    expect(sessionProtocol(read({ ...produceContent, metadata: { params: { repo: " ", repos: [] } } }))).toBe("work-folder");
+    expect(sessionProtocol(read({ playbookId: null, expectedOutputs: [{ type: "pull_request", label: "x" }] }))).toBe("code");
+  });
+
+  it("run params are never read, as on the pod: a repo or a branch in them does not make a session code", () => {
+    for (const params of [{ repo: "Synap-core/backend" }, { repos: ["Synap-core/synap-cli"] }, { branch: "fix/x" }]) {
+      expect(sessionProtocol(read({ ...produceContent, metadata: { params } })), JSON.stringify(params)).toBe("work-folder");
+      expect(sessionProtocol(read({ playbookId: null, metadata: { params } })), `ad-hoc ${JSON.stringify(params)}`).toBe("work-folder");
+    }
   });
 
   it("a playbook run declaring a code deliverable — on the session or on ANY stage — is code", () => {
@@ -812,10 +816,12 @@ describe("sessionProtocol: which protocol a handed session gets", () => {
     const seen: string[] = [];
     // A code-declared playbook run with no code deliverable and no repo: inference says work-folder.
     expect(sessionProtocol(read({ ...produceContent, work: "code" }), (s) => seen.push(s))).toBe("code");
-    // A work-folder-declared session with no playbook: inference says code.
-    expect(sessionProtocol(read({ playbookId: null, work: "work-folder" }), (s) => seen.push(s))).toBe("work-folder");
-    // Declared work-folder beats a repo param and a code deliverable.
-    const codey = { ...produceContent, work: "work-folder", metadata: { params: { repo: "r" } }, expectedOutputs: [{ kind: "pull_request", label: "x" }] };
+    // A work-folder-declared session with no playbook that names a pull request: inference says code.
+    expect(
+      sessionProtocol(read({ playbookId: null, work: "work-folder", expectedOutputs: [{ kind: "pull_request", label: "x" }] }), (s) => seen.push(s))
+    ).toBe("work-folder");
+    // Declared work-folder beats a code deliverable.
+    const codey = { ...produceContent, work: "work-folder", expectedOutputs: [{ kind: "pull_request", label: "x" }] };
     expect(sessionProtocol(read(codey), (s) => seen.push(s))).toBe("work-folder");
     expect(seen).toEqual(["declared", "declared", "declared"]);
   });
@@ -823,7 +829,7 @@ describe("sessionProtocol: which protocol a handed session gets", () => {
   it("an absent or unknown work falls back to inference, and says so", () => {
     const seen: string[] = [];
     expect(sessionProtocol(read(produceContent), (s) => seen.push(s))).toBe("work-folder");
-    expect(sessionProtocol(read({ playbookId: null }), (s) => seen.push(s))).toBe("code");
+    expect(sessionProtocol(read({ playbookId: null }), (s) => seen.push(s))).toBe("work-folder");
     expect(sessionProtocol(read({ ...produceContent, work: "playbook" }), (s) => seen.push(s))).toBe("work-folder");
     expect(seen).toEqual(["inferred", "inferred", "inferred"]);
   });

@@ -145,7 +145,7 @@ function pod() {
       }
       if (tool === "synap_get_session") {
         const outcomes = state.design ? [{ key: "design", kind: "design", label: "Design" }] : [];
-        return { isError: false, text: JSON.stringify({ session: { id: S, goal: "g", channelId: "room-1" }, outcomes: { status: "ok", outcomes } }) };
+        return { isError: false, text: JSON.stringify({ session: { id: S, goal: "g", channelId: "room-1", work: "code" }, outcomes: { status: "ok", outcomes } }) };
       }
       if (tool === "synap_get_thread_context") return { isError: false, text: JSON.stringify({ messages: state.room }) };
       return { isError: false, text: "{}" };
