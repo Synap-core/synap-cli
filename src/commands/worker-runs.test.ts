@@ -81,7 +81,7 @@ afterEach(() => {
 
 const handed = (...ids: string[]) =>
   JSON.stringify({ startHere: { pendingReview: { count: 0 }, handedToYou: { count: ids.length, items: ids.map((id) => ({ id, goal: "g" })) } } });
-const sessionText = JSON.stringify({ session: { id: "s", goal: "g" }, outcomes: { status: "ok", outcomes: [] } });
+const sessionText = JSON.stringify({ session: { id: "s", goal: "g", work: "code" }, outcomes: { status: "ok", outcomes: [] } });
 
 const mk = (
   ids: string[],
@@ -155,7 +155,7 @@ describe("a code run gets a tree folder of its own", () => {
   it("without the App a code run is REFUSED: nothing claimed or started, one room line, and the waker skips it", async () => {
     const posts: Array<Record<string, unknown>> = [];
     const claims: string[] = [];
-    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1" }, outcomes: { status: "ok", outcomes: [] } });
+    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1", work: "code" }, outcomes: { status: "ok", outcomes: [] } });
     const { worker, lines } = mk([SIDS.aaaaaaaa], {}, { session, posts, claims });
     expect((await worker.tick()).launched).toBe(0);
     expect((await worker.tick()).launched).toBe(0); // the refusal stands: not read or said again
@@ -175,7 +175,7 @@ describe("a code run gets a tree folder of its own", () => {
 
   it("a refusal its room could not hear is still kept: the waker does not wake the agent for it every poll", async () => {
     // No room on the session: the post fails.
-    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g" }, outcomes: { status: "ok", outcomes: [] } });
+    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", work: "code" }, outcomes: { status: "ok", outcomes: [] } });
     const { worker } = mk([SIDS.aaaaaaaa], {}, { session });
     expect((await worker.tick()).launched).toBe(0);
     expect(worker.state.refused?.[SIDS.aaaaaaaa]?.why).toBe("github");
@@ -183,7 +183,7 @@ describe("a code run gets a tree folder of its own", () => {
   });
 
   it("once the App is set up, the refused code session starts on its own: the waker wakes it at its next poll, and its worker launches it", async () => {
-    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1" }, outcomes: { status: "ok", outcomes: [] } });
+    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1", work: "code" }, outcomes: { status: "ok", outcomes: [] } });
     const posts: Array<Record<string, unknown>> = [];
     const first = mk([SIDS.aaaaaaaa], {}, { session, posts });
     expect((await first.worker.tick()).launched).toBe(0);
@@ -211,7 +211,7 @@ describe("a code run gets a tree folder of its own", () => {
   it("an unusable App file unblocks nothing: the waker still skips the refused session, and a worker starting on it stays refused and says why once", async () => {
     const appFile = path.join(home, ".config", "synap-agent-app.env");
     fs.mkdirSync(path.dirname(appFile), { recursive: true });
-    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1" }, outcomes: { status: "ok", outcomes: [] } });
+    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1", work: "code" }, outcomes: { status: "ok", outcomes: [] } });
     const takes = new Set(["code", "work-folder"] as const);
     // Junk, then an id whose key file is not there: neither is an App.
     fs.writeFileSync(appFile, "not an app\n", { mode: 0o600 });
@@ -230,7 +230,7 @@ describe("a code run gets a tree folder of its own", () => {
   });
 
   it("a long-running worker finds an App set up after it started, and launches the code session it refused at the next tick", async () => {
-    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1" }, outcomes: { status: "ok", outcomes: [] } });
+    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1", work: "code" }, outcomes: { status: "ok", outcomes: [] } });
     let app: { get(): Promise<string> } | undefined;
     const { worker, lines } = mk([SIDS.aaaaaaaa], { findGithubApp: () => app }, { session });
     expect((await worker.tick()).launched).toBe(0);
@@ -282,6 +282,30 @@ describe("a code run gets a tree folder of its own", () => {
     expect(probed).toMatch(/ssh=ssh -F \/dev\/null .*IdentityAgent=none.*IdentityFile=\/dev\/null/);
     expect(probed).not.toContain("password="); // no helper of the person's is asked
     expect(posts.filter((p) => String(p.idempotencyKey).startsWith("worker-no-github"))).toEqual([]);
+  });
+
+  it("without the App, an ad-hoc session that names no code (a pod that sends no work type) is general work: launched, never refused (founder, 17 Dec 2026)", async () => {
+    const session = JSON.stringify({
+      session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1", playbookId: null, expectedOutputs: [{ kind: "document", label: "Plan" }] },
+      outcomes: { status: "ok", outcomes: [] },
+    });
+    const posts: Array<Record<string, unknown>> = [];
+    const { worker } = mk([SIDS.aaaaaaaa], {}, { session, posts });
+    expect((await worker.tick()).launched).toBe(1);
+    await worker.waitForChildren();
+    expect(worker.state.refused?.[SIDS.aaaaaaaa]).toBeUndefined();
+    expect(worker.state.runs[SIDS.aaaaaaaa]).toMatchObject({ protocol: "work-folder" });
+    expect(posts.filter((p) => String(p.idempotencyKey).startsWith("worker-no-github"))).toEqual([]);
+  });
+
+  it("CONTROL: the same session naming its pull request is code work, refused without the App", async () => {
+    const session = JSON.stringify({
+      session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1", playbookId: null, expectedOutputs: [{ kind: "pull_request", label: "PR" }] },
+      outcomes: { status: "ok", outcomes: [] },
+    });
+    const { worker } = mk([SIDS.aaaaaaaa], {}, { session });
+    expect((await worker.tick()).launched).toBe(0);
+    expect(worker.state.refused?.[SIDS.aaaaaaaa]?.why).toBe("github");
   });
 
   it("a failing App token does not launch the run, and does not record it (retried next tick)", async () => {

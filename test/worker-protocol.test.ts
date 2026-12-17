@@ -42,9 +42,9 @@ const fakeRuns = () =>
     : [];
 
 const outcomes = { status: "ok", outcomes: [] };
-/** An ad-hoc hand-off, and a Produce Content run (content-os.yaml shape). */
+/** An ad-hoc code hand-off (the pod declares it code), and a Produce Content run (content-os.yaml shape). */
 const SESSIONS: Record<string, Record<string, unknown>> = {
-  [CODE]: { id: CODE, goal: "fix the bug", playbookId: null, channelId: "room-code" },
+  [CODE]: { id: CODE, goal: "fix the bug", playbookId: null, work: "code", channelId: "room-code" },
   [RUN]: {
     id: RUN,
     goal: "Produce Content for Launch reel",

@@ -997,16 +997,15 @@ export const CODE_OUTPUT_KINDS = ["pull_request", "branch", "code"] as const;
  * not send it yet (an older one) is read by inference, below. `onSource` is
  * told which of the two decided.
  *
- * Inference: a session that runs NO playbook is an ad-hoc hand-off ("start this on my
- * devbox"): the code protocol, exactly as before protocols existed. A PLAYBOOK
- * RUN (`session.playbookId`) is a process over pod data — Produce Content's
- * video edit, a CRM list, an interview — and gets the work-folder protocol,
- * unless it carries code context: a repo or branch in its run params
- * (`session.metadata.params`, read the same way the dispatch path reads them)
- * or a code deliverable declared on the session or on any of its stages
- * (`expectedOutputs`, `stages[].expectedOutputs`), so a code playbook stays
- * code from its first stage on. The goal text is never read. An unreadable
- * session THROWS: it is not "a code session".
+ * Inference: the default is general work, never code (founder, 17 Dec 2026,
+ * the pod's own rule `sessionWorkProtocol`): a session, with or without a
+ * playbook, gets the work-folder protocol unless it carries code context: a
+ * repo or branch in its run params (`session.metadata.params`, read the same
+ * way the dispatch path reads them) or a code deliverable declared on the
+ * session or on any of its stages (`expectedOutputs`, `stages[].expectedOutputs`),
+ * so a code playbook stays code from its first stage on, and an ad-hoc
+ * hand-off is code when it names the pull request it makes. The goal text is
+ * never read. An unreadable session THROWS: it is not "a work-folder session".
  */
 export function sessionProtocol(getSessionText: string, onSource?: (source: "declared" | "inferred") => void): WorkerProtocol {
   let data: unknown;
@@ -1022,7 +1021,6 @@ export function sessionProtocol(getSessionText: string, onSource?: (source: "dec
   }
   const s = d.session as {
     work?: unknown;
-    playbookId?: unknown;
     metadata?: { params?: Record<string, unknown> } | null;
     expectedOutputs?: unknown;
     stages?: unknown;
@@ -1032,7 +1030,6 @@ export function sessionProtocol(getSessionText: string, onSource?: (source: "dec
     return s.work as WorkerProtocol;
   }
   onSource?.("inferred");
-  if (typeof s.playbookId !== "string" || !s.playbookId) return "code";
 
   const params = s.metadata?.params;
   const named = (v: unknown) =>
@@ -1054,7 +1051,7 @@ export function sessionProtocol(getSessionText: string, onSource?: (source: "dec
 
 /** The one room line a session gets when this worker does not take its protocol. */
 export function refusedProtocolLine(protocol: WorkerProtocol, takes: ReadonlySet<WorkerProtocol>): string {
-  const kind = protocol === "code" ? "code work (a session with no playbook, or a repo, branch or pull request to make)" : "a playbook run over pod data";
+  const kind = protocol === "code" ? "code work (a repository, branch or pull request to make)" : "work over pod data (no code)";
   return `This computer's worker does not take ${kind}: it takes ${[...takes].join(" and ")} runs only. Nothing was launched. Hand this session to an agent on a computer that runs ${protocol === "code" ? "code (the devbox)" : "playbook runs"}.`;
 }
 

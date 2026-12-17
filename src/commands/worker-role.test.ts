@@ -58,7 +58,7 @@ function pod(handed: Record<string, unknown>) {
     async call(tool, args = {}) {
       if (tool === "synap_orient") return { isError: false, text: JSON.stringify({ startHere: { handedToYou: state.handed } }) };
       if (tool === "synap_get_session") {
-        return { isError: false, text: JSON.stringify({ session: { id: S, goal: "g", channelId: "room-1" }, outcomes: { status: "ok", outcomes: [] } }) };
+        return { isError: false, text: JSON.stringify({ session: { id: S, goal: "g", channelId: "room-1", work: "code" }, outcomes: { status: "ok", outcomes: [] } }) };
       }
       if (tool === "synap_get_thread_context") return { isError: false, text: JSON.stringify({ messages: [] }) };
       if (tool === "synap_post_message") posts.push(args);

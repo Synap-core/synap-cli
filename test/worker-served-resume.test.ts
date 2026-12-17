@@ -126,7 +126,7 @@ function stubPod(
         return {
           isError: false,
           text: JSON.stringify({
-            session: { id, goal: "g", playbookId: null, channelId: `room-${id.slice(0, 8)}` },
+            session: { id, goal: "g", playbookId: null, work: "code", channelId: `room-${id.slice(0, 8)}` },
             // The lean read (backend#932) says whose each outcome is and whether it was withdrawn.
             outcomes: {
               status: outcomesStatus,
