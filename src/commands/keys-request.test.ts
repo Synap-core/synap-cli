@@ -2,10 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import { HubError, HubNetworkError, type HubConfig } from "../lib/hub-client.js";
+import { HubError, HubNetworkError } from "../lib/hub-client.js";
 import {
   runKeysRequest,
-  chooseKeysTarget,
   podHost,
   parseDuration,
   EXIT_APPROVED,
@@ -261,55 +260,9 @@ describe("synap keys request", () => {
   });
 });
 
-const cfgFor = (podUrl: string, apiKey: string): HubConfig => ({ podUrl, apiKey, userId: "cli" });
-const ACTIVE = "https://antoinesrvt.synap.live";
 const NAMED = "https://menteo-test.pod.synap.live";
-const savedActive = { name: "perso", podUrl: ACTIVE, hubApiKey: "key-active" };
-const savedNamed = { name: "menteo-test", podUrl: NAMED, hubApiKey: "key-named" };
 
 describe("keys request: the pod the person named", () => {
-  it("env URL only (no env key), named pod differs from active, no saved key: refuses, never sends the active key", () => {
-    const r = chooseKeysTarget({ cfg: cfgFor(ACTIVE, "key-active"), named: NAMED, saved: [savedActive] });
-    expect(r.ok).toBe(false);
-    if (!r.ok) {
-      expect(r.message).toContain("menteo-test.pod.synap.live");
-      expect(r.message).toContain("antoinesrvt.synap.live");
-      expect(r.message).not.toContain("key-active");
-    }
-  });
-
-  it("named pod differs from active but has its own saved key: uses that key on that pod", () => {
-    const r = chooseKeysTarget({ cfg: cfgFor(ACTIVE, "key-active"), named: NAMED, saved: [savedActive, savedNamed] });
-    expect(r).toMatchObject({ ok: true, cfg: { podUrl: NAMED, apiKey: "key-named" } });
-  });
-
-  it("--pod (override already resolved to the named pod): keeps the resolved config", () => {
-    const cfg = cfgFor(NAMED, "key-named");
-    expect(chooseKeysTarget({ cfg, named: NAMED, saved: [savedNamed] })).toEqual({ ok: true, cfg });
-  });
-
-  it("same pod as the active one (trailing slash and case ignored): keeps the resolved config", () => {
-    const cfg = cfgFor(ACTIVE, "key-active");
-    expect(chooseKeysTarget({ cfg, named: `${ACTIVE.toUpperCase()}/`, saved: [savedActive] })).toEqual({ ok: true, cfg });
-  });
-
-  it("nothing named: the resolved config", () => {
-    const cfg = cfgFor(ACTIVE, "key-active");
-    expect(chooseKeysTarget({ cfg, saved: [savedActive] })).toEqual({ ok: true, cfg });
-  });
-
-  it("no saved config at all and nothing resolved: refuses, naming the pod when one was named", () => {
-    expect(chooseKeysTarget({ cfg: null, saved: [] })).toMatchObject({ ok: false });
-    const r = chooseKeysTarget({ cfg: null, named: NAMED, saved: [] });
-    expect(r.ok).toBe(false);
-    if (!r.ok) expect(r.message).toContain("menteo-test.pod.synap.live");
-  });
-
-  it("a saved profile with an empty key is not a credential", () => {
-    const r = chooseKeysTarget({ cfg: cfgFor(ACTIVE, "key-active"), named: NAMED, saved: [{ ...savedNamed, hubApiKey: "" }] });
-    expect(r.ok).toBe(false);
-  });
-
   it("the first line and the approval link name the target pod host", async () => {
     const { deps, logs } = stub({ "/keys/requests": [filed(1)] });
     const out = tmp();

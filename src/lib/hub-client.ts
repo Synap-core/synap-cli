@@ -755,6 +755,38 @@ export function agentPodUrl(agent: Pick<AgentProfile, "podName">): string {
   return podProfile?.config.podUrl ?? getActivePodConfig()?.podUrl ?? "";
 }
 
+const sameUrl = (a: string, b: string) => a.trim().replace(/\/+$/, "").toLowerCase() === b.trim().replace(/\/+$/, "").toLowerCase();
+
+/** The host a person recognises a pod by; the URL itself when it does not parse. */
+function hostOf(podUrl: string): string {
+  try {
+    return new URL(podUrl).host;
+  } catch {
+    return podUrl;
+  }
+}
+
+/**
+ * SYNAP_POD_URL names a pod but SYNAP_HUB_API_KEY is not set: the key must be
+ * one saved FOR that pod. A saved profile with that URL (trailing slash and
+ * case ignored; the active one first), else nothing, never the active pod's
+ * key sent to the pod that was named. A profile with an empty key is no
+ * credential. Throws, naming both hosts, when no saved key fits.
+ */
+function savedProfileForNamedPod(envPod: string) {
+  const profiles = listPodProfiles();
+  const match = [...profiles]
+    .sort((a, b) => Number(b.active) - Number(a.active))
+    .find((p) => sameUrl(p.config.podUrl, envPod) && p.config.hubApiKey);
+  if (match) return match.config;
+  const active = profiles.find((p) => p.active);
+  const other = active ? `the saved active pod is ${hostOf(active.config.podUrl)} and its key is not sent to another pod` : "no pod is saved";
+  throw new Error(
+    `SYNAP_POD_URL names ${hostOf(envPod)} but no key is saved for it; ${other}. ` +
+      `Save one with: synap pods add, or set SYNAP_HUB_API_KEY with SYNAP_POD_URL.`
+  );
+}
+
 export async function resolveHubConfig(opts?: { podUrl?: string; apiKey?: string }): Promise<HubConfig> {
   // 0. Per-invocation `--pod <name>` override (highest precedence): a single
   //    command targets another saved pod while other agents keep their default.
@@ -880,8 +912,8 @@ export async function resolveHubConfig(opts?: { podUrl?: string; apiKey?: string
       scopes: envScopes ? envScopes.split(",") : undefined,
     };
   }
-  // 4. Active CLI pod profile
-  const config = getActivePodConfig();
+  // 4. Saved pod profile: the one SYNAP_POD_URL names (no key in env), else the active one
+  const config = envPod?.trim() ? savedProfileForNamedPod(envPod) : getActivePodConfig();
   if (!config) throw new Error("No pod configured. Run: synap pods add");
   // Same pod-qualification as step 3: a lens stamped with another pod must not
   // short-circuit `getActiveWorkspaceId()`, which IS cross-pod-safe.
@@ -894,8 +926,8 @@ export async function resolveHubConfig(opts?: { podUrl?: string; apiKey?: string
     // principal (a computer or agent key), not who the pod acts as.
     userId: "cli",
     agentUserId: config.agentUserId || undefined,
-    // session lens › directory lens › global config. (No env rung here: this
-    // branch is only reached when SYNAP_POD_URL is unset.)
+    // session lens › directory lens › global config. (No env rung here: SYNAP_HUB_API_KEY
+    // is unset on this branch; the pod is the active one, or the one SYNAP_POD_URL names.)
     workspaceId:
       activeLens?.workspaceId || activeDirLens?.workspaceId || getActiveWorkspaceId(),
     // Project: same pod-qualification as step 3 (no bare getActiveProjectId).
