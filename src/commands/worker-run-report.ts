@@ -11,10 +11,12 @@ import {
   PROCESS_HEADER,
   RUNNER_STATE_HEADER,
   RUN_EXIT_HEADER,
+  RUN_REASON_HEADER,
   RUN_VERDICT_HEADER,
   SESSION_HEADER,
   claudeCodeConversation,
   clientHeader,
+  encodeRunReason,
   modelHeaders,
   runningHeader,
   workerRunnerHeader,
@@ -34,17 +36,38 @@ import { safeText } from "../lib/term.js";
 export const RUN_MCP_SERVER = "synap-worker";
 
 /**
- * The provider every run's model is served by: Anthropic, on the account's
+ * The provider every CLAUDE run's model is served by: Anthropic, on the account's
  * subscription. By construction of the run's environment (`workerEnv`): no
  * `ANTHROPIC_*` (key, token, base URL) and no provider switch
- * (`RUN_ENV_BLOCKLIST`) reaches it. Reported as `X-Synap-Model-Provider`.
+ * (`RUN_ENV_BLOCKLIST`) reaches it. Reported as `X-Synap-Model-Provider`. A
+ * program engine's run (Codex, Hermes...) names none: the worker does not know
+ * which provider that program uses, and unknown is never "anthropic".
  */
 export const WORKER_MODEL_PROVIDER = "anthropic";
+
+/**
+ * A program engine's run conversation, `<template>:<id>` (`codex:<uuid>`), never
+ * `claude-code:`: its calls are not a Claude Code conversation. The template slug
+ * is the harness when it is one the pod reads (`[a-z][a-z0-9-]{0,31}`), else
+ * `program`. `undefined` for an id that is not a uuid.
+ */
+export function programConversation(template: string, id: string | undefined): string | undefined {
+  const slug = template.trim().toLowerCase();
+  const harness = /^[a-z][a-z0-9-]{0,31}$/.test(slug) && slug !== "claude-code" ? slug : "program";
+  const v = id?.trim();
+  return v && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v) ? `${harness}:${v.toLowerCase()}` : undefined;
+}
 
 /** What one set of worker headers says; every fact is optional, and an absent one sends nothing. */
 export interface RunHeaderFacts {
   /** The run's Claude session id: names the conversation to the pod, one id across resumes. */
   claudeSessionId?: string;
+  /**
+   * A PROGRAM engine's run (its template slug, `codex`): its conversation is
+   * `<template>:<id>` (`programConversation`) and it names no provider. Absent:
+   * a Claude Code run (`claude-code:<id>`, Anthropic).
+   */
+  program?: string;
   /** The launch's process identity (`runProcessIdentity`), sent with `state`: the pod keeps one runner row per process. */
   process?: string;
   state?: "busy" | "ended";
@@ -55,6 +78,8 @@ export interface RunHeaderFacts {
   /** How the run's process ended (`runExit`), on its end report. */
   exit?: string;
   verdict?: VerdictStatus;
+  /** Why, with the verdict (its sentence), as `X-Synap-Run-Reason` (`encodeRunReason`); sent only with a verdict. */
+  reason?: string;
   /** The processes of the runs still alive, on the poll (`X-Synap-Running`, their heartbeat). */
   running?: readonly string[];
 }
@@ -67,15 +92,17 @@ export interface RunHeaderFacts {
  * `once` for a `--once` worker, which never stamps the key served).
  */
 export function workerRunHeaders(f: RunHeaderFacts, mode?: "once"): Record<string, string> {
-  const conversation = claudeCodeConversation(f.claudeSessionId);
+  const conversation = f.program ? programConversation(f.program, f.claudeSessionId) : claudeCodeConversation(f.claudeSessionId);
+  const reason = f.verdict ? encodeRunReason(f.reason) : undefined;
   return {
     ...(conversation ? { [CONVERSATION_HEADER]: conversation } : {}),
     ...(f.process && f.state ? { [PROCESS_HEADER]: f.process, [RUNNER_STATE_HEADER]: f.state } : {}),
     ...(f.sessionId ? { [SESSION_HEADER]: f.sessionId } : {}),
     ...workerRunnerHeader(undefined, mode),
-    ...(f.model ? modelHeaders(f.model.id, WORKER_MODEL_PROVIDER) : {}),
+    ...(f.model ? modelHeaders(f.model.id, f.program ? undefined : WORKER_MODEL_PROVIDER) : {}),
     ...(f.exit ? { [RUN_EXIT_HEADER]: f.exit } : {}),
     ...(f.verdict ? { [RUN_VERDICT_HEADER]: f.verdict } : {}),
+    ...(reason ? { [RUN_REASON_HEADER]: reason } : {}),
     ...runningHeader(f.running ?? []),
   };
 }
@@ -93,8 +120,9 @@ export function runMcpConfig(
    * The focus session the run works (`X-Synap-Session`: the pod records the runner row on it),
    * and how its worker runs (`once` for a `--once` worker), sent with the worker's runner stamp.
    */
-  run: { sessionId?: string; mode?: "once" } = {}
+  run: { sessionId?: string; mode?: "once"; program?: string } = {}
 ): { mcpServers: Record<string, unknown> } {
+  const conversation = run.program ? programConversation(run.program, claudeSessionId) : claudeCodeConversation(claudeSessionId);
   return {
     mcpServers: {
       [RUN_MCP_SERVER]: {
@@ -110,7 +138,8 @@ export function runMcpConfig(
           ...workerRunHeaders(
             {
               claudeSessionId,
-              process: claudeCodeConversation(claudeSessionId) ? processIdentity : undefined,
+              program: run.program,
+              process: conversation ? processIdentity : undefined,
               state: "busy",
               sessionId: run.sessionId,
               model: { id: model },
@@ -138,7 +167,9 @@ export function runEndHeaders(
   rec: Pick<RunRecord, "claudeSessionId" | "process" | "model"> & {
     sessionId?: string;
     exit?: string;
-    verdict?: { status: VerdictStatus };
+    verdict?: { status: VerdictStatus; sentence?: string };
+    /** A program engine's run (its template slug): see `RunHeaderFacts.program`. */
+    program?: string;
   },
   mode?: "once"
 ): Record<string, string> | undefined {
@@ -146,12 +177,14 @@ export function runEndHeaders(
   return workerRunHeaders(
     {
       claudeSessionId: rec.claudeSessionId,
+      program: rec.program,
       process: rec.process,
       state: "ended",
       sessionId: rec.sessionId,
       model: { id: rec.model },
       exit: rec.exit,
       verdict: rec.verdict?.status,
+      reason: rec.verdict?.sentence,
     },
     mode
   );
@@ -166,12 +199,18 @@ export type VerdictStatus = "done" | "blocked" | "failed";
 
 /**
  * `done — <sentence>` (a `workerVerdict`) → its status and sentence; anything
- * else is no verdict. The prompt's own template echoed back
- * (`done | blocked | failed — …`) names no status: it is no verdict either.
+ * else is no verdict. The separator may be a dash, a colon or a bar
+ * (`blocked | <why>`, as Codex writes it, finding cfc61337). The prompt's own
+ * template echoed back (`done | blocked | failed — …`, exactly those three in
+ * that order) names no status: it is no verdict. `done | failed tests fixed`
+ * is `done`, with its sentence.
  */
 export function parseVerdict(verdict: string | undefined): { status: VerdictStatus; sentence: string } | undefined {
-  const m = /^(done|blocked|failed)\b\s*(?:[—–:-]+\s*)?(.*)$/i.exec(verdict?.trim() ?? "");
-  if (!m || m[2].startsWith("|")) return undefined;
+  // Markdown emphasis around the status (`**done** — …`) is not part of it.
+  const text = (verdict?.trim() ?? "").replace(/^([*_]{1,2})(done|blocked|failed)\1/i, "$2");
+  if (/^done\s*\|\s*blocked\s*\|\s*failed\b/i.test(text)) return undefined;
+  const m = /^(done|blocked|failed)\b\s*(?:[—–:|-]+\s*)?(.*)$/i.exec(text);
+  if (!m) return undefined;
   return { status: m[1].toLowerCase() as VerdictStatus, sentence: m[2].trim() };
 }
 
@@ -188,6 +227,32 @@ export function verdictForExit(
   if (v.status !== "done" || exitedOk) return v;
   const how = typeof exitCode === "number" ? `the run exited ${exitCode}` : "the run did not end cleanly";
   return { status: "failed", sentence: `${how}${v.sentence ? `; it said done — ${v.sentence}` : ""}` };
+}
+
+/**
+ * The sentence of a run whose result line names no verdict (`WORKER-RESULT:`
+ * with no `done` / `blocked` / `failed`, or the prompt's template echoed back):
+ * what it said, on one line, at most 300 characters.
+ */
+export function unreadVerdictSentence(line: string): string {
+  const said = line.replace(/\s+/g, " ").trim();
+  return cutLine(`its result line named no verdict: ${said}`, 300);
+}
+
+/**
+ * `line` cut to at most `max` characters, `…` included, by whole code points:
+ * a cut never splits a surrogate pair (an emoji), which would make the reason
+ * a string no header can carry.
+ */
+export function cutLine(line: string, max: number): string {
+  const chars = Array.from(line);
+  return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : line;
+}
+
+/** The last `max` code points of `text`: never half of a surrogate pair. */
+export function lastChars(text: string, max: number): string {
+  const chars = Array.from(text);
+  return chars.length > max ? chars.slice(-max).join("") : text;
 }
 
 /** The one room line a verdict becomes. */
@@ -209,8 +274,7 @@ export function deadRunSentence(rec: Pick<RunRecord, "result" | "exitCode" | "ex
         ? `the run was stopped by ${rec.exitSignal} without a verdict`
         : "the run ended without a verdict";
   const why = (rec.result ?? "").replace(/\s+/g, " ").trim();
-  const line = why ? `${how}: ${why}` : how;
-  return line.length > 300 ? `${line.slice(0, 299)}…` : line;
+  return cutLine(why ? `${how}: ${why}` : how, 300);
 }
 
 // eslint-disable-next-line no-control-regex
@@ -228,7 +292,7 @@ export function scrubRunOutput(text: string, secrets: readonly string[]): string
 
 /** The last `max` characters of scrubbed output, on one line with no control characters. */
 export function outputTail(text: string, max: number): string {
-  return safeText(text).replace(/\s+/g, " ").trim().slice(-max);
+  return lastChars(safeText(text).replace(/\s+/g, " ").trim(), max);
 }
 
 /**
@@ -246,7 +310,7 @@ export function withKeptTrees(result: string | undefined, kept: readonly string[
  * person to judge, never a `done` that would claim a deliverable on prose.
  */
 export function noVerdictLine(program: string, printed: string | undefined, why?: string): string {
-  const tail = (printed ?? "").replace(/\s+/g, " ").trim().slice(-200);
+  const tail = lastChars((printed ?? "").replace(/\s+/g, " ").trim(), 200);
   return `blocked — ${program} ended without a WORKER-RESULT line${why ? ` (${why})` : ""}; ${tail ? `it printed: ${tail}` : "it printed nothing"}`;
 }
 
@@ -265,6 +329,11 @@ export interface PendingSettle {
   verdict?: { status: VerdictStatus; sentence: string };
   /** How the launch's process ended (`runExit`), sent as `X-Synap-Run-Exit`. */
   exit?: string;
+  /**
+   * The launch's program engine (`RunRecord.program`), saved with the end: the end names the
+   * conversation its busy row did, even when the worker restarted under another engine.
+   */
+  program?: string;
   /** The Result post's `idempotencyKey`: a retry returns the post that already landed. */
   key: string;
   attempts: number;
@@ -273,9 +342,10 @@ export interface PendingSettle {
 /**
  * The end a run owes the pod, given what it said and how its process ended:
  * its verdict (`verdictForExit`), or for a run that failed without one a
- * synthesised `failed` (`deadRunSentence`), so a dead run is never silent.
- * `undefined` when there is nothing to tell (no verdict, not failed, and no
- * runner to end).
+ * synthesised `failed` (`deadRunSentence`), so a dead run is never silent; a
+ * result line that names no verdict (`unreadVerdictSentence`) is `blocked`, for
+ * a person to judge, never nothing. `undefined` when there is nothing to tell
+ * (no verdict line, not failed, and no runner to end).
  */
 export function pendingSettle(rec: RunRecord, verdictLine: string | undefined, exitedOk: boolean): PendingSettle | undefined {
   const said = parseVerdict(verdictLine);
@@ -283,12 +353,15 @@ export function pendingSettle(rec: RunRecord, verdictLine: string | undefined, e
     ? verdictForExit(said, exitedOk, rec.exitCode)
     : rec.status === "failed"
       ? { status: "failed" as const, sentence: deadRunSentence(rec) }
-      : undefined;
+      : verdictLine?.trim()
+        ? { status: "blocked" as const, sentence: unreadVerdictSentence(verdictLine) }
+        : undefined;
   if (!verdict && !runEndHeaders(rec)) return undefined;
   const exit = runExit(rec);
   return {
     process: rec.process,
     claudeSessionId: rec.claudeSessionId,
+    ...(rec.program ? { program: rec.program } : {}),
     ...(verdict ? { verdict } : {}),
     ...(exit ? { exit } : {}),
     key: `result:${rec.sessionId}:${rec.process ?? rec.launchedAt ?? rec.startedAt}`,
