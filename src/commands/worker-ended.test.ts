@@ -11,8 +11,18 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { McpCallClient } from "../lib/mcp-call.js";
 import type { RunClaim } from "./worker-claim.js";
-import { createWorker, endedHere, endedRoomLine, MAX_LAUNCH_RETRIES, MAX_RESUMES, reHanded } from "./worker.js";
-import { endedSessionIds, saveState, type RunRecord } from "./worker-state.js";
+import type { WorkerEngine } from "./worker-engine.js";
+import {
+  createWorker,
+  endedHere,
+  endedRoomLine,
+  freshRunSignal,
+  MAX_LAUNCH_RETRIES,
+  MAX_RESUMES,
+  reHanded,
+  signaled,
+} from "./worker.js";
+import { endedSessionIds, loadState, saveState, wakeMark, type RunRecord } from "./worker-state.js";
 import { ENDED_REWAKE_MS, ENDED_SAY_AFTER_MS, REWAKE_MS } from "./worker-timeouts.js";
 import { planWakes, type WakeList } from "./waker.js";
 
@@ -263,7 +273,7 @@ describe("the waker skips a session said to have ended, until it changes", () =>
   const base = { saved: new Map([["a-1", AGENT]]), running: new Set<string>(), now: 10 * DAY };
 
   it("not woken for it, not even after REWAKE_MS; handed back to resume since, or new work: woken", () => {
-    const ended = new Map([["a-1", new Map([[S, false]])]]);
+    const ended = new Map([["a-1", new Map([[S, wakeMark({})]])]]);
     const woken = new Map([["a-1", { sessions: [S], at: base.now - REWAKE_MS }]]);
     expect(planWakes(list(), { ...base, woken }).start).toHaveLength(1); // without the stamp: re-woken
     expect(planWakes(list(), { ...base, woken, ended }).start).toEqual([]);
@@ -272,5 +282,151 @@ describe("the waker skips a session said to have ended, until it changes", () =>
     const more = list();
     more.agents[0]!.sessions.push({ id: "s-new" });
     expect(planWakes(more, { ...base, woken, ended }).start.map((s) => s.reason)).toEqual(["handed s-new"]);
+  });
+});
+
+describe("new input for the agent after its run here ended (finding f426e7ef)", () => {
+  /** A program engine (Hermes): it writes its arguments down and exits at once, leaving no conversation. */
+  const fakeProgram = () => {
+    const bin = path.join(home, "fake-hermes.sh");
+    fs.writeFileSync(bin, `#!/bin/sh\necho "$@" >> "${home}/program-args.log"\nexit 0\n`, { mode: 0o755 });
+    return bin;
+  };
+  const programEngine = (bin: string) =>
+    ({
+      kind: "program",
+      template: "hermes",
+      program: "hermes",
+      programPath: bin,
+      wake: { program: "hermes", args: ["chat", "-q", "{prompt}"], params: {}, envStrip: [] },
+    }) as unknown as WorkerEngine;
+  /** Hermes on session 315206f2: its run ended blocked on a question, no conversation left. */
+  const blocked = (over: Partial<RunRecord> = {}) =>
+    ended({ status: "done", claudeSessionId: undefined, result: "blocked", ...over });
+
+  it("signaled: input newer than the run's end, settle, claim and the last signal used; never a resume item", () => {
+    const now = Date.now();
+    const rec = blocked();
+    expect(signaled(rec, { signalAt: new Date(now - DAY).toISOString() })).toBe(true);
+    expect(signaled(rec, { signalAt: new Date(now - 3 * DAY).toISOString() })).toBe(false);
+    expect(signaled(rec, {})).toBe(false);
+    expect(signaled(rec, { signalAt: new Date(now - DAY).toISOString(), resume: true })).toBe(false);
+    expect(signaled(blocked({ signalSince: new Date(now - DAY / 2).toISOString() }), { signalAt: new Date(now - DAY).toISOString() })).toBe(false);
+    expect(signaled(blocked({ status: "running" }), { signalAt: new Date(now).toISOString() })).toBe(false);
+  });
+
+  it("a fresh run for a run with no conversation; a Claude run is resumed instead (step 3), never started fresh by input", () => {
+    const at = new Date(Date.now() - DAY).toISOString();
+    expect(freshRunSignal(blocked(), { signalAt: at })).toEqual({ at, why: "input" });
+    expect(freshRunSignal(ended(), { signalAt: at })).toBeUndefined();
+    // A re-hand and input: the newer one is used up.
+    const later = new Date(Date.now() - DAY / 2).toISOString();
+    expect(freshRunSignal(blocked(), { signalAt: at, handedAt: later })).toEqual({ at: later, why: "handed" });
+    expect(freshRunSignal(blocked(), { signalAt: later, handedAt: at })).toEqual({ at: later, why: "input" });
+  });
+
+  it("the person answered: a program engine's ended run starts FRESH through the claim, told what came in", async () => {
+    saveState(AGENT, { runs: { [S]: blocked() } });
+    const signalAt = new Date(Date.now() - DAY).toISOString();
+    const claims: string[] = [];
+    const p = pod([], { id: S, goal: "g", handedAt: new Date(Date.now() - 4 * DAY).toISOString(), signalAt });
+    const w = createWorker(
+      {
+        agent: AGENT,
+        cwd: home,
+        protocols: "code,work-folder",
+        workRoot: path.join(home, "work"),
+        engine: programEngine(fakeProgram()),
+      },
+      {
+        mcp: p.mcp,
+        podUrl: "https://pod.example",
+        apiKey: "k",
+        selfAgentId: "self",
+        claim: async (): Promise<RunClaim> => {
+          claims.push(S);
+          return { kind: "claimed", epoch: 2 };
+        },
+        githubToken: { get: async () => "ghs_test" },
+        say: () => {},
+        computerName: "hermes",
+      }
+    );
+    workers.push(w);
+    expect((await w.tick()).launched).toBe(1);
+    await w.waitForChildren();
+    expect(claims).toEqual([S]);
+    const args = fs.readFileSync(path.join(home, "program-args.log"), "utf8");
+    expect(args).toContain(`new input reached it at ${signalAt}`);
+    // Never the "it cannot be resumed" line: it was restarted.
+    expect(p.posts().filter((c) => String(c.args.content).includes("cannot be resumed"))).toHaveLength(0);
+    // The next look: that input is older than the new run's end, so nothing starts again.
+    expect(signaled(w.state.runs[S], { signalAt })).toBe(false);
+  });
+
+  it("another run holds the claim: the input is used up and stamped for the waker with the pod's mark", async () => {
+    saveState(AGENT, { runs: { [S]: blocked() } });
+    const signalAt = new Date(Date.now() - DAY).toISOString();
+    const item = { id: S, goal: "g", signalAt };
+    const p = pod([], item);
+    const w = createWorker(
+      { agent: AGENT, cwd: home, protocols: "code,work-folder", workRoot: path.join(home, "work"), engine: programEngine(fakeProgram()) },
+      {
+        mcp: p.mcp,
+        podUrl: "https://pod.example",
+        apiKey: "k",
+        selfAgentId: "self",
+        claim: async (): Promise<RunClaim> => ({ kind: "held", heldBy: { process: "devbox:9:1", computer: "devbox" } }),
+        githubToken: { get: async () => "ghs_test" },
+        say: () => {},
+      }
+    );
+    workers.push(w);
+    expect((await w.tick()).launched).toBe(0);
+    expect(w.state.runs[S]!.signalSince).toBe(signalAt);
+    expect(loadState(AGENT).runs[S]!.endedSaid?.mark).toBe(wakeMark(item));
+  });
+
+  it("a Claude run whose session got input that is no room message (a decided proposal) resumes its conversation", async () => {
+    saveState(AGENT, { runs: { [S]: ended() } });
+    const signalAt = new Date(Date.now() - DAY).toISOString();
+    const p = pod([], { id: S, goal: "g", signalAt });
+    const w = mk(p);
+    expect((await w.tick()).launched).toBe(1); // a dry run: the resume is recorded, nothing started
+    expect(w.state.runs[S]!.resumes).toBe(1);
+    expect(w.state.runs[S]!.claudeSessionId).toBe("cc-1");
+    expect(p.posts().filter((c) => String(c.args.content).includes("close the session"))).toHaveLength(0);
+  });
+});
+
+describe("the waker wakes an agent again when the pod's mark of a session moves", () => {
+  const list = (s: Record<string, unknown>): WakeList => ({
+    computer: { id: "m", name: "hermes" },
+    wakesAgents: true,
+    leaseMs: 120_000,
+    unreadable: [],
+    agents: [{ agentUserId: "a-1", name: "hermes", sessions: [{ id: S, ...s }] }],
+  });
+  const base = { saved: new Map([["a-1", AGENT]]), running: new Set<string>(), now: 10 * DAY };
+  const HANDED = "2026-12-16T11:09:51.930Z";
+  const ANSWER = "2026-12-17T16:58:00.000Z";
+
+  it("said ended with no input: skipped; the person answers: woken at once, even by a restarted waker", () => {
+    const before = { handedAt: HANDED, signalAt: null };
+    const ended = new Map([["a-1", new Map([[S, wakeMark(before)]])]]);
+    expect(planWakes(list(before), { ...base, woken: new Map(), ended }).start).toEqual([]);
+    expect(planWakes(list({ handedAt: HANDED, signalAt: ANSWER }), { ...base, woken: new Map(), ended }).start).toHaveLength(1);
+    // A re-hand since (caf1e9cf) is seen too.
+    expect(planWakes(list({ handedAt: ANSWER, signalAt: null }), { ...base, woken: new Map(), ended }).start).toHaveLength(1);
+  });
+
+  it("woken for it within REWAKE_MS: an answer since wakes it again at once, named; the same mark waits", () => {
+    const marks = { [S]: wakeMark({ handedAt: HANDED, signalAt: null }) };
+    const woken = new Map([["a-1", { sessions: [S], at: base.now - 60_000, marks }]]);
+    expect(planWakes(list({ handedAt: HANDED, signalAt: null }), { ...base, woken }).start).toEqual([]);
+    const plan = planWakes(list({ handedAt: HANDED, signalAt: ANSWER }), { ...base, woken });
+    expect(plan.start.map((s) => s.reason)).toEqual([`new input on ${S.slice(0, 8)}`]);
+    // Its worker still runs: never a second one; it is woken once that one exits.
+    expect(planWakes(list({ handedAt: HANDED, signalAt: ANSWER }), { ...base, woken, running: new Set(["a-1"]) }).start).toEqual([]);
   });
 });

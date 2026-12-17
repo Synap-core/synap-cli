@@ -120,10 +120,11 @@ export interface RunRecord {
   /**
    * The run ended here a while ago and the session is still handed with nothing new in its room: its room
    * was told once (`saidAt`), and `checkedAt` is the latest look that found nothing new. The waker does not
-   * re-wake the agent for it within ENDED_REWAKE_MS of `checkedAt` while its `resume` mark is the same
-   * (`endedSessionIds`). Cleared by the next launch.
+   * re-wake the agent for it within ENDED_REWAKE_MS of `checkedAt` while the session's mark is the same
+   * (`mark`, {@link wakeMark}: its `resume` flag, `handedAt` and `signalAt` as that look saw them;
+   * `endedSessionIds`). Cleared by the next launch. A stamp from before `mark` carries `resume` only.
    */
-  endedSaid?: { saidAt: string; checkedAt: string; resume?: true };
+  endedSaid?: { saidAt: string; checkedAt: string; resume?: true; mark?: string };
   /** The latest launch's end, not yet recorded on the pod (`settle`): retried each tick until it lands. */
   unsettled?: PendingSettle;
   /** When the latest end was recorded on the pod. */
@@ -235,17 +236,35 @@ export function refusedSessionIds(
 }
 
 /**
+ * What the pod says about a handed session that calls for a look, as ONE
+ * string the worker and the waker compare: whether it is a `resume` item, when
+ * the agent was last put on it (`handedAt`) and when the newest input for the
+ * agent reached it (`signalAt`: an answer, the person's words in its room, a
+ * hand-off post, a decided proposal; backend `session-signal-at.ts`). The
+ * worker stamps it on an ended run it looked at (`endedSaid.mark`); the waker
+ * wakes the agent again once the pod's mark differs (finding f426e7ef: an
+ * answer never restarted a finished program agent). Fields an older pod does
+ * not send read as empty.
+ */
+export function wakeMark(s: { resume?: boolean; handedAt?: string | null; signalAt?: string | null }): string {
+  return `${s.resume === true ? "resume" : "open"}|${s.handedAt ?? ""}|${s.signalAt ?? ""}`;
+}
+
+/**
  * The handed sessions whose run here ended and was said to have ended
  * (`endedSaid`), looked at less than {@link ENDED_REWAKE_MS} ago: session id →
- * whether it was a `resume` item then. The waker does not wake the agent for
- * one while that is unchanged. THROWS when the state file cannot be read.
+ * its {@link wakeMark} at that look (a stamp from before marks: its `resume`
+ * flag alone). The waker does not wake the agent for one while the pod's mark
+ * is the same. THROWS when the state file cannot be read.
  */
-export function endedSessionIds(agent: string, now: number = Date.now()): Map<string, boolean> {
-  const out = new Map<string, boolean>();
+export function endedSessionIds(agent: string, now: number = Date.now()): Map<string, string> {
+  const out = new Map<string, string>();
   for (const r of Object.values(loadState(agent).runs ?? {})) {
     if ((r.status !== "done" && r.status !== "failed") || !r.endedSaid) continue;
     const at = Date.parse(r.endedSaid.checkedAt);
-    if (Number.isFinite(at) && now - at < ENDED_REWAKE_MS) out.set(r.sessionId, r.endedSaid.resume === true);
+    if (Number.isFinite(at) && now - at < ENDED_REWAKE_MS) {
+      out.set(r.sessionId, r.endedSaid.mark ?? wakeMark({ resume: r.endedSaid.resume === true }));
+    }
   }
   return out;
 }
