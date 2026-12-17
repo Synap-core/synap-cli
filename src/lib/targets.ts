@@ -527,18 +527,17 @@ export async function configureAgentContext(
   const { setAgentWorkspaceRouting } = await import("./pod.js");
   setAgentWorkspaceRouting({ memoryWorkspaceId: undefined, productWorkspaceIds: [] });
 
-  // Always write to ~/.synap/contexts/<surface>.md
-  const contextDir = path.join(os.homedir(), ".synap", "contexts");
-  ensureSecretDir(contextDir);
-  const globalContextPath = path.join(contextDir, `${agentType}.md`);
-  writeSecretFile(globalContextPath, content, { mode: 0o600 });
+  // Per-pod: connecting a second pod must not erase the first pod's context.
+  // The aggregate (`<agentType>.md`, CONTEXT.md) names every connected pod.
+  const { writePodContext } = await import("./pod-context.js");
+  const { aggregatePath: globalContextPath, aggregate } = writePodContext(agentType, podUrl, content);
 
   // For skills-capable surfaces, also write alongside SKILL.md
   const skillsDir = info?.skillsDir?.();
   if (skillsDir) {
     const synapSkillDir = path.join(skillsDir, "synap");
     if (!fs.existsSync(synapSkillDir)) fs.mkdirSync(synapSkillDir, { recursive: true });
-    writeSecretFile(path.join(synapSkillDir, "CONTEXT.md"), content, { mode: 0o600 });
+    writeSecretFile(path.join(synapSkillDir, "CONTEXT.md"), aggregate, { mode: 0o600 });
     log.success(`Agent context written to ${synapSkillDir}/CONTEXT.md`);
   } else {
     log.success(`Agent context written to ${globalContextPath}`);
@@ -2282,6 +2281,88 @@ async function installGeneric(cfg: TargetConnectionConfig): Promise<boolean> {
 
 // ─── Codex ───────────────────────────────────────────────────────────────────
 
+const CODEX_LEGACY_MARKER = "<!-- synap-skill -->";
+
+/** Host (+port) of a pod URL, for comparing "same pod?" across connects. */
+function codexPodHost(url: string): string {
+  try { return new URL(url).host.toLowerCase(); } catch { return url; }
+}
+
+/**
+ * Merge one pod's MCP server into a Codex config.toml. The first pod keeps the
+ * historical name `synap`; a DIFFERENT pod gets `synap-<pod>` instead of
+ * replacing it. Re-connecting the same pod replaces only its own block.
+ * (Which server Codex uses for what is routing: out of scope, see pod-context.ts.)
+ */
+export function mergeCodexMcpConfig(
+  existing: string,
+  podUrl: string,
+  mcpUrl: string,
+  apiKey: string
+): string {
+  const blockRe = (name: string) =>
+    new RegExp(`\\n?\\[mcp_servers\\.${name}\\][\\s\\S]*?(?=\\n\\[|$)`, "g");
+
+  // Does the plain `synap` entry belong to another pod?
+  let name = "synap";
+  const legacy = /\[mcp_servers\.synap\][\s\S]*?(?=\n\[|$)/.exec(existing);
+  if (legacy) {
+    const url = /^\s*url\s*=\s*"([^"]+)"/m.exec(legacy[0])?.[1];
+    if (url && codexPodHost(url) !== codexPodHost(podUrl)) {
+      name = mcpServerNameFromPodUrl(podUrl, "synap-pod");
+    }
+  }
+
+  const mcpBlock = [
+    "",
+    `[mcp_servers.${name}]`,
+    `url = "${mcpUrl}"`,
+    `http_headers = { Authorization = "Bearer ${apiKey}" }`,
+    `startup_timeout_sec = 30`,
+    `enabled = true`,
+    "",
+  ].join("\n");
+
+  let updated: string;
+  if (existing.includes(`[mcp_servers.${name}]`)) {
+    updated = existing.replace(blockRe(name), "").replace(/\n{3,}/g, "\n\n").trimEnd();
+    updated = (updated ? updated + "\n" : "") + mcpBlock;
+  } else {
+    updated = existing ? `${existing.trimEnd()}\n${mcpBlock}\n` : mcpBlock;
+  }
+  if (!updated.endsWith("\n")) updated += "\n";
+  return updated;
+}
+
+/**
+ * Append this pod's access note to Codex instructions.md, once PER POD. The old
+ * single `<!-- synap-skill -->` marker made the first pod block every other.
+ * A legacy block counts as present only for the pod it names.
+ */
+export function mergeCodexInstructions(
+  instructions: string,
+  podUrl: string,
+  workspaceId?: string
+): string {
+  const marker = `<!-- synap-skill pod=${codexPodHost(podUrl)} -->`;
+  if (instructions.includes(marker)) return instructions;
+  if (instructions.includes(CODEX_LEGACY_MARKER) && instructions.includes(`Pod: ${podUrl}`)) {
+    return instructions;
+  }
+  const snippet = [
+    "",
+    marker,
+    "## Synap pod access",
+    `You have access to a Synap data pod via MCP tools (server: ${mcpServerNameFromPodUrl(podUrl, "synap")}).`,
+    `Pod: ${podUrl}`,
+    workspaceId ? `Default workspace: ${workspaceId}` : "Access: pod-wide",
+    "Use the synap MCP tools to search, read, and write entities, memory, and documents.",
+    "Always call orient (or list workspaces) first to discover workspace IDs.",
+    "",
+  ].join("\n");
+  return (instructions.trimEnd() + snippet).trimStart() + "\n";
+}
+
 async function installCodex(
   info: TargetInfo,
   cfg: TargetConnectionConfig
@@ -2313,59 +2394,19 @@ async function installCodex(
   setSurfaceAgentKey("codex", { hubApiKey: effectiveApiKey, agentUserId, podUrl: cfg.podUrl });
   const mcpUrl = buildMcpUrl(cfg.podUrl, cfg.workspaceId, cfg.projectId);
 
-  // Build TOML block for HTTP MCP server
-  const mcpBlock = [
-    "",
-    "[mcp_servers.synap]",
-    `url = "${mcpUrl}"`,
-    `http_headers = { Authorization = "Bearer ${effectiveApiKey}" }`,
-    `startup_timeout_sec = 30`,
-    `enabled = true`,
-    "",
-  ].join("\n");
-
-  // Replace existing synap entry or append
-  let updated: string;
-  const sectionHeader = "[mcp_servers.synap]";
-  const sectionRe = new RegExp(
-    `\\n?\\[mcp_servers\\.synap\\][\\s\\S]*?(?=\\n\\[|$)`,
-    "g"
-  );
-  if (existing.includes(sectionHeader)) {
-    updated = existing.replace(sectionRe, "").replace(/\n{3,}/g, "\n\n").trimEnd();
-    updated = (updated ? updated + "\n" : "") + mcpBlock;
-  } else {
-    updated = existing ? `${existing.trimEnd()}\n${mcpBlock}\n` : mcpBlock;
-  }
-  if (!updated.endsWith("\n")) updated += "\n";
+  const updated = mergeCodexMcpConfig(existing, cfg.podUrl, mcpUrl, effectiveApiKey);
 
   writeSecretFile(configPath, updated, { mode: 0o600 });
 
   // Skills → append synap context to ~/.codex/instructions.md
   const instructionsPath = path.join(configDir, "instructions.md");
-  const marker = "<!-- synap-skill -->";
   let instructions = "";
   if (fs.existsSync(instructionsPath)) {
     try { instructions = fs.readFileSync(instructionsPath, "utf-8"); } catch { /* ignore */ }
   }
-
-  if (!instructions.includes(marker)) {
-    const snippet = [
-      "",
-      marker,
-      "## Synap pod access",
-      `You have access to a Synap data pod via MCP tools (server: synap).`,
-      `Pod: ${cfg.podUrl}`,
-      cfg.workspaceId ? `Default workspace: ${cfg.workspaceId}` : "Access: pod-wide",
-      "Use the synap MCP tools to search, read, and write entities, memory, and documents.",
-      "Always call orient (or list workspaces) first to discover workspace IDs.",
-      "",
-    ].join("\n");
-    writeSecretFile(
-      instructionsPath,
-      (instructions.trimEnd() + snippet).trimStart() + "\n",
-      { mode: 0o600 }
-    );
+  const mergedInstructions = mergeCodexInstructions(instructions, cfg.podUrl, cfg.workspaceId);
+  if (mergedInstructions !== instructions) {
+    writeSecretFile(instructionsPath, mergedInstructions, { mode: 0o600 });
   }
 
   log.success(`Codex config updated: ${configPath}`);
