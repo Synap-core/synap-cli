@@ -847,7 +847,7 @@ export function buildWorkFolderPrompt(p: {
 }): string {
   return fitPrompt([
     `You are the Synap agent "${p.agentName}", an unattended Claude Code worker on this machine.`,
-    `A person or an orchestrating AI handed you ONE Synap focus session: a playbook run over the person's data, not code work. Work it end to end.`,
+    `A person or an orchestrating AI handed you ONE Synap focus session: work over the person's data (a playbook run, or a task handed to you), not code work. Work it end to end.`,
     `Synap tools are on the MCP server "${p.mcpServer}" (mcp__${p.mcpServer}__synap_*). The \`synap\` CLI in Bash acts as the same agent.`,
     ``,
     `Session: ${p.sessionId}`,
@@ -983,9 +983,6 @@ export function handedSnapshot(orientText: string | undefined): { ids: Set<strin
   }
 }
 
-/** The run params that name a repository — the ones the pod's dispatch path mounts (`repoInputs`, external-agent-executor.ts). */
-export const REPO_PARAM_KEYS = ["repo", "repos", "branch"] as const;
-
 /** Deliverable kinds that only code work yields: the dispatch path's code outputs (`ExternalAgentOutputKey`) and `code`. */
 export const CODE_OUTPUT_KINDS = ["pull_request", "branch", "code"] as const;
 
@@ -998,14 +995,15 @@ export const CODE_OUTPUT_KINDS = ["pull_request", "branch", "code"] as const;
  * told which of the two decided.
  *
  * Inference: the default is general work, never code (founder, 17 Dec 2026,
- * the pod's own rule `sessionWorkProtocol`): a session, with or without a
- * playbook, gets the work-folder protocol unless it carries code context: a
- * repo or branch in its run params (`session.metadata.params`, read the same
- * way the dispatch path reads them) or a code deliverable declared on the
- * session or on any of its stages (`expectedOutputs`, `stages[].expectedOutputs`),
- * so a code playbook stays code from its first stage on, and an ad-hoc
- * hand-off is code when it names the pull request it makes. The goal text is
- * never read. An unreadable session THROWS: it is not "a work-folder session".
+ * decision 8c4193a7; the pod's own rule `sessionWorkProtocol`): a session,
+ * with or without a playbook, gets the work-folder protocol unless it declares
+ * a code deliverable, on the session or on any of its stages
+ * (`expectedOutputs`, `stages[].expectedOutputs`; a slot's kind is `kind`,
+ * else its template's `type`), so a code playbook stays code from its first
+ * stage on, and an ad-hoc hand-off is code when it names the pull request it
+ * makes. A design deliverable is caught before this (`isDesignSession`: the
+ * code protocol, no GitHub). Run params and the goal text are never read. An
+ * unreadable session THROWS: it is not "a work-folder session".
  */
 export function sessionProtocol(getSessionText: string, onSource?: (source: "declared" | "inferred") => void): WorkerProtocol {
   let data: unknown;
@@ -1021,7 +1019,6 @@ export function sessionProtocol(getSessionText: string, onSource?: (source: "dec
   }
   const s = d.session as {
     work?: unknown;
-    metadata?: { params?: Record<string, unknown> } | null;
     expectedOutputs?: unknown;
     stages?: unknown;
   };
@@ -1031,13 +1028,13 @@ export function sessionProtocol(getSessionText: string, onSource?: (source: "dec
   }
   onSource?.("inferred");
 
-  const params = s.metadata?.params;
-  const named = (v: unknown) =>
-    (typeof v === "string" && v.trim() !== "") || (Array.isArray(v) && v.some((x) => typeof x === "string" && x.trim() !== ""));
-  if (params && typeof params === "object" && REPO_PARAM_KEYS.some((k) => named(params[k]))) return "code";
-
-  const kinds = (list: unknown): unknown[] =>
-    Array.isArray(list) ? list.map((o) => (o && typeof o === "object" ? (o as { kind?: unknown }).kind : undefined)) : [];
+  // A slot's kind: `kind`, else its template's `type` (the pod's `slotKindOf`).
+  const kindOf = (o: unknown): unknown => {
+    if (!o || typeof o !== "object") return undefined;
+    const slot = o as { kind?: unknown; type?: unknown };
+    return slot.kind ?? slot.type;
+  };
+  const kinds = (list: unknown): unknown[] => (Array.isArray(list) ? list.map(kindOf) : []);
   const declared = [
     ...kinds(s.expectedOutputs),
     ...(Array.isArray(s.stages)
@@ -1051,8 +1048,8 @@ export function sessionProtocol(getSessionText: string, onSource?: (source: "dec
 
 /** The one room line a session gets when this worker does not take its protocol. */
 export function refusedProtocolLine(protocol: WorkerProtocol, takes: ReadonlySet<WorkerProtocol>): string {
-  const kind = protocol === "code" ? "code work (a repository, branch or pull request to make)" : "work over pod data (no code)";
-  return `This computer's worker does not take ${kind}: it takes ${[...takes].join(" and ")} runs only. Nothing was launched. Hand this session to an agent on a computer that runs ${protocol === "code" ? "code (the devbox)" : "playbook runs"}.`;
+  const kind = protocol === "code" ? "code work (a repository, branch or pull request to make, or a design)" : "work over pod data (no code)";
+  return `This computer's worker does not take ${kind}: it takes ${[...takes].join(" and ")} runs only. Nothing was launched. Hand this session to an agent on a computer that runs ${protocol === "code" ? "code (the devbox)" : "work over pod data"}.`;
 }
 
 /**
