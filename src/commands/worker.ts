@@ -109,6 +109,7 @@ import {
   saveState,
   stateDir,
   upgradeLegacyRuns,
+  wakeMark,
   workerPidFile,
   WORKER_PROTOCOLS,
   type RunRecord,
@@ -201,6 +202,16 @@ export interface HandedItem {
    * published (plan d8d386c6).
    */
   handedAt?: string;
+  /**
+   * When the newest INPUT for this agent reached the session (ISO, the pod's
+   * clock): the person's answer (in Synap, or relayed by another of their
+   * agents), their words in its room, a hand-off post from another session, a
+   * decided proposal filed under it. Absent when none, and on an older pod. A
+   * run here that ended before it starts again (`signaled`): a program
+   * engine's as a fresh run told what came in, a Claude run's conversation
+   * resumed (finding f426e7ef).
+   */
+  signalAt?: string;
   /**
    * The role the person handed this work in (backend #1987: the item's
    * `role`, its words in the block's `roles`, once per slug). Absent when the
@@ -320,7 +331,15 @@ export function parseHandedToYou(orientText: string): HandedItem[] {
   const block = findKey(data, "handedToYou") as
     | {
         status?: string;
-        items?: Array<{ id?: unknown; goal?: unknown; resume?: unknown; quietSince?: unknown; handedAt?: unknown; role?: unknown }>;
+        items?: Array<{
+          id?: unknown;
+          goal?: unknown;
+          resume?: unknown;
+          quietSince?: unknown;
+          handedAt?: unknown;
+          signalAt?: unknown;
+          role?: unknown;
+        }>;
         roles?: unknown;
       }
     | undefined;
@@ -335,7 +354,7 @@ export function parseHandedToYou(orientText: string): HandedItem[] {
   const roles = block.roles;
   return block.items
     .filter(
-      (i): i is { id: string; goal?: unknown; resume?: unknown; quietSince?: unknown; handedAt?: unknown; role?: unknown } =>
+      (i): i is { id: string; goal?: unknown; resume?: unknown; quietSince?: unknown; handedAt?: unknown; signalAt?: unknown; role?: unknown } =>
         typeof i?.id === "string"
     )
     .map((i) => {
@@ -346,6 +365,7 @@ export function parseHandedToYou(orientText: string): HandedItem[] {
         ...(i.resume === true ? { resume: true as const } : {}),
         ...(i.resume === true && typeof i.quietSince === "string" ? { quietSince: i.quietSince } : {}),
         ...(typeof i.handedAt === "string" && Number.isFinite(Date.parse(i.handedAt)) ? { handedAt: i.handedAt } : {}),
+        ...(typeof i.signalAt === "string" && Number.isFinite(Date.parse(i.signalAt)) ? { signalAt: i.signalAt } : {}),
         ...(role ? { role } : {}),
       };
     });
@@ -440,9 +460,58 @@ export function reHanded(rec: RunRecord | undefined, item: Pick<HandedItem, "han
   return Date.parse(item.handedAt) > Math.max(...stamps);
 }
 
-/** The room line of a re-hand (`reHanded`) whose fresh run waits for a Claude account with room on `computer` (transient). */
-export function reHandNoRoomLine(computer: string): string {
-  return `This session was handed to this agent again. A fresh run starts on ${computer} as soon as one of its Claude accounts has room (all are at their usage limit now).`;
+/**
+ * New INPUT for the agent reached the session after its run here ended: the
+ * pod's `signalAt` (an answer, the person's words in its room, a hand-off post,
+ * a decided proposal) is newer than the run's end, its settle on the pod, the
+ * pod's grant of its claim (`claimedAt`) and the last signal already used up
+ * (`signalSince`), the stamps `reHanded` reads. A run with no conversation (a
+ * program engine's, one that never started Claude) starts FRESH, told what came
+ * in (`signalNote`, `tick` step 2c); a Claude run's conversation is resumed
+ * (step 3). A `resume` item never: it resumes or waits.
+ */
+export function signaled(rec: RunRecord | undefined, item: Pick<HandedItem, "signalAt" | "resume">): boolean {
+  if (!rec || (rec.status !== "done" && rec.status !== "failed") || !rec.finishedAt || !item.signalAt || item.resume) return false;
+  const stamps = [rec.finishedAt, rec.settledAt, rec.signalSince, rec.claimedAt].filter((t): t is string => !!t).map((t) => Date.parse(t));
+  return Date.parse(item.signalAt) > Math.max(...stamps);
+}
+
+/**
+ * What calls for a FRESH run of a session whose run here ended (step 2c), on the pod's clock: a re-hand
+ * (`handedAt`), or new input (`signalAt`) when the run left no conversation to resume. The newer of the two
+ * when both do (using it up uses both up). Undefined: nothing does.
+ */
+export function freshRunSignal(rec: RunRecord | undefined, item: Pick<HandedItem, "handedAt" | "signalAt" | "resume">): { at: string; why: "handed" | "input" } | undefined {
+  const handed = reHanded(rec, item) ? item.handedAt! : undefined;
+  const input = !rec?.claudeSessionId && signaled(rec, item) ? item.signalAt! : undefined;
+  if (handed && (!input || Date.parse(handed) >= Date.parse(input))) return { at: handed, why: "handed" };
+  return input ? { at: input, why: "input" } : undefined;
+}
+
+/** The room line of a fresh run (`freshRunSignal`) that waits for a Claude account with room on `computer` (transient). */
+export function reHandNoRoomLine(computer: string, why: "handed" | "input" = "handed"): string {
+  const what = why === "handed" ? "This session was handed to this agent again." : "New input reached this session after its last run.";
+  return `${what} A fresh run starts on ${computer} as soon as one of its Claude accounts has room (all are at their usage limit now).`;
+}
+
+/**
+ * The words a FRESH run started by new input (`freshRunSignal`, why `input`) is told after its kickoff: what
+ * came in, and when, so it reads that first instead of redoing what its last run did.
+ */
+export function signalNote(signalAt: string, finishedAt: string | undefined): string {
+  return [
+    ``,
+    `This session was started again because new input reached it at ${signalAt}, after your last run here ended${finishedAt ? ` (${finishedAt})` : ""}: an answer of the person (on an outcome or to a room question, perhaps relayed by another of their agents), their words in the room, a hand-off from another session, or a decided proposal.`,
+    `Read that first (synap_get_session: the outcomes' answers; synap_get_thread_context: the room since then; the proposals filed under the session), then go on from where the last run stopped. Do not redo what it already did.`,
+  ].join("\n");
+}
+
+/** The prompt that resumes a finished Claude run when new input that is not a room message reached its session (a slot answer with no room, a decided proposal). */
+export function buildSignalResumePrompt(signalAt: string): string {
+  return [
+    `New input reached this session at ${signalAt}, after your last run: an answer of the person, a hand-off from another session, or a decided proposal.`,
+    `Read it (synap_get_session: the outcomes' answers; the proposals filed under the session; the room), act on it under the same protocol, report in the room, record outcomes, and end with one line: WORKER-RESULT: done | blocked | failed — <one sentence>.`,
+  ].join("\n");
 }
 
 /**
@@ -1370,7 +1439,7 @@ export interface Worker {
 }
 
 type How =
-  | { kind: "fresh" }
+  | { kind: "fresh"; note?: string }
   | { kind: "followUp"; claudeSessionId: string; prompt: string }
   | { kind: "limitResume"; claudeSessionId?: string };
 
@@ -1976,9 +2045,10 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         ? how.prompt
         : how.kind === "limitResume" && how.claudeSessionId
           ? LIMIT_RESUME_PROMPT
-          : workDir
-            ? buildWorkFolderPrompt({ sessionId: item.id, goal: item.goal, agentName: agent, workDir, mcpServer, role: item.role })
-            : buildWorkerPrompt({ sessionId: item.id, goal: item.goal, agentName: agent, cwd, mcpServer, design, treeDir, role: item.role });
+          : (workDir
+              ? buildWorkFolderPrompt({ sessionId: item.id, goal: item.goal, agentName: agent, workDir, mcpServer, role: item.role })
+              : buildWorkerPrompt({ sessionId: item.id, goal: item.goal, agentName: agent, cwd, mcpServer, design, treeDir, role: item.role })) +
+            (how.kind === "fresh" && how.note ? how.note : "");
 
     const base = {
       status: "running" as const,
@@ -2414,7 +2484,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
    */
   const noteEnded = async (item: HandedItem, rec: RunRecord, why: EndedWhy) => {
     if (!endedHere(rec, now(), item)) return;
-    const resume = item.resume === true ? { resume: true as const } : {};
+    // What the pod said of the session at this look: the waker wakes the agent again once it differs.
+    const resume = { ...(item.resume === true ? { resume: true as const } : {}), mark: wakeMark(item) };
     if (!rec.endedSaid) {
       const line = endedRoomLine(rec, deps.computerName ?? "this computer", why);
       if (!(await postRoomLine(item.id, line, `worker-ended:${agent}:${item.id}:${rec.process ?? ""}`))) return;
@@ -2644,15 +2715,20 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     }
 
     // 2c. Sessions handed to this agent AGAIN after their run here ended (`reHanded`: the pod's `handedAt` newer
-    //     than the run's end): a signal to work. A FRESH run, gated by the claim, never a resume of the ended
-    //     conversation (the rule 2b uses for a hand-back). A claim another run holds (said by `claimSession`
-    //     itself) uses the re-hand up (`signalSince`) and stamps it for the waker (`endedSaid`): only a newer
-    //     re-hand tries again. No Claude account with room is transient: said ONCE (keyed on the hand-back),
-    //     stamped for the waker only (it looks again after ENDED_REWAKE_MS), never used up.
+    //     than the run's end), or whose run left no conversation to resume (a program engine's) and got new
+    //     input since (`signaled`: the pod's `signalAt`, an answer, the person's words, a hand-off post, a
+    //     decided proposal; finding f426e7ef): a signal to work (`freshRunSignal`). A FRESH run, gated by the
+    //     claim, never a resume of the ended conversation (the rule 2b uses for a hand-back); one started by
+    //     input is told what came in (`signalNote`). A claim another run holds (said by `claimSession`
+    //     itself) uses the signal up (`signalSince`) and stamps it for the waker (`endedSaid`): only a newer
+    //     one tries again. No Claude account with room is transient: said ONCE (keyed on the signal),
+    //     stamped for the waker only (it looks again once the pod's mark moves, or after ENDED_REWAKE_MS),
+    //     never used up.
     for (const item of items) {
       if (free() <= 0) break;
       const rec = state.runs[item.id];
-      if (!reHanded(rec, item) || isRefused(item.id)) continue;
+      const signal = freshRunSignal(rec, item);
+      if (!signal || isRefused(item.id)) continue;
       const shape = await readShape(item.id);
       if (shape === undefined) continue;
       if (!takes.has(shape.protocol)) {
@@ -2663,31 +2739,34 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         await refuse(item.id, shape.protocol, shape.channelId, "github");
         continue;
       }
+      const what = signal.why === "handed" ? "handed again" : "new input";
       const stamp = (useUp: boolean) => {
         const r = state.runs[item.id]!;
-        if (useUp) r.signalSince = item.handedAt;
-        r.endedSaid = { saidAt: r.endedSaid?.saidAt ?? iso(), checkedAt: iso() };
+        if (useUp) r.signalSince = signal.at;
+        r.endedSaid = { saidAt: r.endedSaid?.saidAt ?? iso(), checkedAt: iso(), mark: wakeMark(item) };
         save();
       };
       const account = await pick(shape.design);
       if (account === null) {
-        const key = `worker-rehand:${agent}:${item.id}:${item.handedAt}`;
+        const key = `worker-rehand:${agent}:${item.id}:${signal.at}`;
         if (!rehandSaid.has(key)) {
-          if (!(await postRoomLine(item.id, reHandNoRoomLine(deps.computerName ?? "this computer"), key, shape.channelId ?? undefined))) continue;
+          if (!(await postRoomLine(item.id, reHandNoRoomLine(deps.computerName ?? "this computer", signal.why), key, shape.channelId ?? undefined))) continue;
           rehandSaid.add(key);
-          log(`session ${item.id}: handed again (${item.handedAt}); a fresh run waits for an account with room`);
+          log(`session ${item.id}: ${what} (${signal.at}); a fresh run waits for an account with room`);
         }
         stamp(false);
         continue;
       }
       heldNow.delete(item.id);
-      if (await launch(item, { kind: "fresh" }, shape.design, shape.protocol, account)) {
+      const note = signal.why === "input" ? signalNote(signal.at, rec?.finishedAt) : undefined;
+      if (await launch(item, { kind: "fresh", ...(note ? { note } : {}) }, shape.design, shape.protocol, account)) {
+        if (signal.why === "input") log(`session ${item.id}: new input at ${signal.at} after its run here ended: a fresh run started`);
         launched++;
         continue;
       }
       if (heldNow.has(item.id) && state.runs[item.id]?.status !== "running") {
         stamp(true);
-        log(`session ${item.id}: handed again (${item.handedAt}), but another run holds it; only a newer hand-back tries again`);
+        log(`session ${item.id}: ${what} (${signal.at}), but another run holds it; only a newer one tries again`);
       }
     }
 
@@ -2733,7 +2812,9 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         sayOnce(`room:${item.id}:${msg}`, `session ${item.id}: its room could not be read (${msg}); its follow-ups are skipped, the other sessions go on; retried every tick`);
       }
       const quiet = item.resume === true && rec.resumedQuietSince !== (item.quietSince ?? "") && !quietIsOwnRun(item, rec);
-      if (!follow.length && !quiet) {
+      // New input that is no room message (a slot answer, a decided proposal): it resumes the run too.
+      const input = !follow.length && !quiet && signaled(rec, item) ? item.signalAt : undefined;
+      if (!follow.length && !quiet && !input) {
         // An unread room is not "nothing new".
         if (roomRead) await noteEnded(item, rec, "quiet");
         continue;
@@ -2746,7 +2827,11 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         {
           kind: "followUp",
           claudeSessionId: rec.claudeSessionId,
-          prompt: follow.length ? buildFollowUpPrompt(follow) : buildQuietResumePrompt(item.quietSince),
+          prompt: follow.length
+            ? buildFollowUpPrompt(follow)
+            : input
+              ? buildSignalResumePrompt(input)
+              : buildQuietResumePrompt(item.quietSince),
         },
         design,
         rec.protocol ?? "code",

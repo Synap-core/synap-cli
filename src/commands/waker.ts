@@ -39,7 +39,7 @@ import { liveHolder, takeProcessFile } from "../lib/process-group.js";
 import { cliOutdatedOf, CliOutdatedError, OUTDATED_POLL_MS } from "../lib/cli-outdated.js";
 import { parseInterval, REWAKE_MS } from "./worker-timeouts.js";
 import { TRUSTED_FOLDERS_ENV, WAKER_HOSTS_ENV, WOKEN_FOR_ENV } from "./waker-env.js";
-import { liveRunsHere, refusedSessionIds, type WorkerProtocol } from "./worker-state.js";
+import { liveRunsHere, refusedSessionIds, wakeMark, type WorkerProtocol } from "./worker-state.js";
 import { defaultGithubAppFile, githubAppUsable } from "./worker-github-app.js";
 import { outputTail, scrubRunOutput } from "./worker-run-report.js";
 import { itemIdempotencyKey } from "../lib/idempotency-key.js";
@@ -69,7 +69,18 @@ export interface WakeAgent {
    * `running`: a live runner already works that session for this agent (the pod's
    * `session_runners`): it wakes nothing. Absent from an older pod's items.
    */
-  sessions: Array<{ id: string; resume?: boolean; running?: boolean }>;
+  sessions: Array<{
+    id: string;
+    resume?: boolean;
+    running?: boolean;
+    /** When the agent was last put on it (ISO, pod clock). Absent from an older pod's items. */
+    handedAt?: string;
+    /**
+     * When the newest input for the agent reached it (an answer, the person's words in its room, a hand-off
+     * post, a decided proposal; ISO, pod clock), null when none. Absent from an older pod's items.
+     */
+    signalAt?: string | null;
+  }>;
 }
 
 export interface WakeList {
@@ -128,6 +139,8 @@ export interface WokenRecord {
   sessions: string[];
   /** When it was last started (ms). */
   at: number;
+  /** Each of those sessions' {@link wakeMark} then: one the pod marks differently since is new input. */
+  marks?: Record<string, string>;
 }
 
 export interface WakePlan {
@@ -145,11 +158,15 @@ export interface WakePlan {
  * Nor does a session the pod says a live runner already works (`running`): the dedupe
  * is per session, so another session handed to the same agent still starts it.
  * Nor a session whose run on this computer ended and was said to (`ended`, by agent id:
- * session id → its `resume` mark then; its worker's `endedSessionIds`), while that mark is
- * unchanged: a session that turned into a `resume` item since wakes the agent again. A
- * second stale→resume with the same flag, or a re-hand, is NOT seen here: the wake list
- * carries no `quietSince` or `handedAt` yet (finding caf1e9cf), so it waits for the
- * stamp to lapse (ENDED_REWAKE_MS) or for other work to wake the agent.
+ * session id → its {@link wakeMark} then; its worker's `endedSessionIds`), while the pod's
+ * mark is the same: a session that turned into a `resume` item since, was handed to the agent
+ * again (`handedAt`, finding caf1e9cf) or got new input for it (`signalAt`: an answer, the
+ * person's words, a hand-off post, a decided proposal; finding f426e7ef) wakes it again.
+ * A session it was already woken for whose mark moved since (`WokenRecord.marks`) wakes it
+ * at once, never after REWAKE_MS: the person's answer restarts the agent within one poll.
+ * A second stale→resume with the same flag and `handedAt` is NOT seen here (`quietSince`
+ * is not in the mark: it moves with the agent's own posts), so it waits for the stamp to
+ * lapse (ENDED_REWAKE_MS) or for other work to wake the agent.
  */
 export function planWakes(
   list: WakeList,
@@ -159,7 +176,7 @@ export function planWakes(
     woken: Map<string, WokenRecord>;
     now: number;
     refused?: ReadonlyMap<string, ReadonlySet<string>>;
-    ended?: ReadonlyMap<string, ReadonlyMap<string, boolean>>;
+    ended?: ReadonlyMap<string, ReadonlyMap<string, string>>;
   }
 ): WakePlan {
   const plan: WakePlan = { start: [], notSaved: [] };
@@ -168,7 +185,7 @@ export function planWakes(
     const refused = ctx.refused?.get(a.agentUserId);
     const ended = ctx.ended?.get(a.agentUserId);
     const sessions = a.sessions.filter(
-      (s) => s.running !== true && !refused?.has(s.id) && !(ended?.has(s.id) && ended.get(s.id) === (s.resume === true))
+      (s) => s.running !== true && !refused?.has(s.id) && !(ended?.has(s.id) && ended.get(s.id) === wakeMark(s))
     );
     if (!sessions.length || ctx.running.has(a.agentUserId)) continue;
     const name = ctx.saved.get(a.agentUserId);
@@ -178,8 +195,11 @@ export function planWakes(
     }
     const before = ctx.woken.get(a.agentUserId);
     const fresh = sessions.filter((s) => !before?.sessions.includes(s.id));
+    const moved = sessions.filter((s) => before?.sessions.includes(s.id) && before.marks?.[s.id] !== undefined && before.marks[s.id] !== wakeMark(s));
     if (fresh.length) {
       plan.start.push({ agentUserId: a.agentUserId, name, reason: `handed ${fresh.map((s) => s.id.slice(0, 8)).join(", ")}` });
+    } else if (moved.length) {
+      plan.start.push({ agentUserId: a.agentUserId, name, reason: `new input on ${moved.map((s) => s.id.slice(0, 8)).join(", ")}` });
     } else if (before && ctx.now - before.at >= REWAKE_MS) {
       plan.start.push({ agentUserId: a.agentUserId, name, reason: "work still handed: checking for follow-ups" });
     }
@@ -231,9 +251,9 @@ export interface WakerDeps {
   refused?: (name: string) => ReadonlySet<string>;
   /**
    * The sessions whose run on this computer ended and was said to (its worker's `endedSessionIds`: session id →
-   * its `resume` mark then); THROWS when that cannot be read.
+   * its {@link wakeMark} then); THROWS when that cannot be read.
    */
-  ended?: (name: string) => ReadonlyMap<string, boolean>;
+  ended?: (name: string) => ReadonlyMap<string, string>;
   now?: () => number;
   say?: (line: string) => void;
   /** Called after each good poll with what the pod said ("Wakes agents"); the device report rides here. Never awaited. */
@@ -378,7 +398,7 @@ export function createWaker(deps: WakerDeps): Waker {
       for (const id of list.unreadable) sayOnce(`unreadable:${id}`, `the pod could not read the work handed to agent ${id}; asking again every poll`);
       const savedNow = saved();
       const refused = new Map<string, ReadonlySet<string>>();
-      const ended = new Map<string, ReadonlyMap<string, boolean>>();
+      const ended = new Map<string, ReadonlyMap<string, string>>();
       for (const a of deps.refused || deps.ended ? list.agents : []) {
         const name = savedNow.get(a.agentUserId);
         if (!name) continue;
@@ -396,7 +416,12 @@ export function createWaker(deps: WakerDeps): Waker {
       for (const s of plan.start) {
         const handed = list.agents.find((a) => a.agentUserId === s.agentUserId)!;
         // A session a runner was working is not recorded: once nobody runs it, it wakes the agent at once.
-        woken.set(s.agentUserId, { sessions: handed.sessions.filter((x) => x.running !== true).map((x) => x.id), at: now() });
+        const wokenOn = handed.sessions.filter((x) => x.running !== true);
+        woken.set(s.agentUserId, {
+          sessions: wokenOn.map((x) => x.id),
+          at: now(),
+          marks: Object.fromEntries(wokenOn.map((x) => [x.id, wakeMark(x)])),
+        });
         say(`starting ${s.name} (${s.reason})`);
         const wokenFor = woken.get(s.agentUserId)!.sessions;
         const startedAt = now();
