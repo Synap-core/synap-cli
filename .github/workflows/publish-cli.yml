@@ -310,16 +310,19 @@ jobs:
       - name: Verify the PUBLISHED artifact
         working-directory: cli
         # 1.12.2 (run 39163073354) was on npm within minutes but 5 x 10 s was
-        # not enough, and npm caches the "no such version" answer: retry for
-        # up to ~4 min and always ask the registry, never the local cache.
+        # not enough, and npm caches the "no such version" answer: always ask
+        # the registry, never the local cache. 2026-12-18: four `next` publishes
+        # in a row (5ecbaee, fc42904, cc9a535, 6621e02) became visible 4-6 min
+        # after `npm publish` returned, past the old ~4 min window, so each run
+        # went red although the version was live. Retry for up to 15 min.
         env:
           npm_config_prefer_online: "true"
         run: |
           VERSION=$(node -p "require('./package.json').version")
-          for i in $(seq 1 16); do
+          for i in $(seq 1 45); do
             node scripts/verify-artifact.mjs --registry "@synap-core/cli@$VERSION" && exit 0
-            echo "registry not propagated yet (attempt $i/16) — retrying in 15s"
-            sleep 15
+            echo "registry not propagated yet (attempt $i/45) — retrying in 20s"
+            sleep 20
           done
           exit 1
 
