@@ -4,7 +4,6 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   buildWorkerPrompt,
-  buildWorkFolderPrompt,
   argvWeight,
   claudeRunArgs,
   DEFAULT_ALLOWED_TOOLS,
