@@ -15,7 +15,10 @@ export const DEFAULT_RUN_TIMEOUT_MS = 60 * 60_000;
  */
 export const DEFAULT_CLAUDE_RUN_TIMEOUT_MS = 180 * 60_000;
 
-/** While work stays handed to an agent, the waker starts it again after this long (room follow-ups). */
+/**
+ * While work stays handed to an agent, the waker starts it again after this long (room follow-ups), on a
+ * pod without the long-poll only: a pod with it moves the session's mark for every wake it means.
+ */
 export const REWAKE_MS = 15 * 60_000;
 
 /**
@@ -27,7 +30,8 @@ export const ENDED_SAY_AFTER_MS = 24 * 60 * 60_000;
 /**
  * Once said, the waker skips that session for this long after each look that
  * found nothing new, instead of every {@link REWAKE_MS}: a room post is still
- * read, within a day (at once when the agent is woken for other work).
+ * read, within a day (at once when the agent is woken for other work). On a pod
+ * with the long-poll the skip stands until the pod's mark moves (`endedSessionIds`).
  */
 export const ENDED_REWAKE_MS = 24 * 60 * 60_000;
 

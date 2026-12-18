@@ -29,11 +29,14 @@ const until = async (cond: () => boolean, ms = 3_000) => {
 };
 
 const OUTDATED = { code: "cli_outdated", minimum: "1.13.1", current: "1.12.0" };
+const FENCED = { error: "This door does not support scoped keys yet", code: "GRANT_DOOR_UNSUPPORTED" };
 const GOOD: WakeList = { computer: { id: "m-1", name: "CT112" }, wakesAgents: true, leaseMs: 120_000, agents: [{ agentUserId: "a-1", name: "a", sessions: [{ id: "s-1" }] }], unreadable: [] };
 
+/** The plain list's answers, in turn; an older pod: its key fence refuses the long-poll (using up no answer). */
 const answers = (list: Array<{ status: number; body: unknown }>) => {
   let i = 0;
-  return (async () => {
+  return (async (url: string) => {
+    if (url.includes("/wakes/wait")) return new Response(JSON.stringify(FENCED), { status: 403 });
     const a = list[Math.min(i++, list.length - 1)]!;
     return new Response(JSON.stringify(a.body), { status: a.status });
   }) as unknown as typeof fetch;

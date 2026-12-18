@@ -13,6 +13,7 @@ import {
   HubError,
 } from "../lib/hub-client.js";
 import { type BaseOpts } from "./data.js";
+import { waitOnHoldBody } from "../lib/ship/plan.js";
 import {
   closeQuestionDispositions,
   openQuestionsRefusal,
@@ -499,6 +500,44 @@ export async function updateSession(
     if (opts.progress !== undefined) log.dim(`  progress → ${opts.progress}%`);
     if (opts.status) log.dim(`  status → ${opts.status}`);
     if (opts.stage) log.dim(`  stage → ${opts.stage}`);
+  } catch (e) {
+    renderHubError(e);
+    process.exit(1);
+  }
+}
+
+// ─── sessionWaitOn ────────────────────────────────────────────────────────────
+
+/**
+ * `synap session wait-on <ref>`: the session pauses on a PR, a repo's main or a devbox job and the pod wakes
+ * its holder when it moves (plan c9b5b7ac D7a), in place of a process that waits (the retired `synap wait`).
+ * The ref is the pod's to judge (its hold grammar); only an active session is paused, so a hold already
+ * there is never overwritten.
+ */
+export async function sessionWaitOn(
+  ref: string,
+  sessionIdArg: string | undefined,
+  opts: BaseOpts & { to?: string; reason?: string }
+): Promise<void> {
+  try {
+    const cfg = await resolveHubConfig(opts);
+    const sessionId = sessionIdArg ?? resolveActiveSessionId(cfg.podUrl);
+    if (!sessionId) {
+      console.error(chalk.red("Error: no session: pass its id, or attach one (synap session attach <id>)."));
+      process.exit(1);
+    }
+    const body = waitOnHoldBody(ref, {
+      to: opts.to,
+      expectedStatus: "active",
+      reason: opts.reason ?? `waits for ${ref}${opts.to ? ` (${opts.to})` : ""}`,
+    });
+    const res = await hubPatch(`/focus-sessions/${sessionId}`, body, cfg);
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    log.success(`Session ${chalk.dim(sessionId.slice(0, 8))} paused until ${ref} moves${opts.to ? ` (${opts.to})` : ""}`);
+    log.dim("  The pod wakes it then: end this turn instead of waiting in it.");
   } catch (e) {
     renderHubError(e);
     process.exit(1);

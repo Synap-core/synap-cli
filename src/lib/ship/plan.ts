@@ -508,5 +508,19 @@ export function recordedOpenPrs(outcomes: SessionOutcome[], repo: string): numbe
 /** The dev fact a hold on this PR waits on (the pod lowercases the repo). */
 export const prHoldRef = (repo: string, n: number): string => `pr:${SHIP_OWNER.toLowerCase()}/${repo}#${n}`;
 
+/**
+ * THE pause that waits on a dev fact (`pr:` / `main:` / `job:`, the pod's hold grammar, which judges the ref)
+ * and asks the pod to wake the session's holder when it moves (`hold.wake`): `synap ship`'s hold and
+ * `synap session wait-on`. `expectedStatus`: the move happens only from that status, so an existing hold is
+ * never overwritten.
+ */
+export function waitOnHoldBody(ref: string, o: { reason: string; to?: string; expectedStatus?: string }): Record<string, unknown> {
+  return {
+    status: "paused",
+    ...(o.expectedStatus ? { expectedStatus: o.expectedStatus } : {}),
+    hold: { on: "external", ref, reason: o.reason, until: { moves: ref, ...(o.to ? { to: o.to } : {}) }, wake: true },
+  };
+}
+
 /** Did the pod refuse `to: "settles"` (A3, backend#1697, not deployed yet)? */
 export const settlesUnknown = (message: string): boolean => /hold\.until\.to/.test(message) && !/settles/.test(message);

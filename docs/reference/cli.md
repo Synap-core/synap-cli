@@ -24,7 +24,6 @@ Every command also accepts `-h, --help`.
 - [`synap doctor`](#synap-doctor) — Coherence preflight: pod host resolves, key authenticates, workspace/project exist on THIS pod, and why each configured key does or does not work — catches config drift in one call
 - [`synap versions`](#synap-versions) — Show LOCAL vs NPM vs CONTROL-PLANE vs POD version drift for workspace-templates, api-types, and capabilities
 - [`synap whoami`](#synap-whoami) — Show key owner vs EFFECTIVE user (+ isAgent), scopes/workspace, and flag env-vs-surface key divergence
-- [`synap wait`](#synap-wait) — Wait for a devbox job, a PR's checks or merge, or an Actions run; the status line shows the wait
 - [`synap ship`](#synap-ship) — Ship this branch: refuse a wrong tree, follow a merged base, run pnpm preflight, push once, gate the sha on the devbox, open the PR, mark it ready on green, record it and hold the session
 - [`synap update`](#synap-update) — Install the newest synap (npm install -g) and restart this computer's waker on it; never an older version than the one installed
 - [`synap switch`](#synap-switch) — Switch active pod (interactive picker if no name given)
@@ -129,6 +128,7 @@ Every command also accepts `-h, --help`.
   - [`synap session evidence`](#synap-session-evidence) — Post your own pass/fail report for one evidence-checked acceptance criterion
   - [`synap session evaluate`](#synap-session-evaluate) — Run every pending acceptance-criterion check (evidence, capability, judge) and print the verdicts
   - [`synap session wait`](#synap-session-wait) — Block until the human replies in the session room (or, with --events, until the session changes), then print it. Session: the argument, else the one attached to this terminal. Exit 0 replied · 1 timeout · 2 failure (auth/network/broken read); with --hook: 2 nudge · 0 anything else
+  - [`synap session wait-on`](#synap-session-wait-on) — Pause a session until a PR, a repo's main or a devbox job moves, and have the pod wake it then (ref: pr:<owner/name>#<n> \| main:<owner/name> \| job:<devbox job name>). Session: the argument, else the one attached to this terminal. End your turn after it: the pod wakes the session, nothing waits in a process
   - [`synap session post`](#synap-session-post) — Message ANOTHER of your sessions' agent: blocked_on_you / handoff may wake it, done / fyi never do. Replying to a message that woke you? Pass its id as --cause. Exit 0 delivered · 1 pod does not deliver agent messages · 2 failure
 - [`synap hooks`](#synap-hooks) — Claude Code hooks that connect a terminal to its Synap session
   - [`synap hooks install-wake`](#synap-hooks-install-wake) — Add the nudge hook (a Stop hook running `synap session wait --hook`) to this project's .claude/settings.json — idempotent, other hooks kept
@@ -503,50 +503,6 @@ Show key owner vs EFFECTIVE user (+ isAgent), scopes/workspace, and flag env-vs-
 | Option | Description | Default |
 |---|---|---|
 | `--json` | Output as JSON |  |
-
-## `synap wait`
-
-```
-synap wait [options] <kind> <target>
-```
-
-Wait for a devbox job, a PR's checks or merge, or an Actions run; the status line shows the wait
-
-| Argument | Required | Description |
-|---|---|---|
-| `kind` | yes | devbox \| pr \| run |
-| `target` | yes | devbox: <job>   pr: <owner/repo\|repo>#<n>   run: <run-url\|run-id> |
-
-| Option | Description | Default |
-|---|---|---|
-| `--interval <duration>` | Time between probes (default devbox 30s, pr/run 60s) |  |
-| `--timeout <duration>` | Give up after this long: exit 2 (default 4h) |  |
-| `--label <text>` | What the status line calls this wait |  |
-| `--for <what>` | pr: checks (default) or merged |  |
-| `--checks <names>` | pr --for checks: only these checks, comma-separated (default: all) |  |
-| `-R, --repo <owner/repo>` | run: the repository of a bare run id |  |
-| `--host <host>` | devbox: the ssh host (default devbox) |  |
-| `--since <duration>` | devbox: also accept a run that finished this long before the wait started (default 2m) |  |
-
-```text
-What each kind waits for:
-  devbox <job>      the devbox job of that name (gate.sh, q.sh, runlocked.sh) to finish a
-                    run that ended after the wait started (see --since). Reads
-                    `ssh devbox python3 ~/wt/devbox-status.py --name <job>` every 30 s.
-  pr <repo>#<n>     --for checks (default): every check on the PR (or the --checks list) to
-                    complete. --for merged: the PR to be merged or closed. A bare repo name
-                    means Synap-core/<repo>. Reads `gh pr view` every 60 s.
-  run <url|id>      a GitHub Actions run to complete. Reads `gh run view` every 60 s.
-
-It prints one line per state change and a final summary, and keeps its state in
-~/.synap/waits/<conversation>/<id>.json, which the Claude Code status line shows.
-
-Exit codes:
-  0  passed (devbox green; every check success/skipped/neutral; merged; run success)
-  1  failed (a red gate; a failed or cancelled check; closed unmerged; run failed)
-  2  timeout (--timeout, default 4h)
-  3  infra (devbox infra / died / refused / NOT-RUN), or the probe kept failing until the timeout
-```
 
 ## `synap ship`
 
@@ -1902,7 +1858,7 @@ Start this computer's agents when work is handed to them (the pod's "Wakes agent
 
 | Option | Description | Default |
 |---|---|---|
-| `--interval <dur>` | How often to ask the pod, 5s to 60s (e.g. 30s, 1m) | `"30s"` |
+| `--interval <dur>` | How often to ask a pod without the long-poll, 5s to 60s (e.g. 30s, 1m) | `"30s"` |
 | `--once` | Ask once, start what is due, wait for those workers, exit |  |
 | `--protocols <list>` | Passed to every worker it starts: code, work-folder (comma-separated) |  |
 
@@ -1979,7 +1935,7 @@ synap session [options] [command]
 
 Manage focus sessions (goal-bound AI work rooms)
 
-Subcommands: [`start`](#synap-session-start), [`list`](#synap-session-list), [`get`](#synap-session-get), [`update`](#synap-session-update), [`close`](#synap-session-close), [`attach`](#synap-session-attach), [`detach`](#synap-session-detach), [`current`](#synap-session-current), [`evidence`](#synap-session-evidence), [`evaluate`](#synap-session-evaluate), [`wait`](#synap-session-wait), [`post`](#synap-session-post)
+Subcommands: [`start`](#synap-session-start), [`list`](#synap-session-list), [`get`](#synap-session-get), [`update`](#synap-session-update), [`close`](#synap-session-close), [`attach`](#synap-session-attach), [`detach`](#synap-session-detach), [`current`](#synap-session-current), [`evidence`](#synap-session-evidence), [`evaluate`](#synap-session-evaluate), [`wait`](#synap-session-wait), [`wait-on`](#synap-session-wait-on), [`post`](#synap-session-post)
 
 ## `synap session start`
 
@@ -2192,6 +2148,27 @@ Block until the human replies in the session room (or, with --events, until the 
 | `--interval <duration>` | Delay between checks of the answer-only wait (e.g. 10s) | `"10s"` |
 | `--limit <n>` | Max answers / events per page, 1-100 | `"20"` |
 | `--json` | Output the reply(ies) or events — or the timeout — as JSON |  |
+| `--pod-url <url>` | Pod URL override |  |
+| `--api-key <key>` | API key override |  |
+
+## `synap session wait-on`
+
+```
+synap session wait-on [options] <ref> [sessionId]
+```
+
+Pause a session until a PR, a repo's main or a devbox job moves, and have the pod wake it then (ref: pr:<owner/name>#<n> | main:<owner/name> | job:<devbox job name>). Session: the argument, else the one attached to this terminal. End your turn after it: the pod wakes the session, nothing waits in a process
+
+| Argument | Required | Description |
+|---|---|---|
+| `ref` | yes |  |
+| `sessionId` | no |  |
+
+| Option | Description | Default |
+|---|---|---|
+| `--to <state>` | Only this move: pr merged \| closed \| checks_failed \| checks_green \| settles; job passed \| failed |  |
+| `--reason <text>` | Why it waits (default: "waits for <ref>") |  |
+| `--json` | Output the pod's reply as JSON |  |
 | `--pod-url <url>` | Pod URL override |  |
 | `--api-key <key>` | API key override |  |
 

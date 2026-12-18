@@ -173,7 +173,11 @@ describe("the waker hands the computer's trusted folders to the worker it starts
     const waker = createWaker({
       podUrl: "https://pod",
       computerKey: "k",
-      fetchImpl: (async () => new Response(JSON.stringify(list), { status: 200 })) as unknown as typeof fetch,
+      // The pod's long-poll: the same list, and how the wait ended.
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ ...list, wait: { status: "changed", nextSince: "2026-12-18T10:00:00.000Z", waitedSeconds: 1 } }), {
+          status: 200,
+        })) as unknown as typeof fetch,
       saved: () => new Map([["a-1", "a"]]),
       startWorker: (name, run) => (started.push({ name, run }), { done: Promise.resolve(0) }),
       say: () => {},

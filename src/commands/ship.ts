@@ -52,6 +52,7 @@ import {
   prBody,
   prFromGhOutput,
   prHoldRef,
+  waitOnHoldBody,
   prOutputKey,
   queueCommand,
   recordedOpenPrs,
@@ -860,17 +861,8 @@ async function recordAndHold(c: Ctx, s: State): Promise<number> {
     return SHIP_EXIT.OK;
   }
   const ref = prHoldRef(repo.name, num);
-  const holdBody = (to: string) => ({
-    status: "paused",
-    ...(status ? { expectedStatus: status } : {}),
-    hold: {
-      on: "external",
-      ref,
-      reason: `waits for ${repo.name}#${num} to settle: checks red, merged or closed`,
-      until: { moves: ref, to },
-      wake: true,
-    },
-  });
+  const holdBody = (to: string) =>
+    waitOnHoldBody(ref, { to, expectedStatus: status, reason: `waits for ${repo.name}#${num} to settle: checks red, merged or closed` });
   if (dry) {
     would("hold", `hold session ${session.slice(0, 8)} until ${ref} settles (wake: true)`);
     return SHIP_EXIT.OK;
