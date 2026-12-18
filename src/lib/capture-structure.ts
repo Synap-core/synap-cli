@@ -647,12 +647,19 @@ export function degradedMessage(res: StructureResult): string {
     res.degradedReason === "vision_provider_failed"
       ? "The AI that reads images did not read this one"
       : title;
-  // A file the pod kept as the run's source was not lost: never "nothing was
-  // created" beside the pod's own "kept" (finding 55b4b295).
-  const result = kept ? "the file is kept in your pod, not read" : "nothing was created";
+  // A file the pod kept as the run's source was not lost: it says so first,
+  // with the pod's reason, never "nothing was created" (findings be596c79,
+  // 55b4b295).
+  if (kept) {
+    const what = res.extraction?.kind === "image" ? "The image" : "The file";
+    const why = `${lead.charAt(0).toLowerCase()}${lead.slice(1)}`;
+    return said
+      ? `${what} was kept as a file; only its reading was skipped: ${why}. The pod says: ${said} ${detail}`
+      : `${what} was kept as a file; only its reading was skipped: ${why}. ${detail}`;
+  }
   return said
-    ? `${lead} — ${result}. The pod says: ${said} ${detail}`
-    : `${lead} — ${result}. ${detail}`;
+    ? `${lead} — nothing was created. The pod says: ${said} ${detail}`
+    : `${lead} — nothing was created. ${detail}`;
 }
 
 /**

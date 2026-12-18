@@ -1,15 +1,15 @@
 /**
- * Finding 55b4b295 (round 18, pod cec7cc22): two lines alarmed a person over
- * work the pod had done right.
+ * Two lines alarmed a person over work the pod had done right.
  *
- * 1. An unchanged re-run: the pod deduplicated onto the pending proposal
- *    before any read (run output `{proposalId, workspaceId, deduplicated: true}`,
- *    no counts). The CLI printed "Your pod did not say how many files it read
- *    … check the run page before you approve." Expected: "Nothing changed:
- *    your import is already waiting for review (d9eade6c)".
- * 2. An AVIF photo the image model does not read: the pod kept the file as
- *    the run's source, and said so, yet the line opened with "failed —
- *    nothing was created".
+ * 1. Finding 55b4b295 (round 18, pod cec7cc22), an unchanged re-run: the pod
+ *    deduplicated onto the pending proposal before any read (run output
+ *    `{proposalId, workspaceId, deduplicated: true}`, no counts). The CLI
+ *    printed "Your pod did not say how many files it read … check the run page
+ *    before you approve." Expected: "Nothing changed since your last import:
+ *    it is still waiting for your review: <link>".
+ * 2. Finding be596c79, an AVIF photo the image model does not read: the pod
+ *    kept the file as the run's source, and said so, yet the line opened with
+ *    "failed — nothing was created".
  */
 
 import { describe, it, expect } from "vitest";
@@ -28,6 +28,7 @@ import { degradedMessage, type StructureResult } from "../src/lib/capture-struct
 
 const PROPOSAL = "d9eade6c-1111-4222-8333-444455556666";
 const DEDUPED = { proposalId: PROPOSAL, workspaceId: "ws-1", deduplicated: true as const };
+const LEAD = "Nothing changed since your last import: it is still waiting for your review";
 
 describe("an unchanged re-run the pod deduplicated", () => {
   it("is known, nothing failed, and names the waiting proposal", () => {
@@ -39,9 +40,17 @@ describe("an unchanged re-run the pod deduplicated", () => {
       filesFailed: 0,
     });
     expect(corpusCompletionOutcome(DEDUPED)).toEqual({ status: "proposed" });
-    expect(corpusOutcomeLines(DEDUPED)).toEqual([
-      "Nothing changed: your import is already waiting for review (d9eade6c)",
-    ]);
+    expect(corpusOutcomeLines(DEDUPED)).toEqual([`${LEAD}: synap open proposal ${PROPOSAL}`]);
+  });
+
+  it("links the waiting proposal's page, else the run page", () => {
+    const line = corpusDeduplicatedLine("https://pod.example", PROPOSAL, "https://admin.example/run/1");
+    expect(line.startsWith(`${LEAD}: https://`)).toBe(true);
+    expect(line).toContain(PROPOSAL);
+    expect(corpusDeduplicatedLine("https://pod.example", null, "https://admin.example/run/1")).toBe(
+      `${LEAD}: https://admin.example/run/1`
+    );
+    expect(corpusDeduplicatedLine(null, null, null)).toBe(`${LEAD}.`);
   });
 
   it("a pod that reports no counts and no dedup is still UNKNOWN", () => {
@@ -73,7 +82,8 @@ describe("an unchanged re-run the pod deduplicated", () => {
     ];
     const lines = importSummaryLines(outcomes, { podUrl: "https://pod.example" });
     const text = lines.map((l) => l.text);
-    expect(text).toContain(corpusDeduplicatedLine(PROPOSAL));
+    expect(text).toContain(corpusDeduplicatedLine("https://pod.example", PROPOSAL));
+    expect(text.some((l) => l.startsWith(`${LEAD}: https://`))).toBe(true);
     expect(text).not.toContain(CORPUS_OUTCOME_UNAVAILABLE);
     expect(lines.filter((l) => l.level === "warn")).toEqual([]);
   });
@@ -90,16 +100,27 @@ describe("an image the pod kept but could not read", () => {
     intake: { degradedSourceKept: true, sourceDocumentIds: ["8e30bd52"] },
   };
 
-  it("says kept, not read, and never 'failed — nothing was created'", () => {
+  it("says the image was kept as a file and only its reading was skipped, with the pod's reason", () => {
     const o = degradedOutcome("winesafeTech.png", res, null, null);
     expect(o.degradedKept).toBe(true);
     const line = attachmentLine(o)!;
-    expect(line.startsWith("winesafeTech.png: kept, not read — ")).toBe(true);
+    expect(
+      line.startsWith(
+        "winesafeTech.png: The image was kept as a file; only its reading was skipped: " +
+          "the image model doesn't read this image's format."
+      )
+    ).toBe(true);
     expect(line).not.toMatch(/failed|nothing was created/);
-    expect(line).toContain("the file is kept in your pod, not read");
-    expect(line).toContain("The file itself is kept as this run's source");
+    expect(line).toContain("The pod says: winesafeTech.png is an AVIF image");
     // Kept already: no advice to upload it again.
     expect(line).not.toContain("synap upload");
+  });
+
+  it("the run summary counts it as kept, never as failed", () => {
+    const o = degradedOutcome("winesafeTech.png", res, null, null);
+    const text = importSummaryLines([o], { podUrl: "https://pod.example" }).map((l) => l.text);
+    expect(text).toContain("1 kept as a file, not read");
+    expect(text.join("\n")).not.toMatch(/failed|nothing was created/);
   });
 
   it("a file the pod did NOT keep still says failed — nothing was created", () => {
