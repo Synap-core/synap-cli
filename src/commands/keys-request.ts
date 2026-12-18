@@ -25,7 +25,6 @@ import {
   HubNetworkError,
 } from "../lib/hub-client.js";
 import { writeFileAtomic } from "../lib/atomic-file.js";
-import { getPodOverride, listPodProfiles } from "../lib/pod.js";
 
 export const EXIT_APPROVED = 0;
 export const EXIT_DENIED = 1;
@@ -311,76 +310,20 @@ export function podHost(podUrl: string): string {
   }
 }
 
-const normUrl = (u: string) => u.replace(/\/+$/, "").toLowerCase();
-
-export interface KeysTargetInput {
-  /** What `resolveHubConfig` answered (the saved active pod when no env key is set), or null when it threw. */
-  cfg: HubConfig | null;
-  /** The pod the person NAMED: `--pod`, else SYNAP_POD_URL. */
-  named?: string;
-  /** Saved pod profiles, to find the key issued for the named pod. */
-  saved: Array<{ name: string; podUrl: string; hubApiKey: string; agentUserId?: string }>;
-}
-
-export type KeysTarget = { ok: true; cfg: HubConfig } | { ok: false; message: string };
-
 /**
- * The pod and key a `keys request` runs against. A key request is approved by
- * the person for ONE pod, so the pod they named always wins: the resolved
- * config is used only when it is that pod, else the saved key issued for that
- * pod, else a refusal. Never another pod's key, never a silent fall back to
- * the active pod (SYNAP_POD_URL without SYNAP_HUB_API_KEY used to do both:
- * `resolveHubConfig` skips the env rung without a key).
+ * The pod and key a `keys request` runs against: whatever `resolveHubConfig`
+ * answers. A key request is approved for ONE pod, and the shared resolver
+ * already refuses to send one pod's key to another (SYNAP_POD_URL without
+ * SYNAP_HUB_API_KEY uses the key saved for that pod, else throws naming both
+ * hosts), so there is no second rule here, only the exit.
  */
-export function chooseKeysTarget({ cfg, named, saved }: KeysTargetInput): KeysTarget {
-  if (!named) {
-    return cfg ? { ok: true, cfg } : { ok: false, message: "No pod configured. Run: synap pods add" };
-  }
-  if (cfg && normUrl(cfg.podUrl) === normUrl(named)) return { ok: true, cfg };
-  const profile = saved.find((p) => normUrl(p.podUrl) === normUrl(named));
-  if (profile?.hubApiKey) {
-    return {
-      ok: true,
-      cfg: {
-        podUrl: profile.podUrl,
-        apiKey: profile.hubApiKey,
-        userId: "cli",
-        agentUserId: profile.agentUserId || undefined,
-      },
-    };
-  }
-  const other = cfg ? ` The saved active pod is ${podHost(cfg.podUrl)}; its key is not sent to another pod.` : "";
-  return {
-    ok: false,
-    message:
-      `You named ${podHost(named)}, but this machine has no key saved for it.${other} ` +
-      `Save one with: synap pods add (or set SYNAP_HUB_API_KEY together with SYNAP_POD_URL).`,
-  };
-}
-
 async function resolveKeysTarget(): Promise<HubConfig> {
-  let cfg: HubConfig | null = null;
   try {
-    cfg = await resolveHubConfig({});
-  } catch {
-    cfg = null;
-  }
-  const named = getPodOverride()?.podUrl || process.env.SYNAP_POD_URL || undefined;
-  const target = chooseKeysTarget({
-    cfg,
-    named,
-    saved: listPodProfiles().map((p) => ({
-      name: p.name,
-      podUrl: p.config.podUrl,
-      hubApiKey: p.config.hubApiKey,
-      agentUserId: p.config.agentUserId,
-    })),
-  });
-  if (!target.ok) {
-    console.error(target.message);
+    return await resolveHubConfig({});
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
     process.exit(EXIT_DENIED);
   }
-  return target.cfg;
 }
 
 export async function keysRequest(opts: KeysRequestOpts): Promise<void> {
