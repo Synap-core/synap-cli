@@ -4,6 +4,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   buildWorkerPrompt,
+  buildWorkFolderPrompt,
   argvWeight,
   claudeRunArgs,
   DEFAULT_ALLOWED_TOOLS,
@@ -416,6 +417,20 @@ describe("prompt + verdict", () => {
     expect(p).toContain("mcp__synap-pod__synap_*");
     expect(p).toContain("devbox/c5a34b78-");
     expect(p).toContain("WORKER-RESULT:");
+  });
+  it("the code-run prompt reads the LEAN session, which still carries the goal, outcomes and channelId it names", () => {
+    const p = buildWorkerPrompt({ sessionId: "c5a34b78-0000", goal: "g", agentName: "cc-devbox", cwd: "/w", mcpServer: "synap-pod" });
+    const read = p.split("\n").find((l) => l.startsWith("1. Read:")) ?? "";
+    expect(read).toContain("synap_get_session {sessionId, detail: 'lean'}");
+    // Fields the lean read (session header + outcomes section + room) must keep: session.goal, outcomes, session.channelId.
+    expect(read).toContain("the goal, outcomes and channelId (the room)");
+    expect(read).toContain("synap_get_thread_context {threadId: <channelId>}");
+  });
+  it("the work-folder prompt stays on the FULL session read (it needs metadata.prompt, params, stages, criteria)", () => {
+    const p = buildWorkFolderPrompt({ sessionId: "c5a34b78-0000", goal: "g", agentName: "hermes", workDir: "/w", mcpServer: "synap-pod" });
+    const read = p.split("\n").find((l) => l.startsWith("1. Read:")) ?? "";
+    expect(read).toContain("synap_get_session {sessionId}.");
+    expect(read).not.toContain("lean");
   });
   it("lets the goal name the directory and allows only a preview deploy the goal asks for", () => {
     const p = buildWorkerPrompt({ sessionId: "c5a34b78-0000", goal: "g", agentName: "cc-devbox", cwd: "/w", mcpServer: "synap-pod" });
