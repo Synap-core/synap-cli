@@ -877,7 +877,10 @@ export function buildWorkerPrompt(p: {
   treeDir?: string;
   /** The role the work was handed in (`handedRolePrompt`, after the protocol). */
   role?: HandedRole;
-  /** The pod restarts this run when its question is answered (`HandedItem.answerRestarts`): a question ends the run. */
+  /**
+   * The person's answer restarts this run here (`HandedItem.answerRestarts`, and something on this computer
+   * starts the agent again): a question only the person can answer ends the run.
+   */
   askEndsRun?: boolean;
 }): string {
   const short = p.sessionId.slice(0, 8);
@@ -902,14 +905,20 @@ export function buildWorkerPrompt(p: {
       : []),
     `4. Need help or a decision: post in the room starting with "QUESTION:" — kind "update" when the orchestrating AI can answer it, kind "question" only for a decision only the person can make. ${
       p.askEndsRun
-        ? `Then do not wait in this run: record what you have (step 5) and end with WORKER-RESULT: blocked — <the question>. The reply starts this session again on this computer, in this conversation. Or, when a safe default exists, state your assumption in the room and continue.`
-        : `Then wait for the reply: read synap_get_thread_context about every 60 seconds (Bash "sleep 60" between reads), up to 30 minutes, and use the first reply posted after your question. No reply: state your assumption in the room and continue, or stop and say what is blocked.`
+        ? `A kind "question": do not wait in this run; record what you have (step 5) and end with WORKER-RESULT: blocked — <the question>. The person's answer starts this session again on this computer, in this conversation. A kind "update": ${CODE_REPLY_WAIT}`
+        : `Then ${CODE_REPLY_WAIT}`
     }`,
     `5. Record EVERY deliverable as a session output: synap_update_session {sessionId, outcomes:[{key, label, kind, ref:{url}}]} — the draft PR (ref = its URL), the branch, the gate summary path (name both in the label)${p.design ? `, and the design (the outcome of kind "design", ref = the artifact's claude.ai URL); also put that URL on the session's subject entity (synap_update_entity)` : ""}. Then completeOutput <key> for each one that is finished now${p.design ? " (the design, a gate summary)" : " (a gate summary)"}. Never completeOutput a pull request, a branch or a commit: a PR is delivered only when it merges, and the merge sweeper marks it met then. Do not close the session; the owner does.`,
     `6. Report: post ONE paragraph in the room starting "Look at first:" — what changed, where (PR, branch${p.design ? ", artifact URL" : ""}), and the first thing to check.`,
     `7. End your final message with one line: WORKER-RESULT: done | blocked | failed — <one sentence>.`,
   ], p.role, p.sessionId);
 }
+
+/**
+ * How a code run waits for a reply to its room question: an orchestrating AI's reply is a plain room post,
+ * which restarts nothing, so it is waited for in the run.
+ */
+const CODE_REPLY_WAIT = `wait for the reply: read synap_get_thread_context about every 60 seconds (Bash "sleep 60" between reads), up to 30 minutes, and use the first reply posted after your question. No reply: state your assumption in the room and continue, or stop and say what is blocked.`;
 
 /** How long a work-folder run waits for an answer to its ask before it ends `blocked` (a pod that does not restart it on the answer). */
 export const ASK_WAIT_MINUTES = 30;
@@ -944,7 +953,10 @@ export function buildWorkFolderPrompt(p: {
   mcpServer: string;
   /** The role the work was handed in (`handedRolePrompt`, after the protocol). */
   role?: HandedRole;
-  /** The pod restarts this run when its ask is answered (`HandedItem.answerRestarts`): an ask ends the run. */
+  /**
+   * The person's answer restarts this run here (`HandedItem.answerRestarts`, and something on this computer
+   * starts the agent again): an ask ends the run.
+   */
   askEndsRun?: boolean;
 }): string {
   return fitPrompt([
@@ -1505,6 +1517,12 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   const mcpServer = RUN_MCP_SERVER;
   /** `once` for a `--once` worker: on its poll, its runs' config and their end report. */
   const runnerMode = opts.once ? ("once" as const) : undefined;
+  /**
+   * Something on this computer starts this agent again when its session moves: this worker loops, or the
+   * waker started it (it says so in the environment). A `--once` run started by hand has neither: its
+   * questions are waited for in the run (plan c9b5b7ac D4a).
+   */
+  const restartedHere = !opts.once || process.env[WOKEN_FOR_ENV] !== undefined;
 
   const allowed = (opts.allowedTools ? opts.allowedTools.split(",") : DEFAULT_ALLOWED_TOOLS)
     .map((t) => t.trim())
@@ -2084,8 +2102,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         : how.kind === "limitResume" && how.claudeSessionId
           ? LIMIT_RESUME_PROMPT
           : (workDir
-              ? buildWorkFolderPrompt({ sessionId: item.id, goal: item.goal, agentName: agent, workDir, mcpServer, role: item.role, askEndsRun: item.answerRestarts })
-              : buildWorkerPrompt({ sessionId: item.id, goal: item.goal, agentName: agent, cwd, mcpServer, design, treeDir, role: item.role, askEndsRun: item.answerRestarts })) +
+              ? buildWorkFolderPrompt({ sessionId: item.id, goal: item.goal, agentName: agent, workDir, mcpServer, role: item.role, askEndsRun: item.answerRestarts && restartedHere })
+              : buildWorkerPrompt({ sessionId: item.id, goal: item.goal, agentName: agent, cwd, mcpServer, design, treeDir, role: item.role, askEndsRun: item.answerRestarts && restartedHere })) +
             (how.kind === "fresh" && how.note ? how.note : "");
 
     const base = {
@@ -2786,7 +2804,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       const stamp = (useUp: boolean) => {
         const r = state.runs[item.id]!;
         if (useUp) r.signalSince = signal.at;
-        r.endedSaid = { saidAt: r.endedSaid?.saidAt ?? iso(), checkedAt: iso(), mark: wakeMark(item) };
+        // Not used up (no account with room): transient, it lapses on every pod (`endedSessionIds`).
+        r.endedSaid = { saidAt: r.endedSaid?.saidAt ?? iso(), checkedAt: iso(), mark: wakeMark(item), ...(useUp ? {} : { transient: true as const }) };
         save();
       };
       const account = await pick(shape.design);

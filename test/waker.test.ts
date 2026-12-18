@@ -312,7 +312,16 @@ describe("the long-poll (plan c9b5b7ac D2a, backend#2157)", () => {
   }
   const handed = (s: { signalAt?: string | null } = {}) =>
     list({ agents: [{ agentUserId: "a-1", name: "agent a-1", sessions: [{ id: "s-1", handedAt: T1, signalAt: null, ...s }] }] });
-  const mk = (fetchImpl: typeof fetch, o: { now?: () => number; refused?: (n: string) => ReadonlySet<string>; ended?: (n: string, lp: boolean) => ReadonlyMap<string, string> } = {}) => {
+  const mk = (
+    fetchImpl: typeof fetch,
+    o: {
+      now?: () => number;
+      refused?: (n: string) => ReadonlySet<string>;
+      ended?: (n: string, lp: boolean) => ReadonlyMap<string, string>;
+      launched?: (n: string, since: number) => ReadonlySet<string>;
+      startWorker?: () => { done: Promise<number | null> };
+    } = {}
+  ) => {
     const lines: string[] = [];
     const w = createWaker({
       podUrl: "https://p",
@@ -351,12 +360,79 @@ describe("the long-poll (plan c9b5b7ac D2a, backend#2157)", () => {
       { list: handed(), nextSince: T2 },
       { list: handed({ signalAt: T3 }), nextSince: T3 },
     ]);
-    const { w } = mk(p.fetchImpl, { now: () => t });
+    // Its worker launched a run of s-1.
+    const { w } = mk(p.fetchImpl, { now: () => t, launched: () => new Set(["s-1"]) });
     expect((await w.tick()).started).toEqual(["hermes"]);
     await w.waitForWorkers();
     t += REWAKE_MS;
     expect((await w.tick()).started).toEqual([]);
     expect((await w.tick()).started).toEqual(["hermes"]);
+  });
+
+  it("a session its worker launched no run of (it failed, no account had room) is retried after REWAKE_MS, also on a long-poll pod", async () => {
+    let t = 1_000_000;
+    const p = longPollPod([
+      { list: handed(), nextSince: T1 },
+      { list: handed(), nextSince: T2 },
+    ]);
+    const { w } = mk(p.fetchImpl, { now: () => t, launched: () => new Set() });
+    expect((await w.tick()).started).toEqual(["hermes"]);
+    await w.waitForWorkers();
+    t += REWAKE_MS - 1;
+    expect((await w.tick()).started).toEqual([]);
+    t += 1;
+    expect((await w.tick()).started).toEqual(["hermes"]);
+    // Its state could not be read: what it launched cannot be told, so it is retried too.
+    const unread = mk(longPollPod([{ list: handed(), nextSince: T1 }]).fetchImpl, {
+      now: () => t,
+      launched: () => {
+        throw new Error("state.json is not JSON");
+      },
+    }).w;
+    await unread.tick();
+    await unread.waitForWorkers();
+    t += REWAKE_MS;
+    expect((await unread.tick()).started).toEqual(["hermes"]);
+  });
+
+  it("a pod that answers at once with the same cursor, or a timeout that did not wait, is not paced: the loop waits its interval", async () => {
+    const p = longPollPod([
+      { list: handed(), nextSince: T1 },
+      { list: handed(), nextSince: T1 },
+      { list: handed(), nextSince: T2 },
+    ]);
+    const { w } = mk(p.fetchImpl);
+    expect((await w.tick()).paced).toBe(true);
+    expect((await w.tick()).paced).toBe(false); // changed, cursor did not move
+    expect((await w.tick()).paced).toBe(true);
+    const at = (wait: object) =>
+      mk((async () => new Response(JSON.stringify({ ...handed(), wait }), { status: 200 })) as unknown as typeof fetch).w.tick();
+    expect((await at({ status: "timeout", nextSince: T1, waitedSeconds: 0 })).paced).toBe(false);
+    expect((await at({ status: "timeout", nextSince: T1, waitedSeconds: 50 })).paced).toBe(true);
+  });
+
+  it("a worker that exits ends the long-poll in flight: what its end changed is asked for at once", async () => {
+    let calls = 0;
+    let aborted = false;
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      if (++calls === 1) {
+        return new Response(JSON.stringify({ ...handed(), wait: { status: "changed", nextSince: T1, waitedSeconds: 1 } }), { status: 200 });
+      }
+      return new Promise<Response>((_r, reject) =>
+        init!.signal!.addEventListener("abort", () => {
+          aborted = true;
+          reject(new DOMException("aborted", "AbortError"));
+        })
+      );
+    }) as unknown as typeof fetch;
+    let finish: (c: number) => void = () => {};
+    const { w } = mk(fetchImpl, { startWorker: () => ({ done: new Promise<number | null>((r) => (finish = r)) }) });
+    expect((await w.tick()).started).toEqual(["hermes"]);
+    const second = w.tick(); // waits for news
+    await new Promise((r) => setTimeout(r, 10));
+    finish(0);
+    expect(await second).toEqual({ wakesAgents: true, started: [], longPoll: true, paced: true });
+    expect(aborted).toBe(true);
   });
 
   it("the same work on an older pod is re-woken after REWAKE_MS, as before", async () => {
@@ -390,13 +466,16 @@ describe("the long-poll (plan c9b5b7ac D2a, backend#2157)", () => {
     expect((await w.tick()).started).toEqual(["hermes"]);
   });
 
-  it("a pod without it (404 or 405) is polled on its plain list, said once, and asked again after an hour", async () => {
-    for (const status of [404, 405]) {
+  it("a pod without it (its key fence's 403 GRANT_DOOR_UNSUPPORTED, 404 or 405) is polled on its plain list, said once, and asked again after an hour", async () => {
+    // The 403 every current pod answers a computer's scoped key on a door its fence does not list (backend auth.ts).
+    const fenced = () =>
+      new Response(JSON.stringify({ error: "This door does not support scoped keys yet: its reads are not bounded by a grant, so no permission opens it to this key (there is nothing to ask for). Use a door that does, for example the ask, orient or find tools.", code: "GRANT_DOOR_UNSUPPORTED" }), { status: 403 });
+    for (const older of [fenced, () => new Response("", { status: 404 }), () => new Response("", { status: 405 })]) {
       let t = 1_000_000;
       const urls: string[] = [];
       const fetchImpl = (async (url: string) => {
         urls.push(url.replace("https://p/api/hub/computers/me", ""));
-        return url.includes("/wakes/wait") ? new Response("", { status }) : new Response(JSON.stringify(handed()), { status: 200 });
+        return url.includes("/wakes/wait") ? older() : new Response(JSON.stringify(handed()), { status: 200 });
       }) as unknown as typeof fetch;
       const { w, lines } = mk(fetchImpl, { now: () => t });
       await w.tick();
@@ -413,16 +492,18 @@ describe("the long-poll (plan c9b5b7ac D2a, backend#2157)", () => {
     const one = (a: Answer | { status: number; body: unknown }) => waitWakeList("https://p", "k", null, longPollPod([a as Answer]).fetchImpl);
     await expect(one({ status: 200, body: handed() })).rejects.toThrow(/no wait cursor/);
     await expect(one({ status: 403, body: { code: "NOT_A_COMPUTER", error: "Only a computer" } })).rejects.toThrow(/refused the waker \(403/);
+    // Only the key fence's own refusal means "no long-poll here".
+    expect(await one({ status: 403, body: { error: "x", code: "GRANT_DOOR_UNSUPPORTED" } })).toBeNull();
     await expect(one({ status: 426, body: { code: "cli_outdated", minimum: "1.13.1", current: "1.12.0" } })).rejects.toBeInstanceOf(CliOutdatedError);
   });
 
-  it("the loop asks again at once after a long-poll (it waited itself), after its interval after a plain poll", async () => {
+  it("the loop asks again at once after a long-poll that waited itself, after its interval otherwise", async () => {
     const slept: number[] = [];
     const stop = new AbortController();
     const results = [true, false];
     await runWakerLoop({
       waker: {
-        tick: async () => ({ wakesAgents: true, started: [], longPoll: results.shift() }),
+        tick: async () => ({ wakesAgents: true, started: [], longPoll: true, paced: results.shift() }),
         waitForWorkers: async () => {},
         stopWorkers: async () => {},
       },

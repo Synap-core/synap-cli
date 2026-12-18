@@ -13,6 +13,7 @@ import {
   HubError,
 } from "../lib/hub-client.js";
 import { type BaseOpts } from "./data.js";
+import { waitOnHoldBody } from "../lib/ship/plan.js";
 import {
   closeQuestionDispositions,
   openQuestionsRefusal,
@@ -507,46 +508,29 @@ export async function updateSession(
 
 // ─── sessionWaitOn ────────────────────────────────────────────────────────────
 
-/** What `synap session wait-on` waits on: a PR, a repo's main, a devbox job (the pod's dev facts, `hold.until.moves`). */
-const WAIT_ON_REF = /^(?:pr:[\w.-]+\/[\w.-]+#\d+|main:[\w.-]+\/[\w.-]+|job:[\w.@:-]+)$/;
-
 /**
- * The pause that waits on `ref` and asks the pod to wake the session's holder
- * when it moves (`hold.wake`; plan c9b5b7ac D7a): the door `synap ship` holds a
- * PR with, in place of a process that waits (the retired `synap wait`). `to`
- * narrows the move (pr: merged, closed, checks_failed, checks_green, settles;
- * job: passed, failed); the pod refuses one it does not take, in its own words.
- * THROWS on a ref that is none of the three.
+ * `synap session wait-on <ref>`: the session pauses on a PR, a repo's main or a devbox job and the pod wakes
+ * its holder when it moves (plan c9b5b7ac D7a), in place of a process that waits (the retired `synap wait`).
+ * The ref is the pod's to judge (its hold grammar); only an active session is paused, so a hold already
+ * there is never overwritten.
  */
-export function waitOnBody(ref: string, opts: { to?: string; reason?: string } = {}): Record<string, unknown> {
-  if (!WAIT_ON_REF.test(ref)) {
-    throw new Error(`"${ref}" is not pr:<owner/name>#<n>, main:<owner/name> or job:<devbox job name>`);
-  }
-  return {
-    status: "paused",
-    hold: {
-      on: "external",
-      ref,
-      reason: opts.reason ?? `waits for ${ref}${opts.to ? ` (${opts.to})` : ""}`,
-      until: { moves: ref, ...(opts.to ? { to: opts.to } : {}) },
-      wake: true,
-    },
-  };
-}
-
 export async function sessionWaitOn(
   ref: string,
   sessionIdArg: string | undefined,
   opts: BaseOpts & { to?: string; reason?: string }
 ): Promise<void> {
   try {
-    const body = waitOnBody(ref, opts);
     const cfg = await resolveHubConfig(opts);
     const sessionId = sessionIdArg ?? resolveActiveSessionId(cfg.podUrl);
     if (!sessionId) {
       console.error(chalk.red("Error: no session: pass its id, or attach one (synap session attach <id>)."));
       process.exit(1);
     }
+    const body = waitOnHoldBody(ref, {
+      to: opts.to,
+      expectedStatus: "active",
+      reason: opts.reason ?? `waits for ${ref}${opts.to ? ` (${opts.to})` : ""}`,
+    });
     const res = await hubPatch(`/focus-sessions/${sessionId}`, body, cfg);
     if (opts.json) {
       console.log(JSON.stringify(res, null, 2));

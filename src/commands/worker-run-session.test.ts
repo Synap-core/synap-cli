@@ -22,6 +22,7 @@ import type { McpCallClient } from "../lib/mcp-call.js";
 import type { RunClaim } from "./worker-claim.js";
 import type { WorkerEngine } from "./worker-engine.js";
 import { buildWorkFolderPrompt, buildWorkerPrompt, createWorker, RUN_SESSION_ENV, sessionWritesLine } from "./worker.js";
+import { WOKEN_FOR_ENV } from "./waker-env.js";
 
 const S = "5913b741-0000-4000-8000-000000000001";
 const OTHER = "972e0c2a-0000-4000-8000-000000000002";
@@ -117,9 +118,10 @@ describe("a run works the session it was handed (finding 5913b741)", () => {
 });
 
 describe("a question ends the run when the pod restarts it on the answer (plan c9b5b7ac D4a)", () => {
-  const promptOf = async (item: Record<string, unknown>) => {
+  const promptOf = async (item: Record<string, unknown>, once = false) => {
+    fs.rmSync(path.join(home, ".synap", "worker", AGENT), { recursive: true, force: true }); // a fresh worker state each time
     const w = createWorker(
-      { agent: AGENT, cwd: home, protocols: "code,work-folder", workRoot: path.join(home, "work"), engine: hermes() },
+      { agent: AGENT, cwd: home, protocols: "code,work-folder", workRoot: path.join(home, "work"), engine: hermes(), once },
       {
         mcp: pod(item),
         podUrl: "https://pod.example",
@@ -145,5 +147,18 @@ describe("a question ends the run when the pod restarts it on the answer (plan c
     const p = await promptOf({});
     expect(p).toContain("synap_wait_for_answer");
     expect(p).not.toContain("Then do not wait in this run");
+  });
+
+  it("a --once worker started by hand: nothing here starts it again, so it waits; one the waker started ends", async () => {
+    const saved = process.env[WOKEN_FOR_ENV];
+    try {
+      delete process.env[WOKEN_FOR_ENV];
+      expect(await promptOf({ signalAt: null }, true)).toContain("synap_wait_for_answer");
+      process.env[WOKEN_FOR_ENV] = JSON.stringify({ name: AGENT, sessions: [S] });
+      expect(await promptOf({ signalAt: null }, true)).toContain("Then do not wait in this run");
+    } finally {
+      if (saved === undefined) delete process.env[WOKEN_FOR_ENV];
+      else process.env[WOKEN_FOR_ENV] = saved;
+    }
   });
 });

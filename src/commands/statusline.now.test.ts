@@ -202,19 +202,11 @@ describe("render touches no network", () => {
           JSON.stringify({ type: "user", timestamp: ts, message: { content: [{ type: "tool_result", tool_use_id: "toolu_a", content: "ok" }] }, toolUseResult: { status: "async_launched", agentId: "a1" } }),
         ].join("\n") + "\n"
       );
-      // A typed wait, running.
-      const wdir = path.join(home, ".synap", "waits", conv);
-      fs.mkdirSync(wdir, { recursive: true });
-      fs.writeFileSync(
-        path.join(wdir, "w.json"),
-        JSON.stringify({ id: "w", kind: "devbox", ref: "w7", label: "", pid: process.pid, startedAt: Date.now() - 120_000, probedAt: Date.now(), changedAt: Date.now(), state: "running", detail: "be-file · 1/2 done", attempt: 1, probeErrors: 0 })
-      );
-
       const out = await renderAs(conv, { transcript_path: transcript, cwd: home, rate_limits: { five_hour: { used_percentage: 10 } } });
 
       expect(fetchSpy).not.toHaveBeenCalled();
       expect(out).toHaveLength(4);
-      expect(out[3]).toBe("⏳ waiting on 2 · devbox w7 running (be-file · 1/2 done) 2m · Review the diff 5m");
+      expect(out[3]).toBe("⏳ waiting on 1 · Review the diff 5m");
       // The index it built is on disk for the next render.
       expect(JSON.parse(fs.readFileSync(path.join(home, ".synap", "statusline", `${conv}.json`), "utf-8")).open.a1).toBeDefined();
     } finally {
