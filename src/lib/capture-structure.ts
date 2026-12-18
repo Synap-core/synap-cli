@@ -324,6 +324,16 @@ export interface StructureResult {
     text?: string;
     textTruncated?: boolean;
   };
+  /**
+   * The pod's record of this run's intake. On a degraded read,
+   * `degradedSourceKept` says whether the file itself was kept as the run's
+   * source (`sourceDocumentIds` names it): an AVIF photo the image model does
+   * not read is kept, not lost (finding 55b4b295). Absent on an older pod.
+   */
+  intake?: {
+    degradedSourceKept?: boolean;
+    sourceDocumentIds?: string[];
+  } | null;
 }
 
 /** One materialized entity row in a /capture/execute response. */
@@ -504,7 +514,10 @@ export type DegradedReason =
  * at all — repeating the app's sentence here would be a new lie in place of the
  * old one.
  */
-export function describeDegradedReason(reason: DegradedReason | undefined): {
+export function describeDegradedReason(
+  reason: DegradedReason | undefined,
+  opts: { sourceKept?: boolean } = {}
+): {
   title: string;
   detail: string;
 } {
@@ -550,8 +563,9 @@ export function describeDegradedReason(reason: DegradedReason | undefined): {
     case "image_format_not_read":
       return {
         title: "The image model doesn't read this image's format",
-        detail:
-          "It reads PNG, JPEG, GIF and WebP; this file is another format (such as AVIF or HEIC). Save it as PNG or JPEG and re-run this import, or keep it as a file with `synap upload <file>`.",
+        detail: opts.sourceKept
+          ? "It reads PNG, JPEG, GIF and WebP; this file is another format (such as AVIF or HEIC). Save it as PNG or JPEG and re-run this import to have it read."
+          : "It reads PNG, JPEG, GIF and WebP; this file is another format (such as AVIF or HEIC). Save it as PNG or JPEG and re-run this import, or keep it as a file with `synap upload <file>`.",
       };
     case "image_missing_binary":
       return {
@@ -623,7 +637,8 @@ export function describeDegradedReason(reason: DegradedReason | undefined): {
  * reason says what actually happened and what to do about it.
  */
 export function degradedMessage(res: StructureResult): string {
-  const { title, detail } = describeDegradedReason(res.degradedReason);
+  const kept = sourceKept(res);
+  const { title, detail } = describeDegradedReason(res.degradedReason, { sourceKept: kept });
   const said = podSaid(res);
   // A vision step that failed is not assumed to be an outage: the pod says
   // why when it knows (finding be596c79: an AVIF named .png was refused by a
@@ -632,9 +647,20 @@ export function degradedMessage(res: StructureResult): string {
     res.degradedReason === "vision_provider_failed"
       ? "The AI that reads images did not read this one"
       : title;
+  // A file the pod kept as the run's source was not lost: never "nothing was
+  // created" beside the pod's own "kept" (finding 55b4b295).
+  const result = kept ? "the file is kept in your pod, not read" : "nothing was created";
   return said
-    ? `${lead} — nothing was created. The pod says: ${said} ${detail}`
-    : `${lead} — nothing was created. ${detail}`;
+    ? `${lead} — ${result}. The pod says: ${said} ${detail}`
+    : `${lead} — ${result}. ${detail}`;
+}
+
+/**
+ * Whether the pod kept the file itself on a degraded read, from the intake's
+ * own report. Only `true` counts: absent (an older pod) is not "kept".
+ */
+export function sourceKept(res: Pick<StructureResult, "intake">): boolean {
+  return res.intake?.degradedSourceKept === true;
 }
 
 /**
