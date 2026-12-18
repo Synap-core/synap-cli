@@ -1098,7 +1098,9 @@ function outcomeDegradedMessage(o: ItemOutcome): string {
  * A degraded item produced ZERO entities — the IS structurer was down and the
  * CLI deliberately created nothing. Exiting 0 on that told a scripted backfill
  * "success" while most of its input was silently lost, so `degraded` is a
- * non-zero outcome exactly like `failed`.
+ * non-zero outcome exactly like `failed` — unless the pod kept the file itself
+ * (`degradedKept`): then only its reading was skipped and nothing was lost, so
+ * it exits 0 (founder, round 19).
  *
  * Everything else stays 0, including a clean `--dry-run` (nothing was meant to
  * be written), a `skipped` item the user declined and an `empty` one (the
@@ -1108,13 +1110,18 @@ function outcomeDegradedMessage(o: ItemOutcome): string {
  * shared helper, so no other command's exit semantics change.
  */
 export function importExitCode(
-  outcomes: Array<{ status: ItemOutcome["status"]; skipReason?: string }>
+  outcomes: Array<{ status: ItemOutcome["status"]; skipReason?: string; degradedKept?: true }>
 ): number {
   // A file the CLI could not send (`skipped` WITH a reason) was not imported:
   // non-zero like `failed`, so a script never reads it as done. A skip the
-  // person chose at the prompt carries no reason and stays 0.
+  // person chose at the prompt carries no reason and stays 0. A file the pod
+  // kept as a file but could not read (`degradedKept`) is not a failure:
+  // nothing was lost (founder, round 19).
   return outcomes.some(
-    (o) => o.status === "failed" || o.status === "degraded" || (o.status === "skipped" && !!o.skipReason)
+    (o) =>
+      o.status === "failed" ||
+      (o.status === "degraded" && !o.degradedKept) ||
+      (o.status === "skipped" && !!o.skipReason)
   )
     ? 1
     : 0;
