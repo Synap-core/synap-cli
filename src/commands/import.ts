@@ -82,6 +82,7 @@ import {
   isDegraded,
   degradedMessage,
   podSaid,
+  sourceKept,
   readCaptureExecute,
   formatWorkspaceRouting,
   formatPendingWorkspaceSwitch,
@@ -990,6 +991,12 @@ export interface ItemOutcome {
    */
   degradedSaid?: string;
   /**
+   * The pod kept the file itself though it could not read it (the intake's
+   * `degradedSourceKept`): its line says "kept, not read", never "failed —
+   * nothing was created" (finding 55b4b295).
+   */
+  degradedKept?: true;
+  /**
    * What happened to the ORIGINAL file under `--keep-raw`. Absent when nothing
    * was kept. Never collapsed to a boolean: `denied` (policy said no) and
    * `failed` (storage broke) are different problems, and `proposed` means the
@@ -1033,6 +1040,8 @@ export interface ItemOutcome {
        * treat that as UNKNOWN, not as "0 failed".
        */
       outcomeKnown?: boolean;
+      /** Nothing was read again: the same import already waits for review. */
+      deduplicated?: true;
       filesProcessed?: number | null;
       filesFailed?: number | null;
       findings?: Array<{ id?: string; severity?: string; message?: string }>;
@@ -1062,6 +1071,7 @@ export function degradedOutcome(
     projectId,
     ...(res.degradedReason ? { degradedReason: res.degradedReason } : {}),
     ...(podSaid(res) ? { degradedSaid: podSaid(res) } : {}),
+    ...(sourceKept(res) ? { degradedKept: true as const } : {}),
   };
 }
 
@@ -1073,6 +1083,7 @@ function outcomeDegradedMessage(o: ItemOutcome): string {
     ...(o.degradedSaid
       ? { extraction: { kind: "file", extractor: "pod", warnings: [o.degradedSaid] } }
       : {}),
+    ...(o.degradedKept ? { intake: { degradedSourceKept: true } } : {}),
   } as StructureResult);
 }
 
@@ -1472,6 +1483,12 @@ export interface CorpusJobOutput {
   findings?: Array<{ id?: string; severity?: string; message?: string }>;
   /** A re-run of a source root: what changed since the last import (see readReimport). */
   reimport?: Record<string, unknown>;
+  /**
+   * The run filed nothing because the same read already waits for review:
+   * `proposalId` is that proposal, and no file was read again (so no counts).
+   * Absent otherwise, and on an older pod (finding 55b4b295).
+   */
+  deduplicated?: true;
 }
 
 /** Wire shape from GET /import/corpus-job/{jobId}. */
@@ -1508,7 +1525,9 @@ interface CorpusJobStatus {
 /** What a completed corpus job actually did, once the wire value is judged. */
 export type CorpusFileOutcome =
   | { known: false }
-  | { known: true; filesProcessed: number | null; filesFailed: number };
+  | { known: true; filesProcessed: number | null; filesFailed: number }
+  /** Nothing was read again: the same import already waits for review. */
+  | { known: true; deduplicated: true; proposalId: string | null; filesProcessed: null; filesFailed: 0 };
 
 /**
  * Judge a completed job's `output`.
@@ -1521,6 +1540,17 @@ export type CorpusFileOutcome =
 export function readCorpusFileOutcome(
   output: CorpusJobOutput | null | undefined
 ): CorpusFileOutcome {
+  // The pod's own word that the run read nothing because the same import
+  // already waits: known, and nothing failed (finding 55b4b295).
+  if (output?.deduplicated === true) {
+    return {
+      known: true,
+      deduplicated: true,
+      proposalId: output.proposalId ?? null,
+      filesProcessed: null,
+      filesFailed: 0,
+    };
+  }
   if (!output || typeof output.filesFailed !== "number") return { known: false };
   return {
     known: true,
@@ -1556,6 +1586,13 @@ export const CORPUS_OUTCOME_UNAVAILABLE =
   "Your pod did not say how many files it read or how many failed. " +
   "This is NOT a confirmation that every file was brought in: check the run page before you approve.";
 
+/** What an unchanged re-run says: the pod kept the import already waiting. */
+export function corpusDeduplicatedLine(proposalId: string | null | undefined): string {
+  return `Nothing changed: your import is already waiting for review${
+    proposalId ? ` (${proposalId.slice(0, 8)})` : ""
+  }`;
+}
+
 /**
  * The `files:` line: what was brought in, read and failed, zero parts left out.
  * `itemCount` is what this run sent (unknown on the `--job-status` re-poll).
@@ -1584,6 +1621,7 @@ export function corpusOutcomeLines(
 ): string[] {
   const outcome = readCorpusFileOutcome(output);
   if (!outcome.known) return [CORPUS_OUTCOME_UNAVAILABLE];
+  if ("deduplicated" in outcome) return [corpusDeduplicatedLine(outcome.proposalId)];
 
   const lines = [corpusFilesLine(itemCount, outcome.filesProcessed, outcome.filesFailed)];
   if (outcome.filesFailed > 0) {
@@ -2143,6 +2181,7 @@ async function processCorpusImport(
   const corpusFull = {
     ...corpus,
     outcomeKnown: fileOutcome.known,
+    ...(fileOutcome.known && "deduplicated" in fileOutcome ? { deduplicated: true as const } : {}),
     filesProcessed: fileOutcome.known ? fileOutcome.filesProcessed : null,
     filesFailed: fileOutcome.known ? fileOutcome.filesFailed : null,
     ...(output?.findings ? { findings: output.findings } : {}),
@@ -2511,6 +2550,7 @@ export async function importJobStatus(
             waiting: res.waiting ?? null,
             // Same UNKNOWN-vs-zero distinction the run path makes.
             outcomeKnown: state === "completed" ? fileOutcome.known : false,
+            ...(fileOutcome.known && "deduplicated" in fileOutcome ? { deduplicated: true } : {}),
             filesProcessed: fileOutcome.known ? fileOutcome.filesProcessed : null,
             filesFailed: fileOutcome.known ? fileOutcome.filesFailed : null,
             ...(output?.findings ? { findings: output.findings } : {}),
@@ -2551,9 +2591,12 @@ export async function importJobStatus(
     }
 
     if (state === "completed") {
+      const deduplicated = fileOutcome.known && "deduplicated" in fileOutcome;
       if (lostFiles) log.warn("  Some files failed. The rest is waiting for your review.");
+      else if (deduplicated) log.success(`  ${corpusDeduplicatedLine(output?.proposalId)}`);
       else log.success("  Waiting for your review.");
-      for (const line of corpusOutcomeLines(output)) {
+      // A deduplicated run's one line is the success line above.
+      for (const line of deduplicated ? [] : corpusOutcomeLines(output)) {
         if (fileOutcome.known && !lostFiles) log.dim(`  ${line}`);
         else log.warn(`  ${line}`);
       }
@@ -2610,7 +2653,7 @@ export function attachmentLine(o: ItemOutcome): string | null {
     case "dry-run":
       return `${o.label}: would create ${o.entities ?? 0} (dry run)`;
     case "degraded":
-      return `${o.label}: failed — ${outcomeDegradedMessage(o)}`;
+      return `${o.label}: ${o.degradedKept ? "kept, not read" : "failed"} — ${outcomeDegradedMessage(o)}`;
     default:
       // skipped / failed already said their line where they happened.
       return null;
@@ -2677,7 +2720,8 @@ export function importSummaryLines(
     const line = corpusFilesLine(corpus.itemCount, corpus.filesProcessed, corpus.filesFailed);
     if (corpusLost) warn(line);
     else info(line);
-    if (corpus.state === "completed" && !corpus.outcomeKnown) warn(CORPUS_OUTCOME_UNAVAILABLE);
+    if (corpus.state === "completed" && corpus.deduplicated) info(corpusDeduplicatedLine(corpus.proposalId));
+    else if (corpus.state === "completed" && !corpus.outcomeKnown) warn(CORPUS_OUTCOME_UNAVAILABLE);
     // What the pod named but did not lose (empty files, notes read without
     // the AI): said even on a clean run, so "66 brought in · 62 read" has
     // its 4 (dogfood S2, 15 Dec 2026).
