@@ -996,6 +996,8 @@ export interface ItemOutcome {
    * nothing was created" (finding 55b4b295).
    */
   degradedKept?: true;
+  /** The extraction's kind on a degraded read ("image", "pdf"…), for its words. */
+  degradedKind?: string;
   /**
    * What happened to the ORIGINAL file under `--keep-raw`. Absent when nothing
    * was kept. Never collapsed to a boolean: `denied` (policy said no) and
@@ -1072,6 +1074,7 @@ export function degradedOutcome(
     ...(res.degradedReason ? { degradedReason: res.degradedReason } : {}),
     ...(podSaid(res) ? { degradedSaid: podSaid(res) } : {}),
     ...(sourceKept(res) ? { degradedKept: true as const } : {}),
+    ...(res.extraction?.kind ? { degradedKind: res.extraction.kind } : {}),
   };
 }
 
@@ -1080,9 +1083,11 @@ function outcomeDegradedMessage(o: ItemOutcome): string {
   return degradedMessage({
     degraded: true,
     degradedReason: o.degradedReason,
-    ...(o.degradedSaid
-      ? { extraction: { kind: "file", extractor: "pod", warnings: [o.degradedSaid] } }
-      : {}),
+    extraction: {
+      kind: o.degradedKind ?? "file",
+      extractor: "pod",
+      ...(o.degradedSaid ? { warnings: [o.degradedSaid] } : {}),
+    },
     ...(o.degradedKept ? { intake: { degradedSourceKept: true } } : {}),
   } as StructureResult);
 }
@@ -1586,11 +1591,22 @@ export const CORPUS_OUTCOME_UNAVAILABLE =
   "Your pod did not say how many files it read or how many failed. " +
   "This is NOT a confirmation that every file was brought in: check the run page before you approve.";
 
-/** What an unchanged re-run says: the pod kept the import already waiting. */
-export function corpusDeduplicatedLine(proposalId: string | null | undefined): string {
-  return `Nothing changed: your import is already waiting for review${
-    proposalId ? ` (${proposalId.slice(0, 8)})` : ""
-  }`;
+/**
+ * What an unchanged re-run says: the pod kept the import already waiting
+ * (finding 55b4b295). The link is the waiting proposal's page, else the run's
+ * page, else the command that opens the proposal.
+ */
+export function corpusDeduplicatedLine(
+  podUrl: string | null,
+  proposalId: string | null | undefined,
+  runUrl?: string | null
+): string {
+  const link =
+    proposalId && podUrl
+      ? proposalWebLink(podUrl, proposalId)
+      : runUrl ?? (proposalId ? `synap open proposal ${proposalId}` : null);
+  const lead = "Nothing changed since your last import: it is still waiting for your review";
+  return link ? `${lead}: ${link}` : `${lead}.`;
 }
 
 /**
@@ -1621,7 +1637,7 @@ export function corpusOutcomeLines(
 ): string[] {
   const outcome = readCorpusFileOutcome(output);
   if (!outcome.known) return [CORPUS_OUTCOME_UNAVAILABLE];
-  if ("deduplicated" in outcome) return [corpusDeduplicatedLine(outcome.proposalId)];
+  if ("deduplicated" in outcome) return [corpusDeduplicatedLine(null, outcome.proposalId)];
 
   const lines = [corpusFilesLine(itemCount, outcome.filesProcessed, outcome.filesFailed)];
   if (outcome.filesFailed > 0) {
@@ -2593,7 +2609,7 @@ export async function importJobStatus(
     if (state === "completed") {
       const deduplicated = fileOutcome.known && "deduplicated" in fileOutcome;
       if (lostFiles) log.warn("  Some files failed. The rest is waiting for your review.");
-      else if (deduplicated) log.success(`  ${corpusDeduplicatedLine(output?.proposalId)}`);
+      else if (deduplicated) log.success(`  ${corpusDeduplicatedLine(cfg.podUrl, output?.proposalId, runUrl)}`);
       else log.success("  Waiting for your review.");
       // A deduplicated run's one line is the success line above.
       for (const line of deduplicated ? [] : corpusOutcomeLines(output)) {
@@ -2653,7 +2669,10 @@ export function attachmentLine(o: ItemOutcome): string | null {
     case "dry-run":
       return `${o.label}: would create ${o.entities ?? 0} (dry run)`;
     case "degraded":
-      return `${o.label}: ${o.degradedKept ? "kept, not read" : "failed"} — ${outcomeDegradedMessage(o)}`;
+      // A kept file's line says what was kept first; never "failed".
+      return o.degradedKept
+        ? `${o.label}: ${outcomeDegradedMessage(o)}`
+        : `${o.label}: failed — ${outcomeDegradedMessage(o)}`;
     default:
       // skipped / failed already said their line where they happened.
       return null;
@@ -2720,7 +2739,9 @@ export function importSummaryLines(
     const line = corpusFilesLine(corpus.itemCount, corpus.filesProcessed, corpus.filesFailed);
     if (corpusLost) warn(line);
     else info(line);
-    if (corpus.state === "completed" && corpus.deduplicated) info(corpusDeduplicatedLine(corpus.proposalId));
+    if (corpus.state === "completed" && corpus.deduplicated) {
+      info(corpusDeduplicatedLine(ctx.podUrl, corpus.proposalId, corpus.runUrl));
+    }
     else if (corpus.state === "completed" && !corpus.outcomeKnown) warn(CORPUS_OUTCOME_UNAVAILABLE);
     // What the pod named but did not lose (empty files, notes read without
     // the AI): said even on a clean run, so "66 brought in · 62 read" has
@@ -2744,8 +2765,11 @@ export function importSummaryLines(
   // import that lost files still waits for review (its files line says what
   // failed); a per-file item that could not be read is "failed".
   const count = (pred: (o: ItemOutcome) => boolean) => outcomes.filter(pred).length;
+  // A file the pod kept but could not read is not "failed": it is counted
+  // and listed as kept (finding be596c79).
+  const isKeptUnread = (o: ItemOutcome) => o.status === "degraded" && !!o.degradedKept && !o.batch?.corpus;
   const isFailed = (o: ItemOutcome) =>
-    o.status === "failed" || (o.status === "degraded" && !o.batch?.corpus);
+    o.status === "failed" || (o.status === "degraded" && !o.batch?.corpus && !o.degradedKept);
   const waiting = count((o) => o.status === "proposed" || (o.status === "degraded" && !!o.batch?.corpus));
   const created = outcomes
     .filter((o) => o.status === "stored")
@@ -2766,6 +2790,8 @@ export function importSummaryLines(
   if (already) parts.push(`${already} already in your pod`);
   const skipped = count((o) => o.status === "skipped");
   if (skipped) parts.push(`${skipped} skipped`);
+  const keptUnread = outcomes.filter(isKeptUnread);
+  if (keptUnread.length) parts.push(`${keptUnread.length} kept as a file, not read`);
   const failed = outcomes.filter(isFailed);
   if (failed.length) parts.push(`${failed.length} failed`);
   if (parts.length) info(parts.join(" · "));
@@ -2790,6 +2816,8 @@ export function importSummaryLines(
       }`
   );
   for (const row of cappedList(failedRows)) dim(row);
+  const keptRows = keptUnread.map((o) => `– ${displayLabel(o)}: ${outcomeDegradedMessage(o)}`);
+  for (const row of cappedList(keptRows)) dim(row);
 
   // run: — once. The background run's page, else the import session of a
   // synchronous batch.
