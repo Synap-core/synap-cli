@@ -3,10 +3,8 @@
  * it starts this computer's agents when work is handed to them, so an agent
  * no worker runs reads "Can wake" on the pod instead of "Nothing can start it".
  *
- * One loop on the COMPUTER's key, a long-poll (plan c9b5b7ac D2a):
- *   GET /api/hub/computers/me/wakes/wait?since=<cursor>  (X-Synap-Runner: synap-waker/<v>)
- * answered as soon as the pod has news for this waker, else after about 50 s;
- * a pod without it (older) is polled every 30 s on GET /api/hub/computers/me/wakes.
+ * One loop on the COMPUTER's key, every 30 s:
+ *   GET /api/hub/computers/me/wakes  (X-Synap-Runner: synap-waker/<v>)
  * That read is the computer's wake lease (the pod counts the waker online for
  * 2 min after it). The answer is the agents on this computer that the pod's
  * wake rule reads `can_wake` AND that have work handed to them. For each one
@@ -14,10 +12,9 @@
  * --once`, which runs the work and exits; its engine pin (synap worker) still
  * decides what may run. The waker decides nothing about the work itself.
  *
- * When it starts an agent: a handed session it has not started it for yet, or
- * one whose mark the pod moved (new input, a pod wake); on a pod without the
- * long-poll also again after {@link REWAKE_MS} while work stays handed
- * (follow-ups in the room). Never two workers for one agent at a time.
+ * When it starts an agent: a handed session it has not started it for yet, or,
+ * while work stays handed, again after {@link REWAKE_MS} (follow-ups in the
+ * room). Never two workers for one agent at a time.
  *
  * Beside the poll it runs this computer's HOST RUNNER on the same key
  * (`lib/host/runner.ts`): installs from the pod, and `agent_add`, an agent a
@@ -51,17 +48,8 @@ import type { McpCallClient } from "../lib/mcp-call.js";
 
 export { TRUSTED_FOLDERS_ENV, WAKER_HOSTS_ENV };
 
-/** How often the waker polls (and renews its lease) a pod without the long-poll. */
+/** How often the waker polls (and renews its lease). */
 export const WAKER_INTERVAL_MS = 30_000;
-/**
- * The long-poll (`/computers/me/wakes/wait`, backend#2157): each call waits up
- * to this long for news (the pod takes 1-90 s) and renews the lease while it waits.
- */
-export const WAKER_LONG_POLL_SECONDS = 50;
-/** A pod that said it has no long-poll is asked again this often: it may have been updated since. */
-export const WAKER_LONG_POLL_REPROBE_MS = 60 * 60_000;
-/** The least time between two long-polls: a pod that answers at once every time is never asked in a loop. */
-export const WAKER_LONG_POLL_GAP_MS = 1_000;
 /**
  * The pod counts the waker online for 2 min after a poll; past 60 s a single
  * slow poll lets the lease lapse and the computer flaps offline. Below 5 s the
@@ -111,69 +99,17 @@ export interface WakeList {
   why?: string;
 }
 
-const wakesUrl = (podUrl: string, rest = "") => `${podUrl.replace(/\/+$/, "")}/api/hub/computers/me/wakes${rest}`;
-const wakerHeaders = (computerKey: string) => ({
-  Authorization: `Bearer ${computerKey}`,
-  ...clientHeader("synap-waker"),
-  ...wakerRunnerHeader(),
-});
-
 /** The pod's answer for this computer. THROWS on any refusal or unreadable body: a failed read is not an empty list. */
 export async function fetchWakeList(
   podUrl: string,
   computerKey: string,
   fetchImpl: typeof fetch = fetch
 ): Promise<WakeList> {
-  const res = await fetchImpl(wakesUrl(podUrl), { headers: wakerHeaders(computerKey), signal: AbortSignal.timeout(20_000) });
-  return readWakeList(res, await res.text());
-}
-
-/** How a long-poll ended (the pod's `wait`): `changed` = it has news for the waker; `nextSince` is the next call's `since`. */
-export interface WakeWait {
-  status: "changed" | "timeout";
-  nextSince: string;
-  waitedSeconds: number;
-}
-
-/**
- * The long-poll of the list (plan c9b5b7ac D2a, backend#2157): the same caller,
- * lease and list, answered as soon as the pod has news for this waker after
- * `since` (new input or a new hand on a session nobody runs, an event the wake
- * rule rings, the list or the "Wakes agents" switch changing), else after
- * {@link WAKER_LONG_POLL_SECONDS}. With no `since` (a waker that just started)
- * it answers within a second, with the cursor for the next call. NULL when the
- * pod has no long-poll: 404 or 405, or the 403 `GRANT_DOOR_UNSUPPORTED` of an
- * older pod's key fence (a computer's key is a scoped key, and that pod's fence
- * admits only the plain list); the caller polls the plain list. THROWS as
- * {@link fetchWakeList} does, and on an answer with no cursor. `stop` ends the
- * wait at once (the waker is stopping, or a worker it started exited).
- */
-export async function waitWakeList(
-  podUrl: string,
-  computerKey: string,
-  since: string | null,
-  fetchImpl: typeof fetch = fetch,
-  stop?: AbortSignal
-): Promise<{ list: WakeList; wait: WakeWait } | null> {
-  const query = since ? `?waitSeconds=${WAKER_LONG_POLL_SECONDS}&since=${encodeURIComponent(since)}` : "?waitSeconds=1";
-  const timeout = AbortSignal.timeout((WAKER_LONG_POLL_SECONDS + 20) * 1000);
-  const res = await fetchImpl(wakesUrl(podUrl, `/wait${query}`), {
-    headers: wakerHeaders(computerKey),
-    signal: stop && typeof AbortSignal.any === "function" ? AbortSignal.any([timeout, stop]) : timeout,
+  const res = await fetchImpl(`${podUrl.replace(/\/+$/, "")}/api/hub/computers/me/wakes`, {
+    headers: { Authorization: `Bearer ${computerKey}`, ...clientHeader("synap-waker"), ...wakerRunnerHeader() },
+    signal: AbortSignal.timeout(20_000),
   });
-  if (res.status === 404 || res.status === 405) return null;
   const text = await res.text();
-  if (res.status === 403 && /"code"\s*:\s*"GRANT_DOOR_UNSUPPORTED"/.test(text)) return null;
-  const list = readWakeList(res, text);
-  const wait = (list as { wait?: Partial<WakeWait> }).wait;
-  if (!wait || typeof wait.nextSince !== "string" || (wait.status !== "changed" && wait.status !== "timeout")) {
-    throw new Error(`the pod's long-poll answer carries no wait cursor: ${text.slice(0, 160)}`);
-  }
-  return { list, wait: wait as WakeWait };
-}
-
-/** One answer of the wake list, read: THROWS on a refusal (426 as {@link CliOutdatedError}) or a body that is not one. */
-function readWakeList(res: Response, text: string): WakeList {
   let body: unknown;
   try {
     body = JSON.parse(text);
@@ -205,12 +141,6 @@ export interface WokenRecord {
   at: number;
   /** Each of those sessions' {@link wakeMark} then: one the pod marks differently since is new input. */
   marks?: Record<string, string>;
-  /**
-   * Once its worker exited: those of `sessions` it launched no run of (it failed, could not read the session,
-   * found no Claude account with room), all of them when that cannot be told. Retried after REWAKE_MS, also
-   * on a long-poll pod. Absent while the worker runs.
-   */
-  unlaunched?: string[];
 }
 
 export interface WakePlan {
@@ -237,9 +167,6 @@ export interface WakePlan {
  * A second stale→resume with the same flag and `handedAt` is NOT seen here (`quietSince`
  * is not in the mark: it moves with the agent's own posts), so it waits for the stamp to
  * lapse (ENDED_REWAKE_MS) or for other work to wake the agent.
- * `longPoll`: the pod has the long-poll, so it moves the mark for every wake it means
- * (a fired wake Wait counts as input, backend#2159): the timed re-wake after REWAKE_MS is
- * only for a session the agent's last worker launched no run of (`WokenRecord.unlaunched`).
  */
 export function planWakes(
   list: WakeList,
@@ -250,7 +177,6 @@ export function planWakes(
     now: number;
     refused?: ReadonlyMap<string, ReadonlySet<string>>;
     ended?: ReadonlyMap<string, ReadonlyMap<string, string>>;
-    longPoll?: boolean;
   }
 ): WakePlan {
   const plan: WakePlan = { start: [], notSaved: [] };
@@ -274,11 +200,7 @@ export function planWakes(
       plan.start.push({ agentUserId: a.agentUserId, name, reason: `handed ${fresh.map((s) => s.id.slice(0, 8)).join(", ")}` });
     } else if (moved.length) {
       plan.start.push({ agentUserId: a.agentUserId, name, reason: `new input on ${moved.map((s) => s.id.slice(0, 8)).join(", ")}` });
-    } else if (
-      before &&
-      ctx.now - before.at >= REWAKE_MS &&
-      (!ctx.longPoll || before.unlaunched === undefined || sessions.some((s) => before.unlaunched!.includes(s.id)))
-    ) {
+    } else if (before && ctx.now - before.at >= REWAKE_MS) {
       plan.start.push({ agentUserId: a.agentUserId, name, reason: "work still handed: checking for follow-ups" });
     }
   }
@@ -329,12 +251,9 @@ export interface WakerDeps {
   refused?: (name: string) => ReadonlySet<string>;
   /**
    * The sessions whose run on this computer ended and was said to (its worker's `endedSessionIds`: session id →
-   * its {@link wakeMark} then); THROWS when that cannot be read. `longPoll`: this poll was the pod's long-poll
-   * (its stamps then stand until the mark moves, never lapse).
+   * its {@link wakeMark} then); THROWS when that cannot be read.
    */
-  ended?: (name: string, longPoll: boolean) => ReadonlyMap<string, string>;
-  /** Ends a long-poll in flight at once (the waker is stopping). */
-  signal?: AbortSignal;
+  ended?: (name: string) => ReadonlyMap<string, string>;
   now?: () => number;
   say?: (line: string) => void;
   /** Called after each good poll with what the pod said ("Wakes agents"); the device report rides here. Never awaited. */
@@ -415,12 +334,7 @@ export function stoppedLine(agent: string, computer: string | null, why: string,
 }
 
 export interface Waker {
-  /**
-   * `longPoll`: the list came from the pod's long-poll. `paced`: that long-poll waited for news itself (it
-   * timed out after waiting, or its cursor moved), so the next one may follow at once; otherwise the loop
-   * waits its interval (a pod that answers at once with the same cursor is never asked in a loop).
-   */
-  tick(): Promise<{ wakesAgents: boolean; started: string[]; longPoll?: boolean; paced?: boolean }>;
+  tick(): Promise<{ wakesAgents: boolean; started: string[] }>;
   waitForWorkers(): Promise<void>;
   /** Asks every worker it started to end, then waits for them. */
   stopWorkers(): Promise<void>;
@@ -443,47 +357,11 @@ export function createWaker(deps: WakerDeps): Waker {
   let autoUpdate = false;
   /** An automatic update is under way. */
   let updating = false;
-  /** The long-poll's cursor: the last answer's `wait.nextSince` (null before the first). */
-  let since: string | null = null;
-  /** When the pod last said it has no long-poll (ms); null: it has one, or was not asked yet. */
-  let noLongPollAt: number | null = null;
-  /** The long-poll in flight: a worker that exits ends it, so what its end changed is asked for at once. */
-  let inFlight: AbortController | null = null;
   return {
     async tick() {
       let list: WakeList;
-      let longPoll = false;
-      let paced = false;
       try {
-        const asks = noLongPollAt === null || now() - noLongPollAt >= WAKER_LONG_POLL_REPROBE_MS;
-        let waited: Awaited<ReturnType<typeof waitWakeList>> = null;
-        if (asks) {
-          const own = (inFlight = new AbortController());
-          const stop = deps.signal && typeof AbortSignal.any === "function" ? AbortSignal.any([deps.signal, own.signal]) : own.signal;
-          try {
-            waited = await waitWakeList(deps.podUrl, deps.computerKey, since, deps.fetchImpl, stop);
-          } catch (err) {
-            // Ended by a worker's exit, not by the stop: asked again at once, nothing planned on no answer.
-            if (own.signal.aborted && !deps.signal?.aborted) return { wakesAgents: true, started: [], longPoll: true, paced: true };
-            throw err;
-          } finally {
-            if (inFlight === own) inFlight = null;
-          }
-        }
-        if (waited) {
-          list = waited.list;
-          paced = waited.wait.status === "timeout" ? waited.wait.waitedSeconds >= 1 : waited.wait.nextSince !== since;
-          since = waited.wait.nextSince;
-          noLongPollAt = null;
-          longPoll = true;
-          said.delete("no-long-poll");
-        } else {
-          if (asks) {
-            noLongPollAt = now();
-            sayOnce("no-long-poll", "this pod has no long-poll yet (it is older than this synap): polling it instead, and asking again every hour");
-          }
-          list = await fetchWakeList(deps.podUrl, deps.computerKey, deps.fetchImpl);
-        }
+        list = await fetchWakeList(deps.podUrl, deps.computerKey, deps.fetchImpl);
       } catch (err) {
         if (!(err instanceof CliOutdatedError)) throw err;
         // Too old: nothing is started (the workers would be refused too); said once, while it lasts.
@@ -510,7 +388,7 @@ export function createWaker(deps: WakerDeps): Waker {
       }
       if (!list.wakesAgents) {
         sayOnce("off", `"Wakes agents" is off for ${list.computer.name ?? "this computer"}: nothing is started. ${list.why ?? ""}`.trim());
-        return { wakesAgents: false, started: [], longPoll, paced };
+        return { wakesAgents: false, started: [] };
       }
       said.delete("off");
       // Said once while it lasts, and again if it comes back after a good read.
@@ -526,19 +404,13 @@ export function createWaker(deps: WakerDeps): Waker {
         if (!name) continue;
         try {
           if (deps.refused) refused.set(a.agentUserId, deps.refused(name));
-          if (deps.ended) ended.set(a.agentUserId, deps.ended(name, longPoll));
+          if (deps.ended) ended.set(a.agentUserId, deps.ended(name));
         } catch (err) {
           // Unreadable is not "nothing refused": said, and the agent is woken as before (its worker reads the file itself).
           sayOnce(`refused:${name}`, `${name}'s worker state could not be read (${(err as Error).message}); the sessions it refused or said ended are not skipped`);
         }
       }
-      // A session its worker refuses is forgotten while the refusal stands: once it does not (the App is here, the
-      // refusal lapsed), it wakes the agent as new work, never only through the timed re-wake (a long-poll pod has none).
-      for (const [agentUserId, ids] of refused) {
-        const rec = woken.get(agentUserId);
-        if (rec) rec.sessions = rec.sessions.filter((id) => !ids.has(id));
-      }
-      const plan = planWakes(list, { saved: savedNow, running: new Set(running.keys()), woken, now: now(), refused, ended, longPoll });
+      const plan = planWakes(list, { saved: savedNow, running: new Set(running.keys()), woken, now: now(), refused, ended });
       for (const n of plan.notSaved) sayOnce(`unsaved:${n}`, `${n} has work handed to it on this computer, but is not saved here: run \`synap agents add\` for it on this computer`);
       const started: string[] = [];
       for (const s of plan.start) {
@@ -551,8 +423,7 @@ export function createWaker(deps: WakerDeps): Waker {
           marks: Object.fromEntries(wokenOn.map((x) => [x.id, wakeMark(x)])),
         });
         say(`starting ${s.name} (${s.reason})`);
-        const record = woken.get(s.agentUserId)!;
-        const wokenFor = record.sessions;
+        const wokenFor = woken.get(s.agentUserId)!.sessions;
         const startedAt = now();
         const agentName = handed.name ?? s.name;
         const { done, stop, lastError } = deps.startWorker(s.name, {
@@ -563,16 +434,14 @@ export function createWaker(deps: WakerDeps): Waker {
           .then(async (code) => {
             const why = workerExitReason(code, lastError?.());
             say(`${s.name}'s worker exited${code === null ? "" : ` ${code}`}${why ? `: ${why}` : ""}`);
-            let launched: ReadonlySet<string> | null = null;
-            try {
-              launched = deps.launched ? deps.launched(s.name, startedAt) : null;
-            } catch (err) {
-              say(`${s.name}'s worker state could not be read (${(err as Error).message}); its sessions are told it stopped and retried`);
-            }
-            // What it launched no run of is retried after REWAKE_MS; all of it when that cannot be told.
-            record.unlaunched = wokenFor.filter((id) => launched === null || !launched.has(id));
             // It stopped with an error: the sessions it was woken for say why, once each.
             if (why && deps.tellRoom) {
+              let launched: ReadonlySet<string> | null = null;
+              try {
+                launched = deps.launched ? deps.launched(s.name, startedAt) : null;
+              } catch (err) {
+                say(`${s.name}'s worker state could not be read (${(err as Error).message}); its sessions are told it stopped`);
+              }
               for (const sessionId of wokenFor) {
                 const line = stoppedLine(agentName, list.computer.name, why, launched !== null && !launched.has(sessionId));
                 await deps
@@ -585,14 +454,12 @@ export function createWaker(deps: WakerDeps): Waker {
           .finally(() => {
             running.delete(s.agentUserId);
             stoppers.delete(s.agentUserId);
-            // The long-poll in flight did not see this run end: ask again now.
-            inFlight?.abort();
           });
         running.set(s.agentUserId, p);
         if (stop) stoppers.set(s.agentUserId, stop);
         started.push(s.name);
       }
-      return { wakesAgents: true, started, longPoll, paced };
+      return { wakesAgents: true, started };
     },
     async waitForWorkers() {
       while (running.size) await Promise.all([...running.values()]);
@@ -605,11 +472,9 @@ export function createWaker(deps: WakerDeps): Waker {
 }
 
 /**
- * The poll loop. A long-poll that waited for news itself (`paced`) is followed
- * by the next one at once ({@link WAKER_LONG_POLL_GAP_MS}); a plain poll, or a
- * long-poll answered at once with the same cursor, waits `intervalMs`. A failed poll backs off (one interval more per
- * failure, at most {@link WAKER_MAX_BACKOFF_MS}); `signal` ends the wait at
- * once, then the workers it started are asked to end and waited for.
+ * The poll loop. A failed poll backs off (one interval more per failure, at
+ * most {@link WAKER_MAX_BACKOFF_MS}); `signal` ends the wait at once, then the
+ * workers it started are asked to end and waited for.
  */
 export async function runWakerLoop(opts: {
   waker: Pick<Waker, "tick" | "waitForWorkers" | "stopWorkers">;
@@ -624,26 +489,20 @@ export async function runWakerLoop(opts: {
   let failures = 0;
   while (!opts.signal.aborted) {
     let outdated = false;
-    let paced = false;
     try {
-      paced = (await opts.waker.tick()).paced === true;
+      await opts.waker.tick();
       failures = 0;
     } catch (err) {
       // Too old for the pod: not a failed poll (the waker said it once); poll slowly until it is updated.
       outdated = err instanceof CliOutdatedError;
-      // A long-poll ended by the stop is no failure.
-      if (!outdated && !opts.signal.aborted) {
+      if (!outdated) {
         failures++;
         log(`poll failed (${failures} in a row): ${(err as Error).message}`);
       }
       if (opts.once) throw err;
     }
     if (opts.once) return opts.waker.waitForWorkers();
-    const wait = outdated
-      ? Math.max(opts.intervalMs, OUTDATED_POLL_MS)
-      : paced
-        ? WAKER_LONG_POLL_GAP_MS
-        : opts.intervalMs * Math.max(1, failures);
+    const wait = outdated ? Math.max(opts.intervalMs, OUTDATED_POLL_MS) : opts.intervalMs * Math.max(1, failures);
     await sleep(Math.min(wait, WAKER_MAX_BACKOFF_MS), opts.signal);
   }
   log("stopping: asking the workers it started to end");
@@ -983,11 +842,9 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
   const host = await startWakerHostRunner(podUrl, computerKey, device);
   /** Why the automatic update waits, as last said (said again only when it changes). */
   let autoBusySaid: string | null = null;
-  const stop = new AbortController();
   const waker = createWaker({
     podUrl,
     computerKey,
-    signal: stop.signal,
     startWorker: wakerWorkerStart(extra, !!host),
     // A worker that stopped with an error: the session hears why, from the agent itself (its own key, its own pod).
     tellRoom: (name, sessionId, line, idempotencyKey) => postAsAgent({ name, wakerPodUrl: podUrl, sessionId, line, idempotencyKey }),
@@ -995,10 +852,9 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
     // Its workers take the same --protocols: a session they refused wakes nothing.
     // A session refused for want of agent GitHub access: woken again once this computer has the App.
     refused: (name) => wakerRefusedSessions(name, takes),
-    // A session whose run here ended and was said to: not re-woken while the pod's mark is the same (endedSessionIds);
-    // on a long-poll pod the stamp never lapses, since the pod moves the mark for every wake it means.
-    ended: (name, longPoll) => endedSessionIds(name, Date.now(), !longPoll),
-    // The poll (each long-poll, or every 5-60 s) is the waker's timer: the report goes when due or when "Wakes agents" changed.
+    // A session whose run here ended and was said to: not re-woken every 15 min (endedSessionIds).
+    ended: (name) => endedSessionIds(name),
+    // The poll (every 5-60 s) is the waker's timer: the report goes when due or when "Wakes agents" changed.
     onPoll: (list) => void device.report(podUrl, computerKey, { wakesAgents: list.wakesAgents, hostsServices: !!host }),
     // Too old for the pod, and its person switched "Update automatically" on: at most once an hour.
     autoUpdate: async () => {
@@ -1018,7 +874,8 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
       });
     },
   });
-  console.log(`[synap-waker] waking this computer's agents for ${podUrl} (the pod's long-poll; every ${intervalMs / 1000}s on a pod without it)`);
+  console.log(`[synap-waker] waking this computer's agents for ${podUrl}, every ${intervalMs / 1000}s`);
+  const stop = new AbortController();
   for (const sig of ["SIGTERM", "SIGINT"] as const) process.once(sig, () => stop.abort());
   const hostLoop = host ? host(opts.once === true, stop.signal) : Promise.resolve();
   // The screen recorder's clips go with the host runner (the workers no longer start it here).
@@ -1471,4 +1328,11 @@ export async function wakerUninstallCommand(): Promise<void> {
   }
   const removed = await ws.uninstallByLabel(deps, WAKER_LABEL);
   console.log(removed ? `The waker no longer runs on this Mac (${WAKER_LABEL} removed).` : "No waker service was installed on this Mac.");
+}
+
+// negctl: the long-poll's exports kept loadable, its behaviour reverted (no long-poll).
+export const WAKER_LONG_POLL_GAP_MS = 1_000;
+export const WAKER_LONG_POLL_REPROBE_MS = 60 * 60_000;
+export async function waitWakeList(..._args: unknown[]): Promise<null> {
+  return null;
 }

@@ -123,9 +123,8 @@ export interface RunRecord {
    * re-wake the agent for it within ENDED_REWAKE_MS of `checkedAt` while the session's mark is the same
    * (`mark`, {@link wakeMark}: its `resume` flag, `handedAt` and `signalAt` as that look saw them;
    * `endedSessionIds`). Cleared by the next launch. A stamp from before `mark` carries `resume` only.
-   * `transient`: a fresh run is due but waits (no Claude account with room): the stamp lapses on every pod.
    */
-  endedSaid?: { saidAt: string; checkedAt: string; resume?: true; mark?: string; transient?: true };
+  endedSaid?: { saidAt: string; checkedAt: string; resume?: true; mark?: string; /** negctl: inert */ transient?: true };
   /** The latest launch's end, not yet recorded on the pod (`settle`): retried each tick until it lands. */
   unsettled?: PendingSettle;
   /** When the latest end was recorded on the pod. */
@@ -256,17 +255,14 @@ export function wakeMark(s: { resume?: boolean; handedAt?: string | null; signal
  * (`endedSaid`), looked at less than {@link ENDED_REWAKE_MS} ago: session id →
  * its {@link wakeMark} at that look (a stamp from before marks: its `resume`
  * flag alone). The waker does not wake the agent for one while the pod's mark
- * is the same. `lapses` false (a pod with the long-poll, which moves the mark
- * for every wake it means): a stamp stands until the mark moves, however old,
- * except a `transient` one, which lapses on every pod. THROWS when the state
- * file cannot be read.
+ * is the same. THROWS when the state file cannot be read.
  */
-export function endedSessionIds(agent: string, now: number = Date.now(), lapses = true): Map<string, string> {
+export function endedSessionIds(agent: string, now: number = Date.now(), _lapses = true): Map<string, string> {
   const out = new Map<string, string>();
   for (const r of Object.values(loadState(agent).runs ?? {})) {
     if ((r.status !== "done" && r.status !== "failed") || !r.endedSaid) continue;
     const at = Date.parse(r.endedSaid.checkedAt);
-    if (Number.isFinite(at) && ((!lapses && !r.endedSaid.transient) || now - at < ENDED_REWAKE_MS)) {
+    if (Number.isFinite(at) && now - at < ENDED_REWAKE_MS) {
       out.set(r.sessionId, r.endedSaid.mark ?? wakeMark({ resume: r.endedSaid.resume === true }));
     }
   }
