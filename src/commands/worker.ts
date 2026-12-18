@@ -882,7 +882,7 @@ export function buildWorkerPrompt(p: {
     ...(p.design ? [`This is a DESIGN run: the deliverable is a design made with the Artifact tool.`] : []),
     ``,
     `Protocol:`,
-    `1. Read: synap_get_session {sessionId} for the goal, outcomes and channelId (the room); then synap_get_thread_context {threadId: <channelId>} for what was said so far.`,
+    `1. Read: synap_get_session {sessionId, detail: 'lean'} for the goal, outcomes and channelId (the room); then synap_get_thread_context {threadId: <channelId>} for what was said so far.`,
     `2. Claim: synap_post_message to the room (kind "update"), one line: you picked it up and what you will do first.`,
     `3. Work in ${p.cwd}, or in the directory the session goal names (e.g. a new site under ~/sites). Shared-tree rules: never commit on a shared clone's main; for code changes in an existing repo use a git worktree on a branch named devbox/${short}-<slug>${p.treeDir ? ` (your current directory, ${p.treeDir}, is yours alone: \`git -C ${p.cwd}/<repo> worktree add --no-track ${p.treeDir}/<repo> -b devbox/${short}-<slug> origin/main\`, and work only in that worktree, never in ${p.cwd}/<repo> itself)` : ""}; never push to main, never run git checkout --, restore, stash or reset --hard on a shared clone. You may push that branch and open a DRAFT pull request (gh pr create --draft); never merge one. Never deploy to production or change a domain; a preview deploy only when the session goal asks for one.`,
     ...(p.design
