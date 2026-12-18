@@ -26,8 +26,8 @@
  * The 4th line says what the conversation is doing now and what it waits on:
  * first from the synap-bridge plugin's per-conversation status file (what the
  * pod says, lib/bridge-status.ts), else from Claude Code's process registry,
- * the transcript index (lib/transcript-index.ts) and `synap wait` state files
- * (lib/now-line.ts) — all local files.
+ * the transcript index (lib/transcript-index.ts, lib/now-line.ts) — all local
+ * files.
  *
  * Why: Claude Code calls the statusline on every render (debounced ~300ms +
  * periodic refresh). Fetching live pod data synchronously per render hammers
@@ -54,8 +54,6 @@ import {
   type TranscriptIndex,
 } from "../lib/transcript-index.js";
 import { convCachePath, convLockPath, podCacheFile, podLockFile, writeStatuslineFile } from "../lib/statusline-store.js";
-import { pruneWaits, readWaits } from "../lib/wait-state.js";
-import { processAlive } from "../lib/process-group.js";
 import {
   BOLD_BLUE as BB,
   BOLD_GREEN as G,
@@ -242,12 +240,11 @@ function refreshSessionId(): string | undefined {
 /**
  * Catch the transcript index up (local files only), streaming: render reads at
  * most RENDER_TRANSCRIPT_BYTES, so the first scan of a big transcript happens
- * here. Also prunes this conversation's finished `synap wait` files.
+ * here.
  */
 function catchUpTranscript(claudeSessionId: string | undefined): void {
   const transcriptPath = process.env.SYNAP_STATUSLINE_TRANSCRIPT;
   if (!claudeSessionId) return;
-  try { pruneWaits(claudeSessionId); } catch {}
   if (!transcriptPath) return;
   const lock = indexLockPath(claudeSessionId);
   try { fs.mkdirSync(path.dirname(lock), { recursive: true }); } catch {}
@@ -689,10 +686,8 @@ function render(): void {
     now,
     registry,
     open: index ? Object.values(index.open) : [],
-    waits: claudeSessionId ? readWaits(claudeSessionId) : [],
     width: widthOf(cc),
     lastActivityAt: index?.lastEventAt || undefined,
-    alive: processAlive,
   });
   console.log(bridge?.status === "failed" ? `${line} ${D}· ⚑ bridge status ${bridge.why}${X}` : line);
 }

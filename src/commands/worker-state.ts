@@ -255,14 +255,16 @@ export function wakeMark(s: { resume?: boolean; handedAt?: string | null; signal
  * (`endedSaid`), looked at less than {@link ENDED_REWAKE_MS} ago: session id →
  * its {@link wakeMark} at that look (a stamp from before marks: its `resume`
  * flag alone). The waker does not wake the agent for one while the pod's mark
- * is the same. THROWS when the state file cannot be read.
+ * is the same. `lapses` false (a pod with the long-poll, which moves the mark
+ * for every wake it means): a stamp stands until the mark moves, however old.
+ * THROWS when the state file cannot be read.
  */
-export function endedSessionIds(agent: string, now: number = Date.now()): Map<string, string> {
+export function endedSessionIds(agent: string, now: number = Date.now(), lapses = true): Map<string, string> {
   const out = new Map<string, string>();
   for (const r of Object.values(loadState(agent).runs ?? {})) {
     if ((r.status !== "done" && r.status !== "failed") || !r.endedSaid) continue;
     const at = Date.parse(r.endedSaid.checkedAt);
-    if (Number.isFinite(at) && now - at < ENDED_REWAKE_MS) {
+    if (Number.isFinite(at) && (!lapses || now - at < ENDED_REWAKE_MS)) {
       out.set(r.sessionId, r.endedSaid.mark ?? wakeMark({ resume: r.endedSaid.resume === true }));
     }
   }

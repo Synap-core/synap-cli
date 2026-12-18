@@ -47,14 +47,14 @@ afterEach(() => {
   else process.env[RUN_SESSION_ENV] = oldSession;
 });
 
-/** A pod that hands S, a work-folder session with a room. */
-function pod(): McpCallClient {
+/** A pod that hands S, a work-folder session with a room; `item` adds to its handed item (a pod's `signalAt`). */
+function pod(item: Record<string, unknown> = {}): McpCallClient {
   return {
     async call(tool) {
       if (tool === "synap_orient") {
         return {
           isError: false,
-          text: JSON.stringify({ startHere: { handedToYou: { count: 1, items: [{ id: S, goal: "Minerve en 2D" }] } } }),
+          text: JSON.stringify({ startHere: { handedToYou: { count: 1, items: [{ id: S, goal: "Minerve en 2D", ...item }] } } }),
           headers: new Headers(),
         };
       }
@@ -113,5 +113,37 @@ describe("a run works the session it was handed (finding 5913b741)", () => {
     expect(line).toContain(`sessionId: "${S}"`);
     expect(buildWorkFolderPrompt({ sessionId: S, goal: "g", agentName: "hermes", workDir: "/w", mcpServer: "m" })).toContain(line);
     expect(buildWorkerPrompt({ sessionId: S, goal: "g", agentName: "cc", cwd: "/w", mcpServer: "m" })).toContain(line);
+  });
+});
+
+describe("a question ends the run when the pod restarts it on the answer (plan c9b5b7ac D4a)", () => {
+  const promptOf = async (item: Record<string, unknown>) => {
+    const w = createWorker(
+      { agent: AGENT, cwd: home, protocols: "code,work-folder", workRoot: path.join(home, "work"), engine: hermes() },
+      {
+        mcp: pod(item),
+        podUrl: "https://pod.example",
+        apiKey: "k",
+        selfAgentId: "self",
+        claim: async (): Promise<RunClaim> => ({ kind: "claimed", epoch: 1 }),
+        say: () => {},
+      }
+    );
+    workers.push(w);
+    expect((await w.tick()).launched).toBe(1);
+    await w.waitForChildren();
+    return fs.readFileSync(path.join(home, "run-prompt.txt"), "utf8");
+  };
+
+  it("a pod that sends signalAt: the run is told to end blocked once it asked, never to wait for the answer", async () => {
+    const p = await promptOf({ signalAt: null });
+    expect(p).toContain("Then do not wait in this run");
+    expect(p).not.toContain("synap_wait_for_answer");
+  });
+
+  it("an older pod (no signalAt): the run waits for the answer in it, as before", async () => {
+    const p = await promptOf({});
+    expect(p).toContain("synap_wait_for_answer");
+    expect(p).not.toContain("Then do not wait in this run");
   });
 });

@@ -16,7 +16,6 @@
 import { Command, Option } from "commander";
 import { bootstrapPodOverride } from "./lib/pod.js";
 import { INIT_EXIT_HELP } from "./lib/init-exit.js";
-import { WAIT_HELP } from "./lib/wait-help.js";
 import { cliBuild, formatCliBuild } from "./lib/cli-build.js";
 import { CATALOG_KINDS } from "./commands/catalog.js";
 import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS } from "./commands/worker-timeouts.js";
@@ -254,25 +253,6 @@ program
   .action(async (opts: { refresh?: boolean }) => {
     const { statusline } = await import("./commands/statusline.js");
     await statusline({ refresh: opts.refresh });
-  });
-
-program
-  .command("wait")
-  .description("Wait for a devbox job, a PR's checks or merge, or an Actions run; the status line shows the wait")
-  .argument("<kind>", "devbox | pr | run")
-  .argument("<target>", "devbox: <job>   pr: <owner/repo|repo>#<n>   run: <run-url|run-id>")
-  .option("--interval <duration>", "Time between probes (default devbox 30s, pr/run 60s)")
-  .option("--timeout <duration>", "Give up after this long: exit 2 (default 4h)")
-  .option("--label <text>", "What the status line calls this wait")
-  .option("--for <what>", "pr: checks (default) or merged")
-  .option("--checks <names>", "pr --for checks: only these checks, comma-separated (default: all)")
-  .option("-R, --repo <owner/repo>", "run: the repository of a bare run id")
-  .option("--host <host>", "devbox: the ssh host (default devbox)")
-  .option("--since <duration>", "devbox: also accept a run that finished this long before the wait started (default 2m)")
-  .addHelpText("after", WAIT_HELP)
-  .action(async (kind: string, target: string, opts) => {
-    const { waitCommand } = await import("./commands/wait.js");
-    await waitCommand(kind, target, opts);
   });
 
 program
@@ -1526,7 +1506,7 @@ worker
 const waker = program
   .command("waker")
   .description("Start this computer's agents when work is handed to them (the pod's \"Wakes agents\")")
-  .option("--interval <dur>", "How often to ask the pod, 5s to 60s (e.g. 30s, 1m)", "30s")
+  .option("--interval <dur>", "How often to ask a pod without the long-poll, 5s to 60s (e.g. 30s, 1m)", "30s")
   .option("--once", "Ask once, start what is due, wait for those workers, exit")
   .option("--protocols <list>", "Passed to every worker it starts: code, work-folder (comma-separated)")
   .action(async (opts: { interval?: string; once?: boolean; protocols?: string }) => {
@@ -1780,6 +1760,21 @@ session
   .action(async (sessionId: string | undefined, opts) => {
     const { waitSessionCommand } = await import("./commands/session-wait.js");
     await waitSessionCommand(sessionId, opts);
+  });
+
+session
+  .command("wait-on <ref> [sessionId]")
+  .description(
+    "Pause a session until a PR, a repo's main or a devbox job moves, and have the pod wake it then (ref: pr:<owner/name>#<n> | main:<owner/name> | job:<devbox job name>). Session: the argument, else the one attached to this terminal. End your turn after it: the pod wakes the session, nothing waits in a process"
+  )
+  .option("--to <state>", "Only this move: pr merged | closed | checks_failed | checks_green | settles; job passed | failed")
+  .option("--reason <text>", "Why it waits (default: \"waits for <ref>\")")
+  .option("--json", "Output the pod's reply as JSON")
+  .option("--pod-url <url>", "Pod URL override")
+  .option("--api-key <key>", "API key override")
+  .action(async (ref: string, sessionId: string | undefined, opts) => {
+    const { sessionWaitOn } = await import("./commands/sessions.js");
+    await sessionWaitOn(ref, sessionId, opts);
   });
 
 session

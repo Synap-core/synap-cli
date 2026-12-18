@@ -29,7 +29,6 @@
     "src/commands/tools.ts": 1,
     "src/commands/upload.ts": 1,
     "src/commands/versions.ts": 4,
-    "src/commands/wait.ts": 1,
     "src/commands/whoami.ts": 2,
     "src/index.ts": 1,
     "src/lib/agent-door.ts": 2,

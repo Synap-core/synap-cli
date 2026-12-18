@@ -11,7 +11,10 @@ import os from "node:os";
 import path from "node:path";
 import {
   WAKER_LABEL,
+  WAKER_LONG_POLL_GAP_MS,
+  WAKER_LONG_POLL_REPROBE_MS,
   WAKER_UNIT,
+  waitWakeList,
   buildWakerServiceSpec,
   createWaker,
   fetchWakeList,
@@ -44,6 +47,7 @@ import {
 import { parsePlist, plistPathFor, renderPlist, type ServiceDeps } from "../src/commands/worker-service.js";
 import { REWAKE_MS } from "../src/commands/worker-timeouts.js";
 import { serveHost, type RunnerDeps } from "../src/lib/host/lease.js";
+import { CliOutdatedError } from "../src/lib/cli-outdated.js";
 import { processCommand, processStartedAt } from "../src/lib/process-group.js";
 
 const COMPUTER = { id: "m-1", name: "CT112" };
@@ -61,12 +65,16 @@ const agent = (id: string, sessions: string[]) => ({
   sessions: sessions.map((s) => ({ id: s })),
 });
 
-/** A pod that answers each poll with the next list, and records the requests. */
+/**
+ * A pod that answers each poll with the next list, and records the requests. An older pod: it has no
+ * long-poll (`/wakes/wait` answers 404, using up no answer), so the waker polls its plain list.
+ */
 function pod(answers: Array<WakeList | { status: number; body: unknown }>) {
   const calls: Array<{ url: string; headers: Record<string, string> }> = [];
   let i = 0;
   const fetchImpl = (async (url: string, init?: RequestInit) => {
     calls.push({ url, headers: init?.headers as Record<string, string> });
+    if (url.includes("/wakes/wait")) return new Response(JSON.stringify({ error: "Not Found" }), { status: 404 });
     const a = answers[Math.min(i++, answers.length - 1)]!;
     const [status, body] = "status" in a && !("computer" in a) ? [a.status, a.body] : [200, a];
     return new Response(typeof body === "string" ? body : JSON.stringify(body), { status });
@@ -229,7 +237,13 @@ describe("createWaker — a computer's agents start when work is handed to them"
     // A new session handed: started again.
     expect((await w.tick()).started).toEqual(["hermes-ct112"]);
     expect(started).toEqual(["hermes-ct112", "hermes-ct112"]);
-    expect(p.calls).toHaveLength(3);
+    // An older pod: the long-poll is asked once (404), then its plain list is polled.
+    expect(p.calls.map((c) => c.url)).toEqual([
+      "https://p/api/hub/computers/me/wakes/wait?waitSeconds=1",
+      "https://p/api/hub/computers/me/wakes",
+      "https://p/api/hub/computers/me/wakes",
+      "https://p/api/hub/computers/me/wakes",
+    ]);
   });
 
   it("the switch off: nothing starts, and it is said once", async () => {
@@ -244,7 +258,7 @@ describe("createWaker — a computer's agents start when work is handed to them"
       },
       say: (l) => lines.push(l),
     });
-    expect(await w.tick()).toEqual({ wakesAgents: false, started: [] });
+    expect(await w.tick()).toEqual({ wakesAgents: false, started: [], longPoll: false });
     await w.tick();
     expect(lines.filter((l) => l.includes('"Wakes agents" is off'))).toHaveLength(1);
   });
@@ -275,6 +289,152 @@ describe("the waker's poll interval stays inside its lease", () => {
     expect(parseWakerInterval("5s", parse)).toBe(5_000);
     expect(parseWakerInterval("60s", parse)).toBe(60_000);
     for (const bad of ["0s", "4s", "3m"]) expect(() => parseWakerInterval(bad, parse)).toThrow(/outside 5s to 60s/);
+  });
+});
+
+describe("the long-poll (plan c9b5b7ac D2a, backend#2157)", () => {
+  const T1 = "2026-12-18T10:00:01.000Z";
+  const T2 = "2026-12-18T10:00:51.000Z";
+  const T3 = "2026-12-18T10:01:41.000Z";
+  type Answer = { list: WakeList; nextSince: string } | { status: number; body?: unknown };
+  /** A pod with the long-poll: each `/wakes/wait` gets the next answer; the plain list must never be read. */
+  function longPollPod(answers: Answer[]) {
+    const urls: string[] = [];
+    let i = 0;
+    const fetchImpl = (async (url: string) => {
+      urls.push(url);
+      if (!url.includes("/wakes/wait")) throw new Error(`the plain list was read on a long-poll pod: ${url}`);
+      const a = answers[Math.min(i++, answers.length - 1)]!;
+      if ("status" in a) return new Response(JSON.stringify(a.body ?? { error: "x" }), { status: a.status });
+      return new Response(JSON.stringify({ ...a.list, wait: { status: "changed", nextSince: a.nextSince, waitedSeconds: 3 } }), { status: 200 });
+    }) as unknown as typeof fetch;
+    return { fetchImpl, urls };
+  }
+  const handed = (s: { signalAt?: string | null } = {}) =>
+    list({ agents: [{ agentUserId: "a-1", name: "agent a-1", sessions: [{ id: "s-1", handedAt: T1, signalAt: null, ...s }] }] });
+  const mk = (fetchImpl: typeof fetch, o: { now?: () => number; refused?: (n: string) => ReadonlySet<string>; ended?: (n: string, lp: boolean) => ReadonlyMap<string, string> } = {}) => {
+    const lines: string[] = [];
+    const w = createWaker({
+      podUrl: "https://p",
+      computerKey: "k",
+      fetchImpl,
+      saved: () => new Map([["a-1", "hermes"]]),
+      startWorker: () => ({ done: Promise.resolve(0) }),
+      say: (l) => lines.push(l),
+      ...o,
+    });
+    return { w, lines };
+  };
+
+  it("long-polls with the pod's cursor: the first call answers at once, each next one passes `since` = the last nextSince", async () => {
+    const p = longPollPod([
+      { list: handed(), nextSince: T1 },
+      { list: handed(), nextSince: T2 },
+      { list: handed(), nextSince: T3 },
+    ]);
+    const { w } = mk(p.fetchImpl);
+    for (let i = 0; i < 3; i++) {
+      expect((await w.tick()).longPoll).toBe(true);
+      await w.waitForWorkers();
+    }
+    expect(p.urls).toEqual([
+      "https://p/api/hub/computers/me/wakes/wait?waitSeconds=1",
+      `https://p/api/hub/computers/me/wakes/wait?waitSeconds=50&since=${encodeURIComponent(T1)}`,
+      `https://p/api/hub/computers/me/wakes/wait?waitSeconds=50&since=${encodeURIComponent(T2)}`,
+    ]);
+  });
+
+  it("no timed re-wake on a long-poll pod: the same work after REWAKE_MS starts nothing; a moved mark starts it at once", async () => {
+    let t = 1_000_000;
+    const p = longPollPod([
+      { list: handed(), nextSince: T1 },
+      { list: handed(), nextSince: T2 },
+      { list: handed({ signalAt: T3 }), nextSince: T3 },
+    ]);
+    const { w } = mk(p.fetchImpl, { now: () => t });
+    expect((await w.tick()).started).toEqual(["hermes"]);
+    await w.waitForWorkers();
+    t += REWAKE_MS;
+    expect((await w.tick()).started).toEqual([]);
+    expect((await w.tick()).started).toEqual(["hermes"]);
+  });
+
+  it("the same work on an older pod is re-woken after REWAKE_MS, as before", async () => {
+    let t = 1_000_000;
+    const { w } = mk(pod([handed()]).fetchImpl, { now: () => t });
+    expect((await w.tick()).started).toEqual(["hermes"]);
+    await w.waitForWorkers();
+    t += REWAKE_MS;
+    const r = await w.tick();
+    expect(r.longPoll).toBe(false);
+    expect(r.started).toEqual(["hermes"]);
+  });
+
+  it("the ended stamps are read as standing on a long-poll pod, lapsing on an older one", async () => {
+    const seen: boolean[] = [];
+    const ended = (_n: string, lp: boolean) => (seen.push(lp), new Map<string, string>());
+    await mk(longPollPod([{ list: handed(), nextSince: T1 }]).fetchImpl, { ended }).w.tick();
+    await mk(pod([handed()]).fetchImpl, { ended }).w.tick();
+    expect(seen).toEqual([true, false]);
+  });
+
+  it("a session its worker refused wakes the agent again once the refusal is gone, with no timed re-wake", async () => {
+    let refusedNow = new Set<string>();
+    const p = longPollPod([{ list: handed(), nextSince: T1 }]);
+    const { w } = mk(p.fetchImpl, { refused: () => refusedNow });
+    expect((await w.tick()).started).toEqual(["hermes"]);
+    await w.waitForWorkers();
+    refusedNow = new Set(["s-1"]); // its worker refused it (no agent GitHub access)
+    expect((await w.tick()).started).toEqual([]);
+    refusedNow = new Set(); // the App is on this computer now
+    expect((await w.tick()).started).toEqual(["hermes"]);
+  });
+
+  it("a pod without it (404 or 405) is polled on its plain list, said once, and asked again after an hour", async () => {
+    for (const status of [404, 405]) {
+      let t = 1_000_000;
+      const urls: string[] = [];
+      const fetchImpl = (async (url: string) => {
+        urls.push(url.replace("https://p/api/hub/computers/me", ""));
+        return url.includes("/wakes/wait") ? new Response("", { status }) : new Response(JSON.stringify(handed()), { status: 200 });
+      }) as unknown as typeof fetch;
+      const { w, lines } = mk(fetchImpl, { now: () => t });
+      await w.tick();
+      t += 60_000;
+      await w.tick();
+      t += WAKER_LONG_POLL_REPROBE_MS;
+      await w.tick();
+      expect(urls).toEqual(["/wakes/wait?waitSeconds=1", "/wakes", "/wakes", "/wakes/wait?waitSeconds=1", "/wakes"]);
+      expect(lines.filter((l) => l.includes("no long-poll"))).toHaveLength(1);
+    }
+  });
+
+  it("an answer with no cursor, a refusal or a too-old synap THROWS: never read as a list", async () => {
+    const one = (a: Answer | { status: number; body: unknown }) => waitWakeList("https://p", "k", null, longPollPod([a as Answer]).fetchImpl);
+    await expect(one({ status: 200, body: handed() })).rejects.toThrow(/no wait cursor/);
+    await expect(one({ status: 403, body: { code: "NOT_A_COMPUTER", error: "Only a computer" } })).rejects.toThrow(/refused the waker \(403/);
+    await expect(one({ status: 426, body: { code: "cli_outdated", minimum: "1.13.1", current: "1.12.0" } })).rejects.toBeInstanceOf(CliOutdatedError);
+  });
+
+  it("the loop asks again at once after a long-poll (it waited itself), after its interval after a plain poll", async () => {
+    const slept: number[] = [];
+    const stop = new AbortController();
+    const results = [true, false];
+    await runWakerLoop({
+      waker: {
+        tick: async () => ({ wakesAgents: true, started: [], longPoll: results.shift() }),
+        waitForWorkers: async () => {},
+        stopWorkers: async () => {},
+      },
+      intervalMs: 30_000,
+      signal: stop.signal,
+      log: () => {},
+      sleep: async (ms) => {
+        slept.push(ms);
+        if (slept.length === 2) stop.abort();
+      },
+    });
+    expect(slept).toEqual([WAKER_LONG_POLL_GAP_MS, 30_000]);
   });
 });
 

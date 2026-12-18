@@ -176,6 +176,13 @@ describe("a handed session whose run here ended long ago", () => {
     saveState(AGENT, { runs: { [S]: ended({ endedSaid: { saidAt: checkedAt, checkedAt } }) } });
     expect(endedSessionIds(AGENT).size).toBe(0);
   });
+
+  it("on a pod with the long-poll the stamp never lapses: only the pod's mark moving wakes the agent again", () => {
+    const checkedAt = new Date(Date.now() - 30 * ENDED_REWAKE_MS).toISOString();
+    saveState(AGENT, { runs: { [S]: ended({ endedSaid: { saidAt: checkedAt, checkedAt, mark: wakeMark({}) } }) } });
+    expect(endedSessionIds(AGENT, Date.now(), false)).toEqual(new Map([[S, wakeMark({})]]));
+    expect(endedSessionIds(AGENT).size).toBe(0);
+  });
 });
 
 describe("a session handed to the agent again after its run here ended (a re-hand)", () => {

@@ -84,6 +84,23 @@ describe("parseHandedToYou", () => {
       { id: "c", goal: "g", resume: true },
     ]);
   });
+
+  it("a pod that sends signalAt (null when none) restarts a run on its answer; an older pod's item (no signalAt) does not say so", () => {
+    const items = parseHandedToYou(
+      orient({
+        items: [
+          { id: "a", goal: "g", signalAt: null },
+          { id: "b", goal: "g", signalAt: "2026-12-17T16:58:00.000Z" },
+          { id: "c", goal: "g" },
+        ],
+      })
+    );
+    expect(items).toEqual([
+      { id: "a", goal: "g", answerRestarts: true },
+      { id: "b", goal: "g", signalAt: "2026-12-17T16:58:00.000Z", answerRestarts: true },
+      { id: "c", goal: "g" },
+    ]);
+  });
 });
 
 describe("parseHandedToYou: the role a session was handed in (backend #1987)", () => {
@@ -888,6 +905,21 @@ describe("the work-folder protocol in the prompt", () => {
     expect(p).toContain("reuse it and only fill the word timings");
     expect(p).toContain("synap_link_entities type references");
   });
+  it("on a pod that restarts the run on the answer (plan c9b5b7ac D4a): the ask ends the run blocked, nothing waits in it", () => {
+    const ends = buildWorkFolderPrompt({ sessionId: sid, goal: "g", agentName: "mac", workDir: `/w/${sid}`, mcpServer: "synap-worker", askEndsRun: true });
+    expect(ends).toContain('owner:"human"');
+    expect(ends).toContain("Then do not wait in this run");
+    expect(ends).toContain("and end blocked. The person's answer starts this session again on this computer.");
+    expect(ends).not.toContain("synap_wait_for_answer");
+    expect(ends).not.toContain(`up to ${ASK_WAIT_MINUTES} minutes`);
+    const code = buildWorkerPrompt({ sessionId: sid, goal: "g", agentName: "cc", cwd: "/w", mcpServer: "m", askEndsRun: true });
+    expect(code).toContain("Then do not wait in this run");
+    expect(code).toContain("WORKER-RESULT: blocked — <the question>");
+    expect(code).not.toContain("sleep 60");
+    // An older pod: the run waits for the answer itself, as before.
+    expect(buildWorkerPrompt({ sessionId: sid, goal: "g", agentName: "cc", cwd: "/w", mcpServer: "m" })).toContain('Bash "sleep 60"');
+  });
+
   it("asks through a human-owned slot and waits for the answer — never a room QUESTION:", () => {
     expect(p).toContain('owner:"human"');
     expect(p).toContain("ask:{mode:");
