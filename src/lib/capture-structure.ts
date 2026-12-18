@@ -537,8 +537,9 @@ export function describeDegradedReason(
     case "pdf_scanned_needs_ocr":
       return {
         title: "This PDF has no text layer",
-        detail:
-          "It's a scan, not typed text, so there is nothing to read yet. OCR it first, or keep the original with `synap import --keep-raw <file>`.",
+        detail: opts.sourceKept
+          ? "It's a scan, not typed text, so there is nothing to read yet. OCR it and re-run this import to have it read."
+          : "It's a scan, not typed text, so there is nothing to read yet. OCR it first, or keep the original with `synap import --keep-raw <file>`.",
       };
     case "pdf_missing_binary":
       return {
@@ -548,8 +549,9 @@ export function describeDegradedReason(
     case "vision_provider_not_configured":
       return {
         title: "Image reading isn't set up on this pod",
-        detail:
-          "No vision-capable model is configured, so images can't be described. Configure one in Settings → Intelligence; until then keep the original with `synap import --keep-raw <file>`.",
+        detail: opts.sourceKept
+          ? "No vision-capable model is configured, so images can't be described. Configure one in Settings → Intelligence, then re-run this import to have it read."
+          : "No vision-capable model is configured, so images can't be described. Configure one in Settings → Intelligence; until then keep the original with `synap import --keep-raw <file>`.",
       };
     case "vision_provider_failed":
       return {
@@ -575,8 +577,9 @@ export function describeDegradedReason(
     case "transcription_provider_not_configured":
       return {
         title: "Audio transcription isn't set up on this pod",
-        detail:
-          "No transcription model is configured, so speech can't be turned into text. Configure one in Settings → Intelligence; until then keep the original with `synap import --keep-raw <file>`.",
+        detail: opts.sourceKept
+          ? "No transcription model is configured, so speech can't be turned into text. Configure one in Settings → Intelligence, then re-run this import to have it read."
+          : "No transcription model is configured, so speech can't be turned into text. Configure one in Settings → Intelligence; until then keep the original with `synap import --keep-raw <file>`.",
       };
     case "audio_missing_binary":
       return {
@@ -591,8 +594,9 @@ export function describeDegradedReason(
     case "docx_empty":
       return {
         title: "This document has no extractable text",
-        detail:
-          "It parsed cleanly but came back empty. Keep the original with `synap import --keep-raw <file>` if you still want it stored.",
+        detail: opts.sourceKept
+          ? "It parsed cleanly but came back empty."
+          : "It parsed cleanly but came back empty. Keep the original with `synap import --keep-raw <file>` if you still want it stored.",
       };
     case "html_empty":
       return {
@@ -603,15 +607,20 @@ export function describeDegradedReason(
     case "unsupported_type":
       return {
         title: "This file type isn't supported yet",
-        detail:
-          "Nothing can be extracted from it. Keep the bytes anyway with `synap import --keep-raw <file>`, or `synap upload <file>` to store it as a file entity.",
+        // Kept already (the pod said so): no advice to keep it again
+        // (round 19, a .canvas file).
+        detail: opts.sourceKept
+          ? "Nothing can be extracted from it."
+          : "Nothing can be extracted from it. Keep the bytes anyway with `synap import --keep-raw <file>`, or `synap upload <file>` to store it as a file entity.",
       };
     case "is_invalid_response":
     case "is_empty_result":
     case undefined:
       return {
         title: "AI structuring is unavailable right now",
-        detail: "Nothing was created. Re-run this import when the structurer is back.",
+        detail: opts.sourceKept
+          ? "Re-run this import when the structurer is back to have it read."
+          : "Nothing was created. Re-run this import when the structurer is back.",
       };
     default:
       // A reason this list hasn't been taught yet (the IS added one, and the
@@ -619,7 +628,9 @@ export function describeDegradedReason(
       // token at a user, and never crash on it.
       return {
         title: "This input couldn't be read",
-        detail: "Nothing was created. Run `synap doctor` to check what this pod can extract.",
+        detail: opts.sourceKept
+          ? "Run `synap doctor` to check what this pod can extract."
+          : "Nothing was created. Run `synap doctor` to check what this pod can extract.",
       };
   }
 }
@@ -651,7 +662,7 @@ export function degradedMessage(res: StructureResult): string {
   // with the pod's reason, never "nothing was created" (findings be596c79,
   // 55b4b295).
   if (kept) {
-    const what = res.extraction?.kind === "image" ? "The image" : "The file";
+    const what = res.extraction?.kind === "image" ? "The image" : "It";
     const why = `${lead.charAt(0).toLowerCase()}${lead.slice(1)}`;
     return said
       ? `${what} was kept as a file; only its reading was skipped: ${why}. The pod says: ${said} ${detail}`
