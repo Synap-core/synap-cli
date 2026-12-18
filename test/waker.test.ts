@@ -258,7 +258,7 @@ describe("createWaker — a computer's agents start when work is handed to them"
       },
       say: (l) => lines.push(l),
     });
-    expect(await w.tick()).toEqual({ wakesAgents: false, started: [], longPoll: false });
+    expect(await w.tick()).toEqual({ wakesAgents: false, started: [], longPoll: false, paced: false });
     await w.tick();
     expect(lines.filter((l) => l.includes('"Wakes agents" is off'))).toHaveLength(1);
   });
