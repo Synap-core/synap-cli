@@ -1,20 +1,13 @@
 /**
  * CLI Authentication Module
  *
- * `synap login` = the CP's RFC 8628 device grant, as its public client
- * `synap-cli` (one CP device grant, K2, founder 19 Dec 2026; see login()):
- * 1. POST ${CP}/oauth/device/authorize {client_id} → device_code, user_code,
- *    request_id (the handle of the sign-in page link), interval, expires_in
- * 2. Show `${LANDING_URL}/cli?request=<request_id>` and the code: the person
- *    signs in, types the code, and may pick a pod
- * 3. Poll POST ${CP}/oauth/token (grant_type device_code) until the CP issues
- *    this CLI its own session (access_token) + who signed in + the pod
- * 4. Store it in ~/.synap/credentials.json (0600)
- *
- * A control plane from before the merge refuses the client
- * (`unauthorized_client`): login() then runs the old poll flow
- * (`/auth/cli-request`, legacyLogin) — kept for one minor version, like the
- * CP's aliases.
+ * Browser-based poll approval flow (see login() below):
+ * 1. POST ${CP}/auth/cli-request → { requestId, pollSecret }
+ * 2. Open browser to ${LANDING_URL}/cli?request=<requestId>
+ * 3. User signs in via Better Auth + picks a pod → browser POSTs the approval
+ * 4. CLI polls GET ${CP}/auth/cli-request/<requestId> with the pollSecret until
+ *    the credential payload (session token + pod) comes back
+ * 5. CLI stores it in ~/.synap/credentials.json
  *
  * (waitForPodCallback below still uses a localhost server — that's the separate
  * managed-pod provisioning path, not login.)
@@ -185,172 +178,26 @@ export function openBrowser(url: string): boolean {
   return openExternalUrl(url);
 }
 
-/** The CP's public OAuth client for `synap login` (CP lib/oauth.ts). */
-export const CLI_OAUTH_CLIENT_ID = "synap-cli";
-const DEVICE_CODE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
-
-/** What `POST /oauth/device/authorize` answers (RFC 8628 §3.2 + `request_id`). */
-interface DeviceAuthorization {
-  device_code: string;
-  user_code: string;
-  verification_uri?: string;
-  /** synap-cli only: the handle of the sign-in page link. */
-  request_id?: string;
-  expires_in?: number;
-  interval?: number;
-}
-
-/** The CP's token answer for `synap-cli`: its own session + who signed in. */
-interface DeviceSessionToken {
-  access_token: string;
-  expires_in?: number;
-  synap?: {
-    email?: string;
-    user_id?: string;
-    expires_at?: string;
-    pod_id?: string;
-    pod_url?: string;
-  };
-}
-
 /**
- * Start the device grant. `"unsupported"`: this control plane predates the one
- * device grant (it refuses the client, or has no such door) — the caller runs
- * the old flow. null: it could not be started.
- */
-export async function startDeviceLogin(
-  fetchImpl: typeof fetch = fetch
-): Promise<DeviceAuthorization | "unsupported" | null> {
-  let res: Response;
-  try {
-    res = await fetchImpl(`${CP_URL}/oauth/device/authorize`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ client_id: CLI_OAUTH_CLIENT_ID }),
-      signal: AbortSignal.timeout(15000),
-    });
-  } catch {
-    return null;
-  }
-  const body = (await res.json().catch(() => null)) as
-    | (Partial<DeviceAuthorization> & { error?: string })
-    | null;
-  if (!res.ok) {
-    if (res.status === 404) return "unsupported";
-    if (body?.error === "unauthorized_client" || body?.error === "invalid_client") return "unsupported";
-    return null;
-  }
-  if (!body?.device_code || !body.user_code) return null;
-  return body as DeviceAuthorization;
-}
-
-/** The CLI's credentials from the CP's token answer. Pure. */
-export function credentialsFromDeviceToken(t: DeviceSessionToken): StoredCredentials | null {
-  const s = t.synap ?? {};
-  if (!t.access_token || !s.email || !s.user_id) return null;
-  const expiresAt =
-    s.expires_at ??
-    new Date(Date.now() + (t.expires_in ?? 7 * 24 * 60 * 60) * 1000).toISOString();
-  return {
-    token: t.access_token,
-    email: s.email,
-    userId: s.user_id,
-    expiresAt,
-    ...(s.pod_id ? { podId: s.pod_id } : {}),
-    ...(s.pod_url ? { podUrl: s.pod_url } : {}),
-  };
-}
-
-/** The active pod's host, shown on the sign-in page ("your CLI uses <pod>"). */
-async function activePodLabel(): Promise<string> {
-  try {
-    const { listPodProfiles } = await import("./pod.js");
-    const active = listPodProfiles().find((p) => p.active);
-    if (active?.config.podUrl) return new URL(active.config.podUrl).host;
-  } catch {
-    // no active pod / unreadable config — the page falls back to account-only
-  }
-  return "";
-}
-
-/** Print the link and the code: THE instruction (works from any device). */
-function showSignIn(approveUrl: string, userCode: string): void {
-  console.log(`\n  Open this link on any device and enter the code:\n`);
-  console.log(`      ${approveUrl}`);
-  console.log(`      Code: ${userCode}\n`);
-  openBrowser(approveUrl);
-}
-
-/**
- * Sign this CLI in to the control plane: the RFC 8628 device grant, as the
- * public client `synap-cli`.
+ * Browser login via the CP poll-based approval flow.
  *
- * The link goes to the LANDING host (`LANDING_URL`, a CLI concern: the CP's
- * `verification_uri` is its admin dashboard's /device page, which also accepts
- * the code but offers no pod choice). It names the request by `request_id`,
- * never by the code: the person types the code this terminal shows, so a
- * forwarded link alone approves nothing.
+ * 1. POST /auth/cli-request → { requestId, pollSecret }.
+ * 2. Open the browser at `${LANDING_URL}/cli?request=<id>` — the user signs in
+ *    and picks a pod, which POSTs the approval to the CP.
+ * 3. Poll GET /auth/cli-request/<id> with the pollSecret until the CP returns
+ *    the credential payload (session token + chosen pod).
  *
- * Returns null on timeout / denied / failure (callers print their own
- * guidance).
+ * No localhost server, no https→http redirect: the three fragile hops of the
+ * old flow are gone. Returns null on timeout/denied/failure (callers surface
+ * their own message), preserving the previous contract.
+ *
+ * The BROWSER host is a CLI concern, owned by `LANDING_URL` (default
+ * synap.live, env-overridable) — NOT the CP's `approveUrl`. The CP builds that
+ * from its own FRONTEND_URL, which is the ADMIN dashboard (dashboard.synap.live),
+ * the wrong place to send a user. We take only the `requestId` from the CP and
+ * build the landing URL ourselves, exactly as the old flow owned LANDING_URL.
  */
 export async function login(): Promise<StoredCredentials | null> {
-  const started = await startDeviceLogin();
-  if (started === "unsupported") return legacyLogin();
-  if (!started) return null;
-
-  const podLabel = await activePodLabel();
-  const approveUrl = started.request_id
-    ? `${LANDING_URL}/cli?request=${encodeURIComponent(started.request_id)}` +
-      (podLabel ? `&pod=${encodeURIComponent(podLabel)}` : "")
-    : started.verification_uri ?? `${LANDING_URL}/cli`;
-  showSignIn(approveUrl, started.user_code);
-
-  const { pollForApproval } = await import("./approval-poll.js");
-  try {
-    const creds = await pollForApproval<StoredCredentials | null>({
-      url: `${CP_URL}/oauth/token`,
-      method: "POST",
-      body: JSON.stringify({
-        grant_type: DEVICE_CODE_GRANT,
-        device_code: started.device_code,
-        client_id: CLI_OAUTH_CLIENT_ID,
-      }),
-      readErrorBodies: true,
-      transientStatuses: [429],
-      intervalMs: (started.interval ?? 5) * 1000,
-      timeoutMs: started.expires_in ? started.expires_in * 1000 : CLI_LOGIN_REQUEST_TTL_MS,
-      isApproved: (d) => typeof (d as { access_token?: unknown }).access_token === "string",
-      isRejected: (d) => {
-        const e = (d as { error?: string }).error;
-        return (
-          e === "access_denied" ||
-          e === "expired_token" ||
-          e === "invalid_grant" ||
-          e === "invalid_client" ||
-          e === "unauthorized_client"
-        );
-      },
-      // RFC 8628 §3.5: slow_down adds 5 s to the interval for the rest of the wait.
-      nextIntervalMs: (d, current) =>
-        (d as { error?: string }).error === "slow_down" ? current + 5000 : current,
-      onApproved: (d) => credentialsFromDeviceToken(d as DeviceSessionToken),
-    });
-    if (!creds) return null;
-    writeCredentials(creds);
-    return creds;
-  } catch {
-    // Timed out or denied — callers print their own guidance.
-    return null;
-  }
-}
-
-/**
- * The OLD login flow, for a control plane from before the one device grant
- * (`POST /auth/cli-request` + `GET /auth/cli-request/<id>`). Kept for one
- * minor version, like the CP's aliases; remove both together.
- */
-async function legacyLogin(): Promise<StoredCredentials | null> {
   const { pollForApproval } = await import("./approval-poll.js");
 
   // 1. Create the login request on the CP (unauthenticated).
@@ -375,11 +222,33 @@ async function legacyLogin(): Promise<StoredCredentials | null> {
       ? expiresAtMs - Date.now()
       : CLI_LOGIN_REQUEST_TTL_MS;
 
-  const podLabel = await activePodLabel();
+  // The CLI already owns its (self-hosted) pod locally — `synap login` is
+  // ACCOUNT auth, not pod selection. Pass the active pod's host so the browser
+  // can SHOW "your CLI is using <pod>" instead of forcing a redundant re-pick.
+  let podLabel = "";
+  try {
+    const { listPodProfiles } = await import("./pod.js");
+    const active = listPodProfiles().find((p) => p.active);
+    if (active?.config.podUrl) {
+      podLabel = new URL(active.config.podUrl).host;
+    }
+  } catch {
+    // no active pod / unreadable config — browser falls back to account-only
+  }
+
+  // 2. Show the device code, then open the browser to the approve screen on the
+  //    LANDING host (never the CP's dashboard-derived approveUrl). The user must
+  //    enter this code in the browser to approve — it binds the login to this
+  //    terminal so a phished approve link can't authorize someone else.
   const approveUrl =
     `${LANDING_URL}/cli?request=${encodeURIComponent(requestId)}` +
     (podLabel ? `&pod=${encodeURIComponent(podLabel)}` : "");
-  showSignIn(approveUrl, userCode);
+  // The link + code are THE instruction (works from any device, e.g. over
+  // SSH); opening a browser here is only a shortcut.
+  console.log(`\n  Open this link on any device and enter the code:\n`);
+  console.log(`      ${approveUrl}`);
+  console.log(`      Code: ${userCode}\n`);
+  openBrowser(approveUrl);
 
   // 3. Poll for approval — the payload IS the StoredCredentials.
   try {
