@@ -107,11 +107,6 @@ export function workerRunHeaders(f: RunHeaderFacts, mode?: "once"): Record<strin
   };
 }
 
-/** THE pod MCP url a run reaches: its own config's (`runMcpConfig`) and a template's entry (`writeTemplateMcp`). */
-export function runMcpUrl(podUrl: string): string {
-  return `${podUrl.replace(/\/+$/, "")}/mcp`;
-}
-
 export function runMcpConfig(
   podUrl: string,
   apiKey: string,
@@ -132,7 +127,7 @@ export function runMcpConfig(
     mcpServers: {
       [RUN_MCP_SERVER]: {
         type: "http",
-        url: runMcpUrl(podUrl),
+        url: `${podUrl.replace(/\/+$/, "")}/mcp`,
         headers: {
           Authorization: `Bearer ${apiKey}`,
           ...clientHeader("synap-worker"),

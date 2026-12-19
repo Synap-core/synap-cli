@@ -42,6 +42,7 @@ import {
   buildMcpUrl,
   installForTarget,
   isTargetName,
+  mcpServerNameFromPodUrl,
   provisionAgentKey,
   TARGETS,
   verifyMcpConnection,
@@ -391,7 +392,7 @@ export async function createCustomAgent(
 
   // A catalog agent template that says where its program reads MCP servers (`spec.mcp`, e.g. Hermes's
   // ~/.hermes/config.yaml) gets the pod's server written there: connected with no hand edit.
-  const written = writeTemplateMcpFor(agentType, pod.podUrl, hubApiKey);
+  const written = writeTemplateMcpFor(agentType, pod.podUrl, scope, hubApiKey);
 
   // No CONTEXT.md wizard here: for a custom agent it wrote
   // ~/.synap/contexts/<type>.md, which no client reads, and its template prompt
@@ -416,6 +417,7 @@ export async function createCustomAgent(
 export function writeTemplateMcpFor(
   agentType: string,
   podUrl: string,
+  scope: AgentScope,
   hubApiKey: string,
   home: string = os.homedir()
 ): string | null | false {
@@ -424,8 +426,12 @@ export function writeTemplateMcpFor(
   try {
     const mcp = readAgentTemplateWake(slug)?.mcp;
     if (!mcp) return null;
-    // One name and one url, the ones a worker's start writes too (`writeTemplateMcp`): the key's own grant scopes it.
-    const { file, change } = writeTemplateMcp(mcp, { home, podUrl, apiKey: hubApiKey });
+    const { file, change } = writeTemplateMcp(mcp, {
+      home,
+      serverName: mcpServerNameFromPodUrl(podUrl),
+      url: buildMcpUrl(podUrl, scope.workspaceId, scope.projectId),
+      apiKey: hubApiKey,
+    });
     log.success(`${change === "unchanged" ? "Already in" : change === "added" ? "Added to" : "Updated in"} ${slug}'s MCP config: ${file} (0600)`);
     return file;
     // empty-ok: `false` IS the failure (said in the catch); the caller still prints the key card, then exits 1.
