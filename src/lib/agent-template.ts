@@ -91,18 +91,33 @@ export function installedAgentTemplates(
 }
 
 /**
- * `synap agents add <slug>` for a catalog agent template: the agent type its
- * agents carry (the template's harness), so the pod links the new agent to
- * that template whatever the slug spells. `undefined` when no template has
- * that slug (the word is a name, as before).
+ * `synap agents add <slug>` / `synap connect <slug>` for a catalog agent
+ * template: the agent type its agents carry (the template's harness), matched
+ * by template slug OR unique alias (`agy` → `antigravity`), so the pod links
+ * the new agent to that template whatever spelling the person typed.
+ * `undefined` when no non-reserved template matches uniquely.
  */
 export function catalogTypeForSlug(
   slug: string,
   templates: Array<{ slug: string; types: string[] }> = installedAgentTemplates(),
 ): string | undefined {
-  const type = templates.find((t) => t.slug === slug)?.types[0];
+  const bySlug = templates.find((t) => t.slug === slug);
+  const hit = bySlug ?? (() => {
+    const byType = templates.filter((t) => t.types.includes(slug));
+    return byType.length === 1 ? byType[0] : undefined;
+  })();
+  const type = hit?.types[0];
   // A client's own type (claude-code, cursor, …) is never taken this way: it would reuse that client's agent.
   return type && !RESERVED_AGENT_TYPES.has(type) ? type : undefined;
+}
+
+/** Slugs of catalog-only agent templates (hermes, antigravity, …) not already in TARGETS/RESERVED_AGENT_TYPES. */
+export function catalogTemplateSlugs(
+  templates: Array<{ slug: string; types: string[] }> = installedAgentTemplates(),
+): string[] {
+  return templates
+    .filter((t) => t.types[0] && !RESERVED_AGENT_TYPES.has(t.types[0]))
+    .map((t) => t.slug);
 }
 
 /** The template slug for an agent type, or null when the catalog names none (or two). */

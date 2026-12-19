@@ -38,14 +38,28 @@ export async function readTemplatePodFirst(
 }
 
 /**
+ * Programs whose own config folder is not `~/.<program>/` (e.g. Google
+ * Antigravity's `agy` CLI reads `~/.gemini/config/mcp_config.json` and
+ * `~/.gemini/antigravity/`). Keyed by pinned program/harness name, never read
+ * from the pod's template, so an untrusted template edit cannot widen where a
+ * key is written.
+ */
+const PROGRAM_EXTRA_HOMES: Readonly<Record<string, readonly string[]>> = {
+  agy: ["~/.gemini/config/", "~/.gemini/antigravity/"],
+  antigravity: ["~/.gemini/config/", "~/.gemini/antigravity/"],
+};
+
+/**
  * Where an MCP file may be written: only in the folder of the program this
- * computer runs (`~/.<program>/`), so where a key goes follows the command the
- * person approved, never a template edit alone. `null` = allowed.
+ * computer runs (`~/.<program>/`, plus any fixed vendor config folder for that
+ * program), so where a key goes follows the command the person approved, never
+ * a template edit alone. `null` = allowed.
  */
 export function mcpOutsideProgramHome(slug: string, mcp: AgentMcpSpec, program: string): string | null {
-  return mcp.config.startsWith(`~/.${program}/`)
+  const homes = [`~/.${program}/`, ...(PROGRAM_EXTRA_HOMES[program] ?? [])];
+  return homes.some((h) => mcp.config.startsWith(h))
     ? null
-    : `the template for ${slug} names "${mcp.config}", outside ~/.${program}/ (the program this computer runs): not written`;
+    : `the template for ${slug} names "${mcp.config}", outside ${homes.join(" or ")} (the program this computer runs): not written`;
 }
 
 /** The program a served template runs (its wake, else its launch, else its harness). */

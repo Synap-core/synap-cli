@@ -34,7 +34,7 @@ import {
   resolveAgentPod,
 } from "../lib/agent-door.js";
 import { provisionAgentKey } from "../lib/targets.js";
-import { catalogTypeForSlug, primeAgentTemplatesFromPod } from "../lib/agent-template.js";
+import { agentTemplateFor, catalogTypeForSlug, primeAgentTemplatesFromPod } from "../lib/agent-template.js";
 import { isPresenceRefusal, needsYouInPodAdmin } from "../lib/presence-refusal.js";
 import { connectionLines, type PodConnection } from "../lib/agent-connections.js";
 import { thisComputerInstanceIds } from "../lib/machine-instance.js";
@@ -453,13 +453,16 @@ export async function agentsAdd(kind: string | undefined, opts: AgentsAddOpts = 
   if (plan.mode === "known") {
     ok = await connectKnownAgent(plan.target, pod, scope);
   } else if (plan.mode === "custom") {
+    // `agents add <slug-or-alias>` of a catalog agent template (hermes, antigravity / agy, …):
+    // resolve its canonical template slug and harness type so the pod links it and writes spec.mcp.
+    const catalogType = kind && !opts.name ? catalogTypeForSlug(kind) : undefined;
+    const canonicalName = catalogType ? (agentTemplateFor(catalogType) ?? catalogType) : plan.name;
     ok = await createCustomAgent(
       pod,
       {
-        name: plan.name,
+        name: canonicalName,
         template: opts.template,
-        // `agents add <slug>` of a catalog agent template (hermes, …): its agents' type, so the pod links it.
-        type: opts.type ?? (kind && !opts.name ? catalogTypeForSlug(kind) : undefined),
+        type: opts.type ?? catalogType,
         label: opts.label,
       },
       scope

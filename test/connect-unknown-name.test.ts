@@ -12,8 +12,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const capabilityConnect = vi.fn(async () => undefined);
 vi.mock("../src/commands/capability.js", () => ({ capabilityConnect }));
 const connectKnownAgent = vi.fn(async () => true);
+const createCustomAgent = vi.fn(async () => true);
 const resolveAgentPod = vi.fn(async () => ({ podUrl: "https://pod.test", apiKey: "computer-key" }));
-vi.mock("../src/lib/agent-door.js", () => ({ connectKnownAgent, resolveAgentPod }));
+vi.mock("../src/lib/agent-door.js", () => ({ connectKnownAgent, createCustomAgent, resolveAgentPod }));
+const agentsAdd = vi.fn(async () => undefined);
+vi.mock("../src/commands/agents.js", () => ({ agentsAdd }));
 
 const { connect, routeConnect } = await import("../src/commands/connect.js");
 const { suggestTargets } = await import("../src/lib/target-suggest.js");
@@ -53,6 +56,28 @@ describe("routeConnect", () => {
   it("a prototype key is not a client", () => {
     expect(routeConnect("constructor").kind).toBe("unknown");
   });
+
+  it("routes catalog agent templates (antigravity, its agy alias, hermes) and suggests near-misses", () => {
+    const templates = [
+      { slug: "antigravity", types: ["antigravity", "agy"] },
+      { slug: "hermes", types: ["hermes"] },
+    ];
+    expect(routeConnect("antigravity", { templates })).toEqual({
+      kind: "template",
+      slug: "antigravity",
+      agentType: "antigravity",
+    });
+    expect(routeConnect("agy", { templates })).toEqual({
+      kind: "template",
+      slug: "antigravity",
+      agentType: "antigravity",
+    });
+    expect(routeConnect("antigravty", { templates })).toEqual({
+      kind: "unknown",
+      name: "antigravty",
+      suggestions: ["antigravity"],
+    });
+  });
 });
 
 describe("synap connect <unknown>", () => {
@@ -91,5 +116,51 @@ describe("synap connect <unknown>", () => {
     await connect("cursor", {});
     expect(connectKnownAgent).toHaveBeenCalledTimes(1);
     expect(connectKnownAgent.mock.calls[0][0]).toBe("cursor");
+  });
+
+  it("a catalog agent template connects through agentsAdd (and through createCustomAgent when --pod-url + --api-key are given)", async () => {
+    const tplMod = await import("../src/lib/agent-template.js");
+    const spy = vi.spyOn(tplMod, "installedAgentTemplates").mockReturnValue([
+      { slug: "antigravity", types: ["antigravity", "agy"] },
+    ]);
+    try {
+      await connect("agy", { workspace: "ws-1", project: "proj-1" });
+      expect(agentsAdd).toHaveBeenCalledWith("antigravity", {
+        workspace: "ws-1",
+        project: "proj-1",
+        pod: undefined,
+      });
+
+      await connect("antigravity", { podUrl: "https://pod.test", apiKey: "human-key" });
+      expect(createCustomAgent).toHaveBeenCalledWith(
+        { podUrl: "https://pod.test", apiKey: "human-key", podName: undefined },
+        { name: "antigravity", type: "antigravity" },
+        { workspaceId: undefined, projectId: undefined }
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("discovers a pod-installed agent template not yet in the bundled catalog before failing as unknown", async () => {
+    const tplMod = await import("../src/lib/agent-template.js");
+    tplMod.resetPodAgentTemplates();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ templates: [{ slug: "antigravity", harness: "antigravity", aliases: ["agy"] }] }),
+        { status: 200 }
+      )
+    );
+    try {
+      await connect("agy", { podUrl: "https://pod.test", apiKey: "human-key" });
+      expect(createCustomAgent).toHaveBeenCalledWith(
+        { podUrl: "https://pod.test", apiKey: "human-key", podName: undefined },
+        { name: "antigravity", type: "antigravity" },
+        { workspaceId: undefined, projectId: undefined }
+      );
+    } finally {
+      fetchSpy.mockRestore();
+      tplMod.resetPodAgentTemplates();
+    }
   });
 });
