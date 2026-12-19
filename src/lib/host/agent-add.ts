@@ -281,8 +281,7 @@ export async function runAgentAdd(
 
     if (mcp) {
       try {
-        const { serverName, url } = await podMcpServer(d.podUrl);
-        const { file, change } = writeTemplateMcp(mcp, { home: d.home, serverName, url, apiKey: agent.apiKey });
+        const { file, change } = writeTemplateMcp(mcp, { home: d.home, podUrl: d.podUrl, apiKey: agent.apiKey });
         output.mcpConfigPath = file;
         steps.push({ name: `write ${template.name}'s MCP config`, ok: true, detail: `${file} (${change})` });
         // It holds the agent's key: no read job on this computer sees it (confine.ts). A record that
@@ -296,7 +295,7 @@ export async function runAgentAdd(
         return await finish("failed", output, `${template.name}'s MCP config was not written: ${(err as Error).message}. The agent is saved here (synap connect can write it); or add the agent again in pod admin`);
       }
     } else {
-      // No MCP config file in the template (Claude Code, Codex, Cursor…): the program is
+      // No MCP config file in the template (Claude Code, Cursor…): the program is
       // connected through the writer `synap init` uses for it. Never a silent done.
       let connected: { ok: boolean; detail: string } | null;
       try {
@@ -344,12 +343,6 @@ export async function runAgentAdd(
     }
     throw err;
   }
-}
-
-/** The pod's MCP server as a program's config names it: the same name and URL `synap agents add` writes. */
-async function podMcpServer(podUrl: string): Promise<{ serverName: string; url: string }> {
-  const { buildMcpUrl, mcpServerNameFromPodUrl } = await import("../targets.js");
-  return { serverName: mcpServerNameFromPodUrl(podUrl), url: buildMcpUrl(podUrl) };
 }
 
 /**
