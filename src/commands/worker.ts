@@ -85,8 +85,6 @@ import {
 import { findOnPath, startTokenBroker, writeGithubHelpers, type TokenBroker } from "./worker-github-broker.js";
 import { claimRun, heldRoomLine, SUPERSEDED_ROOM_LINE, type RunClaim } from "./worker-claim.js";
 import { cliOutdatedLine, OUTDATED_POLL_MS } from "../lib/cli-outdated.js";
-import { ensureRunMcpEntry, runMcpEnv } from "../lib/template-mcp.js";
-import { readAgentTemplateWake } from "../lib/agent-template.js";
 import { TRUSTED_FOLDERS_ENV, WOKEN_FOR_ENV } from "./waker-env.js";
 import { ensureTreeFolder, sweepTreeFolder, treeFolderFor, type GitFn } from "./worker-worktrees.js";
 import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS, ENDED_SAY_AFTER_MS, parseInterval } from "./worker-timeouts.js";
@@ -2088,13 +2086,16 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         itemIdempotencyKey("handed-role-unread", { sessionId: item.id, slug: item.role.slug, why: item.role.unreadable })
       );
     }
-    // A resume runs the model its first launch said; a fresh run's is known once it starts.
-    const runConfig = runMcpConfig(deps.podUrl, deps.apiKey, runSessionId, processIdentity, resumeId ? prior?.model : undefined, {
-      sessionId: item.id,
-      mode: runnerMode,
-      program: engine.kind === "program" ? engine.template : undefined,
-    });
-    const mcpConfigPath = writeRunMcpConfig(stateDir(agent), runConfig, `mcp-${item.id}.json`);
+    const mcpConfigPath = writeRunMcpConfig(
+      stateDir(agent),
+      // A resume runs the model its first launch said; a fresh run's is known once it starts.
+      runMcpConfig(deps.podUrl, deps.apiKey, runSessionId, processIdentity, resumeId ? prior?.model : undefined, {
+        sessionId: item.id,
+        mode: runnerMode,
+        program: engine.kind === "program" ? engine.template : undefined,
+      }),
+      `mcp-${item.id}.json`
+    );
     const prompt =
       how.kind === "followUp"
         ? how.prompt
@@ -2173,11 +2174,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     env[RUN_SESSION_ENV] = item.id;
 
     if (engine.kind === "program") {
-      // A program reaches the pod through its own config's entry, written from its template
-      // (`url-env-headers`: `[mcp_servers.synap-worker]` in ~/.codex/config.toml): it reads the
-      // agent's key and this run's headers from these variables, the ones a Claude run gets in its file.
-      Object.assign(env, runMcpEnv(runConfig));
-      const secrets = [ghToken, pass, account?.token, deps.apiKey].filter((s): s is string => !!s);
+      const secrets = [ghToken, pass, account?.token].filter((s): s is string => !!s);
       return launchProgram(item, record, prompt, protocol, runCwd, workDir, treeDir, env, what, secrets);
     }
 
@@ -3080,17 +3077,6 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   }
   if (pin.status === "pinned") say(`recorded what runs for ${agent}: ${engineLine(engine)} (~/.synap/worker/${agent}/engine.json)`);
   if (pin.status === "version") say(`${agent}'s template moved from ${pin.from ?? "built in"} to ${pin.to ?? "built in"}; the same command runs`);
-  // A program whose template reads the pod's server from its own config with the run's variables
-  // (`url-env-headers`, Codex): that entry is (re)written here, so each run finds the server its prompt
-  // names whichever door set the agent up. Said when it changed or could not be written, never silent.
-  if (engine.kind === "program") {
-    try {
-      const written = ensureRunMcpEntry(readAgentTemplateWake(engine.template)?.mcp, os.homedir(), `${cfg.podUrl.replace(/\/+$/, "")}/mcp`);
-      if (written && written.change !== "unchanged") say(`${engine.template}'s runs reach the pod through "${RUN_MCP_SERVER}": ${written.change} in ${written.file}`);
-    } catch (err) {
-      say(`${engine.template}'s MCP config was not written, so its runs may not reach the pod: ${(err as Error).message}`);
-    }
-  }
   // The folders this computer's person trusts beside the worker's own (the waker passes them from the pod).
   const trusted = trustedFoldersFrom(process.env[TRUSTED_FOLDERS_ENV]);
   if (trusted.problem) say(trusted.problem);

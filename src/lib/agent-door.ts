@@ -51,7 +51,7 @@ import {
 import { addAgent, type AgentProfile } from "./agents-config.js";
 import os from "node:os";
 import { agentTemplateFor, readAgentTemplateWake } from "./agent-template.js";
-import { templateMcpServerName, writeTemplateMcp } from "./template-mcp.js";
+import { writeTemplateMcp } from "./template-mcp.js";
 
 // ─── Plan (pure) ──────────────────────────────────────────────────────────────
 
@@ -428,7 +428,7 @@ export function writeTemplateMcpFor(
     if (!mcp) return null;
     const { file, change } = writeTemplateMcp(mcp, {
       home,
-      serverName: templateMcpServerName(mcp, mcpServerNameFromPodUrl(podUrl)),
+      serverName: mcpServerNameFromPodUrl(podUrl),
       url: buildMcpUrl(podUrl, scope.workspaceId, scope.projectId),
       apiKey: hubApiKey,
     });
