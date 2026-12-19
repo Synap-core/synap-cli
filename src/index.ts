@@ -1780,9 +1780,9 @@ session
 session
   .command("post <toSessionId> <text...>")
   .description(
-    "Message ANOTHER of your sessions' agent: blocked_on_you / handoff may wake it, done / fyi never do. Replying to a message that woke you? Pass its id as --cause: a reply wakes the session that asked. Exit 0 delivered · 1 pod does not deliver agent messages · 2 failure"
+    "Message ANOTHER of your sessions' agent: blocked_on_you / handoff may wake it, done / fyi never do. Replying to a message that woke you? Pass its id as --cause. Exit 0 delivered · 1 pod does not deliver agent messages · 2 failure"
   )
-  .option("--intent <intent>", "blocked_on_you | handoff | done | fyi | reply (default: none with --cause, the pod makes it a reply; else fyi)")
+  .option("--intent <intent>", "blocked_on_you | handoff | done | fyi", "fyi")
   .option("--cause <messageId>", "The message that woke you (the id `synap session wait` printed), when this replies to it")
   .option("--from <sessionId>", "Your session, when this terminal is not bound to it")
   .option("--ref <kind:id[:label]>", "The state behind the message: session:<id>, blocked_by:<id>, proposal:<id>, slot:<sessionId>:<label> (repeatable)", collect, [])
