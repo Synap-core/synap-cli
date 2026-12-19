@@ -2,10 +2,8 @@
  * Shared browser-approval poll loop.
  *
  * The create→approve→poll shape used by both:
- *   - CP login (`login()` in auth.ts) — the CP's RFC 8628 token endpoint,
- *     as the public client `synap-cli` (the old poll, gated by a pollSecret
- *     Bearer header, remains for a control plane from before the merge);
- *   - the pod's device door (`deviceConnect` in device-connect.ts).
+ *   - CP login (`login()` in auth.ts) — poll the CP for a session token + pod,
+ *     gated by a pollSecret Bearer header.
  *   - (Pod agent-key approval no longer polls here: it waits on the pending
  *     key's own `/auth/key-state` — `waitForKeyLive` in key-approval.ts.)
  *
