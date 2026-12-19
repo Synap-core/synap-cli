@@ -79,7 +79,6 @@ export interface ServiceOptions {
   claudeBin?: string;
   claudeConfigDir?: string;
   accounts?: string;
-  githubApp?: string;
   allowedTools?: string;
   skipPermissions?: boolean;
   /** Which runs this computer takes (`code`, `work-folder`); absent = the worker's default, every protocol. */
@@ -158,7 +157,6 @@ export function buildServiceSpec(opts: ServiceOptions, ctx: ServiceContext): Ser
   if (claudeBin) args.push("--claude-bin", claudeBin);
   if (opts.claudeConfigDir) args.push("--claude-config-dir", abs(opts.claudeConfigDir));
   if (opts.accounts) args.push("--accounts", abs(opts.accounts));
-  if (opts.githubApp) args.push("--github-app", abs(opts.githubApp));
   if (opts.allowedTools) args.push("--allowed-tools", opts.allowedTools);
   if (opts.skipPermissions) args.push("--skip-permissions");
   // Checked here, not at the first restart: a typo must never become a service that dies every 30 s.

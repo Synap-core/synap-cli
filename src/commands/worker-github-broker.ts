@@ -3,10 +3,10 @@
  *
  * An installation token lasts 1 h; a static GH_TOKEN would stop working under
  * a longer run. So a run's `gh` and `git` ask the WORKER for a token each time
- * they need one, over an owner-only unix socket, and the worker mints or
- * reuses one from the App key (worker-github-app.ts). The key stays in the
- * worker process; a run is handed tokens, never the key, and its environment
- * carries neither the key file's path nor a long-lived secret.
+ * they need one, over an owner-only unix socket, and the worker answers from
+ * that run's own GitHub pass (`podPassSource`, worker-github-app.ts: reused, or
+ * asked of the pod again near its end). A run is handed tokens, never the
+ * worker's key, and its environment carries no long-lived secret.
  *
  *   <binDir>/gh                     `gh` with GH_TOKEN set to a fresh token
  *   <binDir>/git-credential-synap   git credential helper (https pushes)
@@ -29,8 +29,11 @@ export interface TokenBroker {
   /** The unix socket a run's helpers connect to (SYNAP_GH_SOCK). */
   sock: string;
   ready: Promise<void>;
-  /** A new run's pass (its SYNAP_GH_RUN): the run's helpers send it first, and only a pass still admitted gets a token. */
-  admit(): string;
+  /**
+   * A new run's pass (its SYNAP_GH_RUN), answered from that run's own `source`: the run's helpers send it
+   * first, and only a pass still admitted gets a token.
+   */
+  admit(source: InstallationTokenSource): string;
   /** No token for this pass any more: its run was replaced on its session (`X-Synap-Fenced`), or it ended. */
   revoke(pass: string): void;
   close(): void;
@@ -45,12 +48,12 @@ const PASS_WAIT_MS = 5_000;
  * admitted, or revoked, gets no token: a run that was replaced cannot push after
  * the poll that named it.
  */
-export function startTokenBroker(source: InstallationTokenSource): TokenBroker {
+export function startTokenBroker(): TokenBroker {
   // Under the tmp dir, not the state dir: a unix socket path is limited to ~104 bytes.
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "synap-gh-"));
   fs.chmodSync(dir, 0o700);
   const sock = path.join(dir, "s");
-  const admitted = new Set<string>();
+  const admitted = new Map<string, InstallationTokenSource>();
   const server = net.createServer((conn) => {
     let buf = "";
     let asked = false;
@@ -62,7 +65,8 @@ export function startTokenBroker(source: InstallationTokenSource): TokenBroker {
       if (nl < 0 && buf.length < 256) return;
       asked = true;
       const pass = (nl < 0 ? buf : buf.slice(0, nl)).trim();
-      if (!admitted.has(pass)) {
+      const source = admitted.get(pass);
+      if (!source) {
         conn.end("ERR this run may no longer use GitHub: another run replaced it on its session, or it has ended\n");
         return;
       }
@@ -84,9 +88,9 @@ export function startTokenBroker(source: InstallationTokenSource): TokenBroker {
   return {
     sock,
     ready,
-    admit: () => {
+    admit: (source) => {
       const pass = randomUUID();
-      admitted.add(pass);
+      admitted.set(pass, source);
       return pass;
     },
     revoke: (pass) => void admitted.delete(pass),

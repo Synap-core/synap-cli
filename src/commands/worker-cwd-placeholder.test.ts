@@ -56,7 +56,7 @@ describe("a program engine run: {cwd} by protocol (least privilege)", () => {
         apiKey: "k",
         selfAgentId: "self",
         claim: async () => ({ kind: "claimed", epoch: 1 }),
-        githubToken: { get: async () => "ghs_app" },
+        githubPass: () => ({ get: async () => "ghs_app" }),
         say: () => {},
       }
     );

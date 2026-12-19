@@ -155,7 +155,7 @@ async function runOnce(engine: WorkerEngine, extra: { runTimeout?: string } = {}
       engine,
       ...extra,
     },
-    { mcp: stubPod(posts), podUrl: "https://pod.example", apiKey: "k", selfAgentId: SELF, claim: async () => ({ kind: "unsupported" as const }), githubToken: TEST_APP, say: () => {} }
+    { mcp: stubPod(posts), podUrl: "https://pod.example", apiKey: "k", selfAgentId: SELF, claim: async () => ({ kind: "unsupported" as const }), githubPass: () => TEST_APP, say: () => {} }
   );
   await w.tick();
   await w.waitForChildren();
