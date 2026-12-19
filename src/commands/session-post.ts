@@ -1,14 +1,16 @@
 /**
  * `synap session post <toSessionId> <text>` — an agent's typed message to
  * ANOTHER session (a coordination post): `--intent blocked_on_you | handoff |
- * done | fyi`, the reply's `--cause`, `--ref` pointers to the state behind it.
+ * done | fyi | reply`, the reply's `--cause`, `--ref` pointers to the state
+ * behind it. With `--cause` and no `--intent` it is a `reply`.
  *
  * The CLI twin of MCP `synap_post_message` with `toSessionId`. It goes through
  * the Hub door `POST /threads/<target room>/messages` with `intent`, so the
  * pod's ONE codec (`session-post.ts` in synap-backend) decides the sender
  * session (this terminal's bound session, or `--from`), the target and the
  * wake — only blocked_on_you and handoff may wake the other agent, a reply
- * chain wakes at most once, at most 3 wakes per session pair per 10 minutes.
+ * wakes the session that asked, a reply chain wakes at most once, at most 3
+ * wakes per session pair per 10 minutes.
  * The CLI decides none of it and only reports what the pod stamped.
  *
  * `--cause` is how a reply made inside a wake turn names the message that
@@ -95,7 +97,7 @@ export async function sessionPostCommand(
       role: "assistant",
       content: text,
       userId,
-      intent: opts.intent ?? "fyi",
+      intent: opts.intent ?? (opts.cause ? "reply" : "fyi"),
       ...(opts.from ? { fromSessionId: opts.from } : {}),
       ...(refs ? { refs } : {}),
       ...(opts.cause ? { cause: opts.cause } : {}),

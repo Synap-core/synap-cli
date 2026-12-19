@@ -117,6 +117,17 @@ describe("sessionPostCommand", () => {
     await exitCodeOf(() => sessionPostCommand(TARGET, ["fyi"], { ...OPTS }));
     expect(posted?.intent).toBe("fyi");
   });
+
+  it("with --cause and no --intent it is a reply (the one that wakes the session that asked)", async () => {
+    stubPod({
+      success: true,
+      messageId: "m-4",
+      sessionPost: { intent: "reply", from: { sessionId: "s-a" }, to: { sessionId: TARGET }, hop: 1, wake: true },
+    });
+    await exitCodeOf(() => sessionPostCommand(TARGET, ["main"], { ...OPTS, cause: CAUSE }));
+    expect(posted?.intent).toBe("reply");
+    expect(posted?.cause).toBe(CAUSE);
+  });
 });
 
 describe("parseRef", () => {

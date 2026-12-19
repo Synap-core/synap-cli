@@ -201,6 +201,9 @@ describe("renderFeedEvent", () => {
     expect(out).toContain(`handoff from session ${SENDER}`);
     expect(out).toContain(`synap session post ${SENDER} --cause 44444444-4444-4444-4444-444444444444`);
     expect(out).toContain(`toSessionId=${SENDER} cause=44444444-4444-4444-4444-444444444444`);
+    // The reply's default intent is `reply`, the one that wakes the session that asked (finding 1c64219e).
+    expect(out).toContain("intent reply, the default with cause, wakes the session that asked");
+    expect(out).not.toContain("--intent <done|fyi");
   });
 
   it("a sender bound to no session has no reply line", () => {

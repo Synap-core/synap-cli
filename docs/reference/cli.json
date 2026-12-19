@@ -4352,7 +4352,7 @@
             "path": "synap session post",
             "name": "post",
             "usage": "[options] <toSessionId> <text...>",
-            "description": "Message ANOTHER of your sessions' agent: blocked_on_you / handoff may wake it, done / fyi never do. Replying to a message that woke you? Pass its id as --cause. Exit 0 delivered · 1 pod does not deliver agent messages · 2 failure",
+            "description": "Message ANOTHER of your sessions' agent: blocked_on_you / handoff may wake it, done / fyi never do. Replying to a message that woke you? Pass its id as --cause: a reply wakes the session that asked. Exit 0 delivered · 1 pod does not deliver agent messages · 2 failure",
             "hidden": false,
             "arguments": [
               {
@@ -4370,9 +4370,8 @@
               {
                 "flags": "--intent <intent>",
                 "long": "--intent",
-                "description": "blocked_on_you | handoff | done | fyi",
-                "takesValue": "required",
-                "default": "fyi"
+                "description": "blocked_on_you | handoff | done | fyi | reply (default: reply with --cause, else fyi)",
+                "takesValue": "required"
               },
               {
                 "flags": "--cause <messageId>",
