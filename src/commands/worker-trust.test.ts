@@ -112,7 +112,7 @@ describe("the worker launches with its trusted folders", () => {
     };
     const w = createWorker(
       { agent: "trust-agent", cwd: o.cwd, claudeBin: claude, workRoot: o.workRoot, ...(o.trustedFolders ? { trustedFolders: o.trustedFolders } : {}) },
-      { mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), githubToken: TEST_APP, say: () => {} }
+      { mcp, podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), githubPass: () => TEST_APP, say: () => {} }
     );
     await w.tick();
     await w.waitForChildren();
