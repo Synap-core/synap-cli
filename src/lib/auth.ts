@@ -229,9 +229,11 @@ export async function startDeviceLogin(
       body: JSON.stringify({ client_id: CLI_OAUTH_CLIENT_ID }),
       signal: AbortSignal.timeout(15000),
     });
+    // empty-ok: an unreachable control plane means the sign-in could not start (null), and login()'s caller says "Sign-in timed out or failed" with how to retry
   } catch {
     return null;
   }
+  // empty-ok: an unparsable answer is judged by its status below: an error status stays a failure, a 2xx without a device_code is refused (null)
   const body = (await res.json().catch(() => null)) as
     | (Partial<DeviceAuthorization> & { error?: string })
     | null;
@@ -339,8 +341,8 @@ export async function login(): Promise<StoredCredentials | null> {
     if (!creds) return null;
     writeCredentials(creds);
     return creds;
+    // empty-ok: the poll throws on timeout or denial; null means "not signed in" and login()'s caller says "Sign-in timed out or failed"
   } catch {
-    // Timed out or denied — callers print their own guidance.
     return null;
   }
 }
