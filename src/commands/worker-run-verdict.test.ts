@@ -194,7 +194,7 @@ describe("a Codex run that ends `WORKER-RESULT: blocked | <why>` (finding cfc613
         apiKey: "k",
         selfAgentId: "self",
         claim: async () => ({ kind: "claimed", epoch: 1 }),
-        githubToken: { get: async () => "ghs_app" },
+        githubPass: () => ({ get: async () => "ghs_app" }),
         say: () => {},
       }
     );
