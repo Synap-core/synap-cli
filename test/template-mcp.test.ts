@@ -10,7 +10,17 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
-import { mcpConfigPath, parseMcpSpec, writeTemplateMcp, type AgentMcpSpec } from "../src/lib/template-mcp.js";
+import {
+  ensureRunMcpEntry,
+  mcpConfigPath,
+  MCP_ENV_VARIABLES,
+  parseMcpSpec,
+  runMcpEnv,
+  templateMcpServerName,
+  writeTemplateMcp,
+  type AgentMcpSpec,
+} from "../src/lib/template-mcp.js";
+import { RUN_MCP_SERVER, runMcpConfig } from "../src/commands/worker-run-report.js";
 import { readAgentTemplateWake } from "../src/lib/agent-template.js";
 import { writeTemplateMcpFor } from "../src/lib/agent-door.js";
 
@@ -75,7 +85,8 @@ describe("spec.mcp on a template", () => {
       entry: "url-headers",
     });
     expect(() => parseMcpSpec("x", { config: "/etc/c.yaml", format: "yaml", key: "k" })).toThrow(/under ~\//);
-    expect(() => parseMcpSpec("x", { config: "~/c.toml", format: "toml", key: "k" })).toThrow(/format/);
+    expect(() => parseMcpSpec("x", { config: "~/c.ini", format: "ini", key: "k" })).toThrow(/format/);
+    expect(() => parseMcpSpec("x", { config: "~/c.toml", format: "toml", key: "k", entry: "url-cookie" })).toThrow(/entry/);
     expect(() => parseMcpSpec("x", { config: "~/c.yaml", format: "yaml", key: "a b" })).toThrow(/dot path/);
   });
 
@@ -121,5 +132,127 @@ describe("agents add <slug> of a catalog agent template", () => {
     const { resolveInstalledCatalogRoot } = await import("../src/lib/catalog-templates.js");
     const root = resolveInstalledCatalogRoot();
     expect(catalogTypeForSlug("hermes")).toBe(root && fs.existsSync(path.join(root, "agents")) ? "hermes" : undefined);
+  });
+});
+
+/**
+ * Codex (Dogfood B 29995a71): its template says its program reads the pod's
+ * server from ~/.codex/config.toml as `url-env-headers`, so setup writes the
+ * agent's OWN entry there (no key in the file) and every run is started with
+ * what that entry reads. The person's own `synap` entry (OAuth, signed in as
+ * the person) is never touched.
+ */
+describe("Codex: the agent's entry in config.toml, from its template", () => {
+  const CODEX_TEMPLATE = `apiVersion: synap/v1
+kind: agent
+meta: { slug: codex, name: Codex }
+spec:
+  harness: codex
+  worker: true
+  wake: { program: codex, args: ["exec", "--skip-git-repo-check", "{prompt}"] }
+  mcp: { config: "~/.codex/config.toml", format: toml, key: mcp_servers, entry: url-env-headers }
+`;
+  const KEY = "plainagentkey4242424242";
+  const URL = "https://pod.me.synap.live/mcp";
+  const BLOCK = [
+    "[mcp_servers.synap-worker]",
+    `url = "${URL}"`,
+    'bearer_token_env_var = "SYNAP_MCP_KEY"',
+    'env_http_headers = { X-Synap-Session = "SYNAP_MCP_SESSION", X-Synap-Process = "SYNAP_MCP_PROCESS", X-Synap-Runner = "SYNAP_MCP_RUNNER" }',
+  ].join("\n");
+  // The founder's own Codex config: his OAuth entry to Synap, another server, comments.
+  const PERSON = [
+    "# my codex",
+    'model = "gpt-5-codex"',
+    "",
+    "[mcp_servers.synap]",
+    'url = "https://mcp.synap.live/mcp"',
+    "",
+    "[mcp_servers.synap.tools.synap_ask]",
+    'approval_mode = "approve"',
+    "",
+    "# the GitHub one",
+    "[mcp_servers.github]",
+    'url = "https://api.githubcopilot.com/mcp/"',
+    'bearer_token_env_var = "GH_PAT"',
+    "",
+  ].join("\n");
+
+  const codex = () => {
+    const root = path.join(home, "catalog");
+    fs.mkdirSync(path.join(root, "agents"), { recursive: true });
+    fs.writeFileSync(path.join(root, "agents", "codex.agent.yaml"), CODEX_TEMPLATE);
+    const spec = readAgentTemplateWake("codex", root)?.mcp;
+    if (!spec) throw new Error("the codex fixture declares no spec.mcp");
+    return spec;
+  };
+  const write = (spec: AgentMcpSpec) =>
+    writeTemplateMcp(spec, { home, serverName: templateMcpServerName(spec, "synap-me"), url: URL, apiKey: KEY });
+  const file = () => path.join(home, ".codex", "config.toml");
+
+  it("is written from the template: its own table under the run's server name, the key's NAME only, 0600", () => {
+    const spec = codex();
+    expect(spec).toEqual({ config: "~/.codex/config.toml", format: "toml", key: "mcp_servers", entry: "url-env-headers" });
+    expect(templateMcpServerName(spec, "synap-me")).toBe(RUN_MCP_SERVER);
+    expect(write(spec)).toEqual({ file: file(), change: "added" });
+    const text = fs.readFileSync(file(), "utf8");
+    expect(text).toBe(`${BLOCK}\n`);
+    expect(text).not.toContain(KEY);
+    expect(fs.statSync(file()).mode & 0o777).toBe(0o600);
+  });
+
+  it("keeps the person's own entries byte for byte, and a second setup changes nothing", () => {
+    fs.mkdirSync(path.dirname(file()), { recursive: true });
+    fs.writeFileSync(file(), PERSON);
+    const spec = codex();
+    expect(write(spec).change).toBe("added");
+    const once = fs.readFileSync(file(), "utf8");
+    expect(once).toBe(`${PERSON.trimEnd()}\n\n${BLOCK}\n`);
+    expect(write(spec).change).toBe("unchanged");
+    expect(fs.readFileSync(file(), "utf8")).toBe(once);
+  });
+
+  it("replaces a stale entry of its own in place (subtables too), the tables around it untouched", () => {
+    const [head, tail] = PERSON.split("# the GitHub one\n");
+    const stale = ["[mcp_servers.synap-worker]", 'url = "https://old.example/mcp"', 'http_headers = { Authorization = "Bearer old" }', "", "[mcp_servers.synap-worker.tools.x]", 'approval_mode = "approve"', "", ""].join("\n");
+    fs.mkdirSync(path.dirname(file()), { recursive: true });
+    fs.writeFileSync(file(), `${head}${stale}# the GitHub one\n${tail}`);
+    const spec = codex();
+    expect(write(spec).change).toBe("updated");
+    const text = fs.readFileSync(file(), "utf8");
+    expect(text).toBe(`${head}${BLOCK}\n\n# the GitHub one\n${tail}`);
+    expect(text).not.toContain("old");
+    expect(write(spec).change).toBe("unchanged");
+  });
+
+  it("refuses an entry of that name written another way, rather than leave the key twice; the file unchanged", () => {
+    const inline = `${PERSON}[mcp_servers]\nsynap-worker = { url = "https://x/mcp" }\n`;
+    fs.mkdirSync(path.dirname(file()), { recursive: true });
+    fs.writeFileSync(file(), inline);
+    expect(() => write(codex())).toThrow(/in a form Synap does not rewrite/);
+    expect(fs.readFileSync(file(), "utf8")).toBe(inline);
+  });
+
+  it("a worker's start (re)writes only an env entry: never one that holds a key, never a template without one", () => {
+    expect(ensureRunMcpEntry(HERMES, home, URL)).toBeNull();
+    expect(ensureRunMcpEntry(null, home, URL)).toBeNull();
+    expect(fs.existsSync(path.join(home, ".hermes"))).toBe(false);
+    expect(ensureRunMcpEntry(codex(), home, URL)).toEqual({ file: file(), change: "added" });
+    expect(ensureRunMcpEntry(codex(), home, URL)?.change).toBe("unchanged");
+    expect(fs.readFileSync(file(), "utf8")).toBe(`${BLOCK}\n`);
+  });
+
+  it("each variable the entry names is one a run is started with, valued from the run's own headers", () => {
+    const proc = "host:42:1700000000000";
+    const env = runMcpEnv(runMcpConfig("https://pod.me.synap.live", KEY, "11111111-2222-4333-8444-555555555555", proc, undefined, { sessionId: "s-1", program: "codex" }));
+    expect(env[MCP_ENV_VARIABLES.key]).toBe(KEY);
+    expect(env[MCP_ENV_VARIABLES.headers["X-Synap-Session"]]).toBe("s-1");
+    expect(env[MCP_ENV_VARIABLES.headers["X-Synap-Process"]]).toBe(proc);
+    expect(env[MCP_ENV_VARIABLES.headers["X-Synap-Runner"]]).toMatch(/^synap-worker\//);
+    // The names the written entry reads are exactly the ones set.
+    const named = [MCP_ENV_VARIABLES.key, ...Object.values(MCP_ENV_VARIABLES.headers)];
+    expect(Object.keys(env).sort()).toEqual([...named].sort());
+    expect(BLOCK).toContain(`"${MCP_ENV_VARIABLES.key}"`);
+    for (const [h, v] of Object.entries(MCP_ENV_VARIABLES.headers)) expect(BLOCK).toContain(`${h} = "${v}"`);
   });
 });
