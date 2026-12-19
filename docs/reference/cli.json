@@ -4370,7 +4370,7 @@
               {
                 "flags": "--intent <intent>",
                 "long": "--intent",
-                "description": "blocked_on_you | handoff | done | fyi | reply (default: reply with --cause, else fyi)",
+                "description": "blocked_on_you | handoff | done | fyi | reply (default: none with --cause, the pod makes it a reply; else fyi)",
                 "takesValue": "required"
               },
               {

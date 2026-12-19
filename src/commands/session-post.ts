@@ -2,7 +2,9 @@
  * `synap session post <toSessionId> <text>` — an agent's typed message to
  * ANOTHER session (a coordination post): `--intent blocked_on_you | handoff |
  * done | fyi | reply`, the reply's `--cause`, `--ref` pointers to the state
- * behind it. With `--cause` and no `--intent` it is a `reply`.
+ * behind it. With `--cause` and no `--intent` it sends no intent: the pod's
+ * codec makes it a `reply` (an older pod, which knows no `reply`, does not
+ * refuse it).
  *
  * The CLI twin of MCP `synap_post_message` with `toSessionId`. It goes through
  * the Hub door `POST /threads/<target room>/messages` with `intent`, so the
@@ -97,7 +99,7 @@ export async function sessionPostCommand(
       role: "assistant",
       content: text,
       userId,
-      intent: opts.intent ?? (opts.cause ? "reply" : "fyi"),
+      ...(opts.intent || !opts.cause ? { intent: opts.intent ?? "fyi" } : {}),
       ...(opts.from ? { fromSessionId: opts.from } : {}),
       ...(refs ? { refs } : {}),
       ...(opts.cause ? { cause: opts.cause } : {}),

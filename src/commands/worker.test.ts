@@ -917,6 +917,8 @@ describe("the work-folder protocol in the prompt", () => {
     const code = buildWorkerPrompt({ sessionId: sid, goal: "g", agentName: "cc", cwd: "/w", mcpServer: "m", askEndsRun: true });
     expect(code).toContain(`synap_post_message {toSessionId: <parentSessionId>, fromSessionId: "${sid}", intent: "blocked_on_you", content: "QUESTION: <the question>"}`);
     expect(code).toContain('a decision only the person can make: post in the room starting with "QUESTION:", kind "question"');
+    // A rate-limited question woke nobody: the run asks in the room instead of ending blocked unheard.
+    expect(code).toContain("If that call's reply says wake: false (the lead was not woken), ask in the room instead, as below.");
     expect(code).toContain("Then, for either question, do not wait in this run: record what you have (step 5) and end with WORKER-RESULT: blocked — <the question>");
     expect(code).not.toContain("synap_wait_for_answer");
     // No reply wait inside the run, ever: no sleep loop, no polling of the room.

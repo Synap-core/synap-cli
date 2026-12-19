@@ -2187,7 +2187,7 @@ Message ANOTHER of your sessions' agent: blocked_on_you / handoff may wake it, d
 
 | Option | Description | Default |
 |---|---|---|
-| `--intent <intent>` | blocked_on_you \| handoff \| done \| fyi \| reply (default: reply with --cause, else fyi) |  |
+| `--intent <intent>` | blocked_on_you \| handoff \| done \| fyi \| reply (default: none with --cause, the pod makes it a reply; else fyi) |  |
 | `--cause <messageId>` | The message that woke you (the id `synap session wait` printed), when this replies to it |  |
 | `--from <sessionId>` | Your session, when this terminal is not bound to it |  |
 | `--ref <kind:id[:label]>` | The state behind the message: session:<id>, blocked_by:<id>, proposal:<id>, slot:<sessionId>:<label> (repeatable) | `[]` |

@@ -118,14 +118,15 @@ describe("sessionPostCommand", () => {
     expect(posted?.intent).toBe("fyi");
   });
 
-  it("with --cause and no --intent it is a reply (the one that wakes the session that asked)", async () => {
+  it("with --cause and no --intent it sends no intent: the pod makes it a reply, an older pod does not refuse it", async () => {
     stubPod({
       success: true,
       messageId: "m-4",
       sessionPost: { intent: "reply", from: { sessionId: "s-a" }, to: { sessionId: TARGET }, hop: 1, wake: true },
     });
     await exitCodeOf(() => sessionPostCommand(TARGET, ["main"], { ...OPTS, cause: CAUSE }));
-    expect(posted?.intent).toBe("reply");
+    expect(posted).toBeDefined();
+    expect(posted && "intent" in posted).toBe(false);
     expect(posted?.cause).toBe(CAUSE);
   });
 });
