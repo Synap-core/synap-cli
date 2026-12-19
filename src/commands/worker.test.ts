@@ -912,14 +912,25 @@ describe("the work-folder protocol in the prompt", () => {
     expect(ends).toContain("and end blocked. The person's answer starts this session again on this computer.");
     expect(ends).not.toContain("synap_wait_for_answer");
     expect(ends).not.toContain(`up to ${ASK_WAIT_MINUTES} minutes`);
-    // A code run: only the person's question ends it; the orchestrating AI's reply is a plain room post, which
-    // restarts nothing, so a kind "update" question is still waited for in the run.
+    // A code run (finding 1c64219e): a question for the orchestrating AI goes to the session that handed the
+    // work, as a coordination post that wakes it; its reply wakes this session. Both questions end the run.
     const code = buildWorkerPrompt({ sessionId: sid, goal: "g", agentName: "cc", cwd: "/w", mcpServer: "m", askEndsRun: true });
-    expect(code).toContain('A kind "question": do not wait in this run; record what you have (step 5) and end with WORKER-RESULT: blocked — <the question>');
-    expect(code).toContain('A kind "update": wait for the reply: read synap_get_thread_context about every 60 seconds (Bash "sleep 60" between reads)');
-    // An older pod: the run waits for the answer itself, as before.
+    expect(code).toContain(`synap_post_message {toSessionId: <parentSessionId>, fromSessionId: "${sid}", intent: "blocked_on_you", content: "QUESTION: <the question>"}`);
+    expect(code).toContain('a decision only the person can make: post in the room starting with "QUESTION:", kind "question"');
+    // A rate-limited question woke nobody: the run asks in the room instead of ending blocked unheard.
+    expect(code).toContain("If that call's reply says wake: false (the lead was not woken), ask in the room instead, as below.");
+    expect(code).toContain("Then, for either question, do not wait in this run: record what you have (step 5) and end with WORKER-RESULT: blocked — <the question>");
+    expect(code).not.toContain("synap_wait_for_answer");
+    // No reply wait inside the run, ever: no sleep loop, no polling of the room.
+    for (const p of [code, buildWorkerPrompt({ sessionId: sid, goal: "g", agentName: "cc", cwd: "/w", mcpServer: "m" })]) {
+      expect(p).not.toContain("sleep 60");
+      expect(p).not.toMatch(/synap_get_thread_context about every/);
+      expect(p).not.toContain('kind "update" when the orchestrating AI can answer it');
+    }
+    // Nothing restarts the run on the answer (an older pod, a one-shot run): it waits through the one wait door.
     const before = buildWorkerPrompt({ sessionId: sid, goal: "g", agentName: "cc", cwd: "/w", mcpServer: "m" });
-    expect(before).toContain('Then wait for the reply: read synap_get_thread_context about every 60 seconds');
+    expect(before).toContain('synap_wait_for_answer {sessionId, events: ["answer", "owner_message", "session_message"], timeoutSeconds: 90}');
+    expect(before).toContain(`up to ${ASK_WAIT_MINUTES} minutes`);
     expect(before).not.toContain("do not wait in this run");
   });
 
