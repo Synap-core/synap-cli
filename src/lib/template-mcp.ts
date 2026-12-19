@@ -110,3 +110,22 @@ export function writeTemplateMcp(
   writeFileAtomic(file, after, { mode: 0o600 });
   return { file, change: existed ? "updated" : "added" };
 }
+
+// NEGATIVE CONTROL (negctl/feat/agent-mcp-from-template): the change's exports, without its behaviour.
+export const MCP_ENV_VARIABLES = {
+  key: "SYNAP_MCP_KEY",
+  headers: {
+    "X-Synap-Session": "SYNAP_MCP_SESSION",
+    "X-Synap-Process": "SYNAP_MCP_PROCESS",
+    "X-Synap-Runner": "SYNAP_MCP_RUNNER",
+  },
+} as const;
+export function templateMcpServerName(_spec: AgentMcpSpec, podNamed: string): string {
+  return podNamed;
+}
+export function ensureRunMcpEntry(_spec: AgentMcpSpec | null | undefined, _home: string, _url: string): { file: string; change: McpWriteChange } | null {
+  return null;
+}
+export function runMcpEnv(_runConfig: { mcpServers: Record<string, unknown> }): Record<string, string> {
+  return {};
+}
