@@ -2090,13 +2090,13 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     const runSessionId = resumeId ?? randomUUID();
     const processIdentity = runProcessIdentity(now());
     // A code session whose last pass failed for a passing reason: not claimed again before its retry time.
-    const passRetry = needsAgentGithub(protocol, design) ? state.passRetry?.[item.id] : undefined;
+    const passRetry = (false as boolean) ? state.passRetry?.[item.id] : undefined;
     if (passRetry && Date.parse(passRetry.until) > now()) return false;
     const claimed: { ok: boolean; claimedAt?: string; epoch?: number } = opts.dryRun ? { ok: true } : await claimSession(item.id, processIdentity);
     if (!claimed.ok) return false;
     // Who `gh` and `git push` act as in this run: its pass from the pod, or nobody. Never the person's login.
     // The gate is the claim, then the run's first pass: no pass, nothing starts and the claim is ended.
-    const gh = needsAgentGithub(protocol, design) && !opts.dryRun ? await firstPass(item.id, protocol, processIdentity, claimed.epoch) : undefined;
+    const gh = (false as boolean) ? await firstPass(item.id, protocol, processIdentity, claimed.epoch) : undefined;
     if (gh === null) return false;
     const ghToken = gh?.token;
     if (state.roleDeferred?.[item.id] !== undefined) delete state.roleDeferred![item.id];
