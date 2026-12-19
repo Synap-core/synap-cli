@@ -415,13 +415,15 @@ describe("a session handed back to resume never launches fresh", () => {
     };
     const handed = { items: [{ id: A, goal: "g" }] as Array<Record<string, unknown>> };
     const pod = stubPod(handed);
-    const w = mk("resume5", pod.mcp, [], { githubPass: () => githubToken });
+    let t = Date.now();
+    const w = mk("resume5", pod.mcp, [], { githubPass: () => githubToken, now: () => t });
     try {
       await w.tick();
       await w.waitForChildren();
       handed.items = [{ id: A, goal: "g", resume: true, quietSince: "2026-10-29T10:00:00.000Z" }];
       expect((await w.tick()).launched).toBe(0); // the token failed: nothing started
       expect(w.state.runs[A].resumedQuietSince).toBeUndefined();
+      t += 61_000; // past the pass's retry wait
       expect((await w.tick()).launched).toBe(1); // still due
       await w.waitForChildren();
       expect(w.state.runs[A].resumedQuietSince).toBe("2026-10-29T10:00:00.000Z");

@@ -174,6 +174,11 @@ export interface WorkerState {
    * when the session is no longer handed.
    */
   roleDeferred?: Record<string, string>;
+  /**
+   * Code sessions whose GitHub pass failed for a passing reason, by session: not claimed again before
+   * `until` (`PASS_RETRY_MS`, doubled per failure in a row: `tries`). Dropped once a pass is given.
+   */
+  passRetry?: Record<string, { until: string; tries: number }>;
 }
 
 // ─── state ────────────────────────────────────────────────────────────────────

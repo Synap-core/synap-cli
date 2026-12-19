@@ -85,7 +85,7 @@ import { claimRun, heldRoomLine, SUPERSEDED_ROOM_LINE, type RunClaim } from "./w
 import { cliOutdatedLine, OUTDATED_POLL_MS } from "../lib/cli-outdated.js";
 import { TRUSTED_FOLDERS_ENV, WOKEN_FOR_ENV } from "./waker-env.js";
 import { ensureTreeFolder, sweepTreeFolder, treeFolderFor, type GitFn } from "./worker-worktrees.js";
-import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS, ENDED_SAY_AFTER_MS, parseInterval, REWAKE_MS } from "./worker-timeouts.js";
+import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS, ENDED_SAY_AFTER_MS, parseInterval, PASS_RETRY_MS, REWAKE_MS } from "./worker-timeouts.js";
 import {
   lastChars,
   noVerdictLine,
@@ -1836,8 +1836,10 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   /**
    * A code run's first GitHub pass, asked right after its claim: the launch gate. `null`: nothing starts and the
    * claim is ended. A refusal only the person can lift refuses the session (its room hears the code and what they
-   * do); a claim another run took over says nothing more; anything else is asked again next tick. `admitted`
-   * names the run's broker pass, which the pod's 409 RUN_SUPERSEDED revokes.
+   * do); a claim another run took over says nothing more; anything else (a passing failure) waits
+   * `PASS_RETRY_MS`, doubled per failure in a row (`state.passRetry`). The broker listens BEFORE the pass is
+   * asked, so no token is ever minted for a launch that then cannot hand it over. `admitted` names the run's
+   * broker pass, which the pod's 409 RUN_SUPERSEDED revokes.
    */
   const firstPass = async (
     sessionId: string,
@@ -1848,15 +1850,24 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     let pass: string | undefined;
     const source = githubPass({ sessionId, process: proc, epoch, onSuperseded: () => pass && broker?.revoke(pass) });
     try {
-      const token = await source.get();
       await startGithub().ready;
+      const token = await source.get();
+      if (state.passRetry?.[sessionId]) delete state.passRetry[sessionId];
       return { token, source, admitted: (p) => void (pass = p) };
     } catch (err) {
       await endClaim(sessionId, proc);
       const refusal = err instanceof GithubPassError ? err : undefined;
-      if (refusal?.code === "RUN_SUPERSEDED") log(`session ${sessionId}: not launched: another run took this session over`);
-      else if (refusal?.personLifts) await refuse(sessionId, protocol, undefined, "github", refusal);
-      else log(`session ${sessionId}: not launched: no GitHub pass (${(err as Error).message}); asked again next tick`);
+      if (refusal && (refusal.code === "RUN_SUPERSEDED" || refusal.personLifts)) {
+        if (state.passRetry?.[sessionId]) delete state.passRetry[sessionId];
+        if (refusal.personLifts) await refuse(sessionId, protocol, undefined, "github", refusal);
+        else log(`session ${sessionId}: not launched: another run took this session over`);
+        return null;
+      }
+      const tries = (state.passRetry?.[sessionId]?.tries ?? 0) + 1;
+      const waitMs = Math.min(PASS_RETRY_MS * 2 ** (tries - 1), REWAKE_MS);
+      (state.passRetry ??= {})[sessionId] = { until: new Date(now() + waitMs).toISOString(), tries };
+      save();
+      log(`session ${sessionId}: not launched: no GitHub pass (${(err as Error).message}); asked again in ${Math.round(waitMs / 1000)} s`);
       return null;
     }
   };
@@ -2078,6 +2089,9 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     // conversation per run, kept across resumes, instead of a new MCP transport id each launch.
     const runSessionId = resumeId ?? randomUUID();
     const processIdentity = runProcessIdentity(now());
+    // A code session whose last pass failed for a passing reason: not claimed again before its retry time.
+    const passRetry = needsAgentGithub(protocol, design) ? state.passRetry?.[item.id] : undefined;
+    if (passRetry && Date.parse(passRetry.until) > now()) return false;
     const claimed: { ok: boolean; claimedAt?: string; epoch?: number } = opts.dryRun ? { ok: true } : await claimSession(item.id, processIdentity);
     if (!claimed.ok) return false;
     // Who `gh` and `git push` act as in this run: its pass from the pod, or nobody. Never the person's login.
@@ -2675,6 +2689,10 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     const goneDeferred = Object.keys(state.roleDeferred ?? {}).filter((id) => !handed.has(id));
     for (const id of goneDeferred) delete state.roleDeferred![id];
     if (goneDeferred.length) save();
+    // And a pass retry wait.
+    const goneRetry = Object.keys(state.passRetry ?? {}).filter((id) => !handed.has(id));
+    for (const id of goneRetry) delete state.passRetry![id];
+    if (goneRetry.length) save();
 
     // 1. Runs a usage limit cut off: resumed first, on an account with room.
     for (const rec of Object.values(state.runs)) {

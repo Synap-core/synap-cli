@@ -214,8 +214,9 @@ describe("a program engine runs end to end", () => {
     expect(runs[0].strip).toBeNull(); // the strip still applies to everything else
     const [ghConfig, token, count, helper, ssh, askpass] = runs[0].floor;
     expect(ghConfig).toBe(path.join(os.homedir(), ".synap", "worker", "hermes-mac", "gh-config", SID));
-    expect(token).toBe("ghs_test"); // the App's, never removed
-    expect([count, helper]).toEqual(["2", ""]);
+    // A work-folder run asks no GitHub pass: its floor holds a token GitHub refuses, never removed.
+    expect(token).toBe("synap-no-agent-github");
+    expect([count, helper]).toEqual(["1", ""]);
     expect(ssh).toContain("IdentityFile=/dev/null");
     expect(askpass).toBe("");
   });

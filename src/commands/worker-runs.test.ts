@@ -195,7 +195,7 @@ describe("a code run gets a tree folder of its own", () => {
       { fetchImpl: passDoor(() => [status, body], asked) },
       { session: codeSession, posts, claims, calls, claim: { kind: "claimed", epoch: 7 } }
     );
-    expect((await worker.tick()).launched).toBe(0);
+    await worker.tick(); // an attempt: the pod refuses after the claim
     expect((await worker.tick()).launched).toBe(0); // the refusal stands: not claimed, asked or said again
     await worker.waitForChildren();
     expect(fs.existsSync(path.join(out, "runs.log"))).toBe(false);
@@ -228,7 +228,7 @@ describe("a code run gets a tree folder of its own", () => {
       { fetchImpl: passDoor(() => [403, { code: "GITHUB_PUSH_NOT_GRANTED", error: "x" }]) },
       { session: codeSession, claim: { kind: "claimed", epoch: 1 } }
     );
-    expect((await worker.tick()).launched).toBe(0);
+    await worker.tick(); // an attempt: the pod refuses after the claim
     expect(worker.state.refused?.[SIDS.aaaaaaaa]?.why).toBe("github");
     expect(read.mock.calls.map((c) => String(c[0])).filter((f) => f.includes("synap-agent-app"))).toEqual([]);
     expect([...refusedSessionIds("w1-test", new Set(["code", "work-folder"] as const))]).toEqual([SIDS.aaaaaaaa]);
@@ -238,7 +238,7 @@ describe("a code run gets a tree folder of its own", () => {
     // No room on the session: the post fails. A pod older than the claim's epoch: no pass (GITHUB_PASS_UNSUPPORTED).
     const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", work: "code" }, outcomes: { status: "ok", outcomes: [] } });
     const { worker } = mk([SIDS.aaaaaaaa], {}, { session });
-    expect((await worker.tick()).launched).toBe(0);
+    await worker.tick(); // an attempt: the pod refuses after the claim
     expect(worker.state.refused?.[SIDS.aaaaaaaa]?.why).toBe("github");
     expect([...refusedSessionIds("w1-test", new Set(["code", "work-folder"] as const))]).toEqual([SIDS.aaaaaaaa]);
   });
@@ -257,7 +257,7 @@ describe("a code run gets a tree folder of its own", () => {
       },
       { session: codeSession, posts, claim: { kind: "claimed", epoch: 1 } }
     );
-    expect((await worker.tick()).launched).toBe(0);
+    await worker.tick(); // an attempt: the pod refuses after the claim
     granted = true;
     expect((await worker.tick()).launched).toBe(0); // still stands
     t += REWAKE_MS + 1_000;
@@ -268,28 +268,44 @@ describe("a code run gets a tree folder of its own", () => {
     expect(posts.filter((p) => String(p.idempotencyKey).startsWith("worker-no-github"))).toHaveLength(1);
   });
 
-  it("a pass refused for a passing reason (rate limit, a 5xx, the network) ends the claim and starts nothing, with no room line and no refusal: asked again next tick", async () => {
-    let n = 0;
+  it("a pass refused for a passing reason (rate limit, a 5xx, the network) ends the claim and starts nothing, with no room line and no refusal; the session is not claimed again before 1 min, then 2 min", async () => {
+    let t = Date.now();
+    let fails = 2;
     const posts: Array<Record<string, unknown>> = [];
+    const claims: string[] = [];
     const calls: Array<{ tool: string; headers: Record<string, string> }> = [];
     const { worker, lines } = mk(
       [SIDS.aaaaaaaa],
       {
+        now: () => t,
         fetchImpl: passDoor(() =>
-          ++n === 1 ? [429, { code: "GITHUB_PASS_RATE_LIMITED", error: "x" }] : [200, { token: "ghs_later", expiresAt: new Date(Date.now() + 3600_000).toISOString() }]
+          fails-- > 0 ? [429, { code: "GITHUB_PASS_RATE_LIMITED", error: "x" }] : [200, { token: "ghs_later", expiresAt: new Date(t + 3600_000).toISOString() }]
         ),
       },
-      { session: codeSession, posts, calls, claim: { kind: "claimed", epoch: 1 } }
+      { session: codeSession, posts, calls, claims, claim: { kind: "claimed", epoch: 1 } }
     );
     await worker.tick();
     expect(worker.state.runs[SIDS.aaaaaaaa]).toBeUndefined();
     expect(worker.state.refused?.[SIDS.aaaaaaaa]).toBeUndefined();
     expect(ended(calls)).toHaveLength(1);
     expect(posts).toEqual([]);
-    expect(lines.join("\n")).toMatch(/not launched: no GitHub pass .*GITHUB_PASS_RATE_LIMITED.*asked again next tick/);
+    expect(lines.join("\n")).toMatch(/not launched: no GitHub pass .*GITHUB_PASS_RATE_LIMITED.*asked again in 60 s/);
+    expect(claims).toHaveLength(1);
+    await worker.tick(); // inside the minute: not claimed again
+    expect(claims).toHaveLength(1);
+    t += 61_000;
+    await worker.tick(); // claimed again, fails again: the wait doubles
+    expect(claims).toHaveLength(2);
+    expect(lines.join("\n")).toMatch(/asked again in 120 s/);
+    t += 61_000;
+    await worker.tick();
+    expect(claims).toHaveLength(2);
+    t += 61_000;
     expect((await worker.tick()).launched).toBe(1);
+    expect(claims).toHaveLength(3);
     await worker.waitForChildren();
     expect(fs.readFileSync(path.join(out, "runs.log"), "utf8").trim().split("|")[2]).toBe("ghs_later");
+    expect(worker.state.passRetry?.[SIDS.aaaaaaaa]).toBeUndefined(); // a pass given clears the wait
   });
 
   it("409 RUN_SUPERSEDED on the first pass: another run holds the session; nothing starts, nothing is said in the room or refused", async () => {
@@ -370,7 +386,7 @@ describe("a code run gets a tree folder of its own", () => {
       outcomes: { status: "ok", outcomes: [] },
     });
     const { worker } = mk([SIDS.aaaaaaaa], {}, { session });
-    expect((await worker.tick()).launched).toBe(0);
+    await worker.tick(); // an attempt: the pod refuses after the claim
     expect(worker.state.refused?.[SIDS.aaaaaaaa]?.why).toBe("github");
   });
 });
