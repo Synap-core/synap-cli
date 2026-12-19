@@ -2175,8 +2175,11 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     if (engine.kind === "program") {
       // A program reaches the pod through its own config's entry, written from its template
       // (`url-env-headers`: `[mcp_servers.synap-worker]` in ~/.codex/config.toml): it reads the
-      // agent's key and this run's headers from these variables, the ones a Claude run gets in its file.
-      Object.assign(env, runMcpEnv(runConfig));
+      // agent's key and this run's headers from these variables, every one a Claude run gets in its file.
+      for (const [name, value] of Object.entries(runMcpEnv(runConfig))) {
+        if (value === undefined) delete env[name];
+        else env[name] = value;
+      }
       const secrets = [ghToken, pass, account?.token, deps.apiKey].filter((s): s is string => !!s);
       return launchProgram(item, record, prompt, protocol, runCwd, workDir, treeDir, env, what, secrets);
     }
@@ -3080,12 +3083,12 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   }
   if (pin.status === "pinned") say(`recorded what runs for ${agent}: ${engineLine(engine)} (~/.synap/worker/${agent}/engine.json)`);
   if (pin.status === "version") say(`${agent}'s template moved from ${pin.from ?? "built in"} to ${pin.to ?? "built in"}; the same command runs`);
-  // A program whose template reads the pod's server from its own config with the run's variables
-  // (`url-env-headers`, Codex): that entry is (re)written here, so each run finds the server its prompt
-  // names whichever door set the agent up. Said when it changed or could not be written, never silent.
+  // A program whose template declares where it reads the pod's server (Codex, Hermes): that entry is
+  // (re)written here, the same name and url as at setup, so each run finds the server its prompt names
+  // whichever door set the agent up. Said when it changed or could not be written, never silent.
   if (engine.kind === "program") {
     try {
-      const written = ensureRunMcpEntry(readAgentTemplateWake(engine.template)?.mcp, os.homedir(), `${cfg.podUrl.replace(/\/+$/, "")}/mcp`);
+      const written = ensureRunMcpEntry(readAgentTemplateWake(engine.template)?.mcp, { home: os.homedir(), podUrl: cfg.podUrl, apiKey: cfg.apiKey });
       if (written && written.change !== "unchanged") say(`${engine.template}'s runs reach the pod through "${RUN_MCP_SERVER}": ${written.change} in ${written.file}`);
     } catch (err) {
       say(`${engine.template}'s MCP config was not written, so its runs may not reach the pod: ${(err as Error).message}`);

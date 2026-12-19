@@ -22,13 +22,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { parseDocument } from "yaml";
 import { writeFileAtomic } from "./atomic-file.js";
-import { RUN_MCP_SERVER } from "../commands/worker-run-report.js";
+import { RUN_MCP_SERVER, runMcpConfig, runMcpUrl } from "../commands/worker-run-report.js";
 
 /*
  * Mirrors of the pod's leaf `@synap-core/types/agent-template` (backend#1861:
- * `MCP_CONFIG_FORMATS`, `MCP_ENTRY_SHAPES`, `MCP_ENV_VARIABLES`), the shapes
- * this CLI writes. TODO(@synap-core/types/agent-template): import them once a
- * published types release carries them (1.12.17 does not).
+ * `MCP_CONFIG_FORMATS`, `MCP_ENTRY_SHAPES`, `MCP_ENV_VARIABLES.key`), the
+ * shapes this CLI writes. TODO(@synap-core/types/agent-template): import them
+ * once a published types release carries them (1.12.17 does not).
  */
 export const MCP_CONFIG_FORMATS = ["yaml", "json", "toml"] as const;
 /**
@@ -38,15 +38,37 @@ export const MCP_CONFIG_FORMATS = ["yaml", "json", "toml"] as const;
  *                    starts each run with their values (`runMcpEnv`).
  */
 export const MCP_ENTRY_SHAPES = ["url-headers", "url-env-headers"] as const;
-/** The variables a `url-env-headers` entry names: the key, and each run header's. */
-export const MCP_ENV_VARIABLES = {
-  key: "SYNAP_MCP_KEY",
-  headers: {
-    "X-Synap-Session": "SYNAP_MCP_SESSION",
-    "X-Synap-Process": "SYNAP_MCP_PROCESS",
-    "X-Synap-Runner": "SYNAP_MCP_RUNNER",
-  },
-} as const;
+/** The variable a `url-env-headers` entry reads the agent's key from (`bearer_token_env_var`). */
+export const MCP_KEY_ENV = "SYNAP_MCP_KEY";
+
+/**
+ * The variable a run header's value is read from: `X-Synap-Session` →
+ * `SYNAP_MCP_SESSION` (the pod's `MCP_ENV_VARIABLES.headers` follow this rule).
+ */
+export function runHeaderEnv(header: string): string {
+  return `SYNAP_MCP_${header.replace(/^X-Synap-/i, "").replace(/-/g, "_").toUpperCase()}`;
+}
+
+/**
+ * Every header a program run's own MCP config can carry besides its key, read
+ * off `runMcpConfig` (built from `workerRunHeaders`, the one derivation of a
+ * run's headers) with every optional fact present: a program run sends what a
+ * Claude run sends (conversation, process and its state, session, runner,
+ * model), so the pod records its runner row the same way.
+ */
+export function runEnvHeaders(): string[] {
+  const sample = runMcpConfig("https://pod.invalid", "k", "00000000-0000-4000-8000-000000000000", "host:1:1", "gpt-5-codex", {
+    sessionId: "s",
+    mode: "once",
+    program: "program",
+  });
+  return Object.keys(runServerHeaders(sample)).filter((h) => h !== "Authorization");
+}
+
+/** The headers of a run config's pod server (`RUN_MCP_SERVER`). */
+function runServerHeaders(runConfig: { mcpServers: Record<string, unknown> }): Record<string, string> {
+  return (runConfig.mcpServers[RUN_MCP_SERVER] as { headers?: Record<string, string> } | undefined)?.headers ?? {};
+}
 
 export interface AgentMcpSpec {
   /** `~/…`: a file under the person's home. */
@@ -85,39 +107,30 @@ export function mcpConfigPath(spec: AgentMcpSpec, home: string): string {
 
 export type McpWriteChange = "added" | "updated" | "unchanged";
 
-/**
- * The name the pod's server is written under. A `url-env-headers` entry
- * reaches the pod only inside a worker run (its key comes from the run's
- * environment), so it is the run's own server, the one every worker prompt
- * names (`RUN_MCP_SERVER`): it never takes the place of the person's own
- * entry (`synap`, signed in as the person). An entry that holds the key is
- * named after its pod (`podNamed`: `mcpServerNameFromPodUrl`), as before.
- */
-export function templateMcpServerName(spec: AgentMcpSpec, podNamed: string): string {
-  return spec.entry === "url-env-headers" ? RUN_MCP_SERVER : podNamed;
-}
-
 /** The server's entry in the template's shape. */
 function mcpEntry(spec: AgentMcpSpec, url: string, apiKey: string | undefined): Record<string, string | Record<string, string>> {
   if (spec.entry === "url-env-headers") {
-    return { url, bearer_token_env_var: MCP_ENV_VARIABLES.key, env_http_headers: { ...MCP_ENV_VARIABLES.headers } };
+    return { url, bearer_token_env_var: MCP_KEY_ENV, env_http_headers: Object.fromEntries(runEnvHeaders().map((h) => [h, runHeaderEnv(h)])) };
   }
   if (!apiKey) throw new Error(`the "${spec.entry}" entry holds the agent's key, and none was given`);
   return { url, headers: { Authorization: `Bearer ${apiKey}` } };
 }
 
 /**
- * Put the pod's MCP server (`serverName`) in the program's own config, the
- * rest of the file kept. Returns the file and what changed. `apiKey` is
- * needed only by an entry that holds it (`url-headers`).
+ * Put the pod's MCP server in the program's own config, the rest of the file
+ * kept. Returns the file and what changed. One name and one url, whichever
+ * door writes it (setup, a worker's start): the run's own server
+ * (`RUN_MCP_SERVER`, the one every worker prompt names; never the person's
+ * own `synap` entry) at the run's url (`runMcpUrl`). `apiKey` is needed only
+ * by an entry that holds it (`url-headers`).
  */
 export function writeTemplateMcp(
   spec: AgentMcpSpec,
-  server: { home: string; serverName: string; url: string; apiKey?: string }
+  server: { home: string; podUrl: string; apiKey?: string }
 ): { file: string; change: McpWriteChange } {
   const file = mcpConfigPath(spec, server.home);
-  const entry = mcpEntry(spec, server.url, server.apiKey);
-  const keyPath = [...spec.key.split("."), server.serverName];
+  const entry = mcpEntry(spec, runMcpUrl(server.podUrl), server.apiKey);
+  const keyPath = [...spec.key.split("."), RUN_MCP_SERVER];
   let before: string | null = null;
   try {
     before = fs.readFileSync(file, "utf8");
@@ -160,34 +173,32 @@ export function writeTemplateMcp(
 }
 
 /**
- * At a worker's start: a program whose template's entry is `url-env-headers`
- * gets that entry (re)written under `RUN_MCP_SERVER`, so a run the worker
- * starts always finds the server its prompt names, whichever door set the
- * agent up. `null`: the template declares no such entry (nothing to do; an
- * entry that holds a key is written at setup only).
+ * At a worker's start: a program whose template declares its MCP entry gets
+ * it (re)written, so a run the worker starts always finds the server its
+ * prompt names, whichever door set the agent up (and an agent set up before
+ * the entry was named `RUN_MCP_SERVER` gets it). `null`: the template
+ * declares none (nothing to do).
  */
 export function ensureRunMcpEntry(
   spec: AgentMcpSpec | null | undefined,
-  home: string,
-  url: string
+  server: { home: string; podUrl: string; apiKey: string }
 ): { file: string; change: McpWriteChange } | null {
-  if (spec?.entry !== "url-env-headers") return null;
-  return writeTemplateMcp(spec, { home, serverName: RUN_MCP_SERVER, url });
+  return spec ? writeTemplateMcp(spec, server) : null;
 }
 
 /**
  * The environment a run is started with, for a `url-env-headers` entry: the
  * key and each run header, read from the run's OWN MCP config (`runMcpConfig`,
- * the one derivation of a run's headers). A header the run does not send sets
- * no variable (the program then sends no such header).
+ * the one derivation of a run's headers). Every variable the entry names is
+ * here: a header this run does not send is `undefined`, so the worker CLEARS
+ * one it inherited (a stale value would be sent as this run's).
  */
-export function runMcpEnv(runConfig: { mcpServers: Record<string, unknown> }): Record<string, string> {
-  const headers = (runConfig.mcpServers[RUN_MCP_SERVER] as { headers?: Record<string, string> } | undefined)?.headers ?? {};
-  const env: Record<string, string> = {};
-  const key = /^Bearer\s+(\S+)$/.exec(headers.Authorization ?? "")?.[1];
-  if (key) env[MCP_ENV_VARIABLES.key] = key;
-  for (const [header, name] of Object.entries(MCP_ENV_VARIABLES.headers)) {
-    if (headers[header]) env[name] = headers[header];
+export function runMcpEnv(runConfig: { mcpServers: Record<string, unknown> }): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { [MCP_KEY_ENV]: undefined };
+  for (const h of runEnvHeaders()) env[runHeaderEnv(h)] = undefined;
+  for (const [header, value] of Object.entries(runServerHeaders(runConfig))) {
+    if (header === "Authorization") env[MCP_KEY_ENV] = /^Bearer\s+(\S+)$/.exec(value)?.[1];
+    else env[runHeaderEnv(header)] = value;
   }
   return env;
 }

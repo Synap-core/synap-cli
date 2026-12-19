@@ -22,7 +22,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { onPath } from "../agent-detect.js";
-import { parseMcpSpec, templateMcpServerName, writeTemplateMcp, type AgentMcpSpec } from "../template-mcp.js";
+import { parseMcpSpec, writeTemplateMcp, type AgentMcpSpec } from "../template-mcp.js";
 import { hideFromReads } from "./confine.js";
 import { maskSecrets } from "./logs.js";
 import { EXCERPT_MAX, redactSecrets, type ProcessResult } from "./tool.js";
@@ -281,8 +281,7 @@ export async function runAgentAdd(
 
     if (mcp) {
       try {
-        const { serverName, url } = await podMcpServer(d.podUrl);
-        const { file, change } = writeTemplateMcp(mcp, { home: d.home, serverName: templateMcpServerName(mcp, serverName), url, apiKey: agent.apiKey });
+        const { file, change } = writeTemplateMcp(mcp, { home: d.home, podUrl: d.podUrl, apiKey: agent.apiKey });
         output.mcpConfigPath = file;
         steps.push({ name: `write ${template.name}'s MCP config`, ok: true, detail: `${file} (${change})` });
         // It holds the agent's key: no read job on this computer sees it (confine.ts). A record that
@@ -344,12 +343,6 @@ export async function runAgentAdd(
     }
     throw err;
   }
-}
-
-/** The pod's MCP server as a program's config names it: the same name and URL `synap agents add` writes. */
-async function podMcpServer(podUrl: string): Promise<{ serverName: string; url: string }> {
-  const { buildMcpUrl, mcpServerNameFromPodUrl } = await import("../targets.js");
-  return { serverName: mcpServerNameFromPodUrl(podUrl), url: buildMcpUrl(podUrl) };
 }
 
 /**
