@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { podPassSource, type InstallationTokenSource } from "./worker-github-app.js";
-import { findOnPath, startTokenBroker, writeGithubHelpers } from "./worker-github-broker.js";
+import { findOnPath, GITHUB_PASS_HOST, startTokenBroker, writeGithubHelpers } from "./worker-github-broker.js";
 
 const T0 = Date.parse("2026-10-28T12:00:00Z");
 let t = T0;
@@ -63,8 +63,30 @@ describe("the GitHub helpers a run uses", () => {
     const get = await run(gitHelper, ["get"], env, "protocol=https\nhost=github.com\n\n");
     expect(get.stdout).toBe("username=x-access-token\npassword=ghs_1\n");
     t = T0 + 61 * 60_000;
-    expect((await run(gitHelper, ["get"], env, "host=github.com\n\n")).stdout).toContain("password=ghs_2");
+    expect((await run(gitHelper, ["get"], env, "protocol=https\nhost=github.com\n\n")).stdout).toContain("password=ghs_2");
     expect((await run(gitHelper, ["store"], env, "x\n")).stdout).toBe("");
+  });
+
+  it("the git credential helper hands the pass only to https on the pass's own host", async () => {
+    const { gitHelper, env } = await setup();
+    const ask = async (input: string) => run(gitHelper, ["get"], env, input);
+    expect(GITHUB_PASS_HOST).toBe("github.com");
+    expect((await ask("protocol=https\nhost=github.com\npath=o/r.git\n\n")).stdout).toContain("password=ghs_1");
+    for (const input of [
+      "protocol=https\nhost=gitlab.com\n\n",
+      "protocol=https\nhost=evil.example\n\n",
+      "protocol=https\nhost=github.com.evil.example\n\n",
+      "protocol=https\nhost=evilgithub.com\n\n",
+      "protocol=https\nhost=GITHUB.COM\n\n",
+      "protocol=http\nhost=github.com\n\n",
+      "host=github.com\n\n",
+      "protocol=https\n\n",
+      "",
+    ]) {
+      const r = await ask(input);
+      expect({ input, code: r.code, stdout: r.stdout }).toEqual({ input, code: 0, stdout: "" });
+    }
+    expect(minted).toBe(1); // no refused ask reached the broker
   });
 
   it("a broker that cannot mint makes gh fail without calling the real gh (no fall back to another login)", async () => {
@@ -87,7 +109,7 @@ describe("the GitHub helpers a run uses", () => {
     expect(gh.code).not.toBe(0);
     expect(gh.stdout).not.toContain("gh-as");
     expect(gh.stderr).toContain("replaced");
-    const get = await run(gitHelper, ["get"], env, "host=github.com\n\n");
+    const get = await run(gitHelper, ["get"], env, "protocol=https\nhost=github.com\n\n");
     expect(get.stdout).not.toContain("password=");
     // Another run's pass still works.
     expect((await run(path.join(binDir, "gh"), [], { ...env, SYNAP_GH_RUN: broker.admit(podSource()) })).stdout).toContain("gh-as:ghs_2");
