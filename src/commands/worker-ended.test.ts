@@ -98,7 +98,7 @@ const mk = (
       selfAgentId: "self",
       claim: o.claim ?? (async () => ({ kind: "claimed", epoch: 1 })),
       // Code runs need agent GitHub access (never the person's login): a fake App.
-      githubToken: { get: async () => "ghs_test" },
+      githubPass: () => ({ get: async () => "ghs_test" }),
       say: () => {},
       computerName: "Studio Mac",
       ...(o.fetchImpl ? { fetchImpl: o.fetchImpl } : {}),
@@ -357,7 +357,7 @@ describe("new input for the agent after its run here ended (finding f426e7ef)", 
           claims.push(S);
           return { kind: "claimed", epoch: 2 };
         },
-        githubToken: { get: async () => "ghs_test" },
+        githubPass: () => ({ get: async () => "ghs_test" }),
         say: () => {},
         computerName: "hermes",
       }
@@ -387,7 +387,7 @@ describe("new input for the agent after its run here ended (finding f426e7ef)", 
         apiKey: "k",
         selfAgentId: "self",
         claim: async (): Promise<RunClaim> => ({ kind: "held", heldBy: { process: "devbox:9:1", computer: "devbox" } }),
-        githubToken: { get: async () => "ghs_test" },
+        githubPass: () => ({ get: async () => "ghs_test" }),
         say: () => {},
       }
     );

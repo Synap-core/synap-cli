@@ -134,12 +134,12 @@ export interface RunRecord {
 
 /**
  * A handed session this worker does not take (`--protocols`), or a code
- * session it may not run because its agents have no GitHub access of their own
- * (`why: "github"`): not read or launched again while it stands.
+ * session whose run the pod refused a GitHub pass (`why: "github"`): not read
+ * or launched again while it stands.
  */
 export interface RefusedRecord {
   protocol: WorkerProtocol;
-  /** Absent: refused by protocol. `github`: code work with no agent GitHub access (never the person's login). */
+  /** Absent: refused by protocol. `github`: code work the pod refused a GitHub pass (never the person's login). */
   why?: "github";
   /** When it was refused; it stands for {@link REWAKE_MS} from then (`refusalStands`). */
   at: string;
@@ -174,6 +174,11 @@ export interface WorkerState {
    * when the session is no longer handed.
    */
   roleDeferred?: Record<string, string>;
+  /**
+   * Code sessions whose GitHub pass failed for a passing reason, by session: not claimed again before
+   * `until` (`PASS_RETRY_MS`, doubled per failure in a row: `tries`). Dropped once a pass is given.
+   */
+  passRetry?: Record<string, { until: string; tries: number }>;
 }
 
 // ─── state ────────────────────────────────────────────────────────────────────
@@ -219,20 +224,15 @@ export function loadState(agent: string): WorkerState {
 
 /**
  * The sessions `agent`'s worker refused whose refusal still stands and that a
- * worker taking `takes` would refuse again: by protocol, or for want of agent
- * GitHub access while this computer still has no App (`githubApp` false). What
- * the waker skips; an expired one is wakeable, and a GitHub refusal is wakeable
- * as soon as the App is there (its worker then starts the session). THROWS when
- * the state file cannot be read: that is not "nothing refused".
+ * worker taking `takes` would refuse again: by protocol, or because the pod
+ * refused its code run a GitHub pass (which stands until it lapses: only the
+ * pod can say whether the person lifted it). What the waker skips; an expired
+ * one is wakeable (its worker then asks the pod again). THROWS when the state
+ * file cannot be read: that is not "nothing refused".
  */
-export function refusedSessionIds(
-  agent: string,
-  takes: ReadonlySet<WorkerProtocol>,
-  now: number = Date.now(),
-  githubApp = false
-): Set<string> {
+export function refusedSessionIds(agent: string, takes: ReadonlySet<WorkerProtocol>, now: number = Date.now()): Set<string> {
   const refused = loadState(agent).refused ?? {};
-  const wouldRefuse = (r: RefusedRecord) => (r.why === "github" ? !githubApp : !takes.has(r.protocol));
+  const wouldRefuse = (r: RefusedRecord) => r.why === "github" || !takes.has(r.protocol);
   return new Set(Object.keys(refused).filter((id) => wouldRefuse(refused[id]) && refusalStands(refused[id], now)));
 }
 
