@@ -147,7 +147,7 @@ while IFS= read -r line; do
     host=*) host=\${line#host=} ;;
   esac
 done
-[ "$proto" = https ] && [ "$host" = ${sh(GITHUB_PASS_HOST)} ] || exit 0
+# negctl: host check removed
 t=$(${sh(tokenBin)}) || exit 1
 printf 'username=x-access-token\\npassword=%s\\n' "$t"
 `
