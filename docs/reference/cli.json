@@ -3442,8 +3442,9 @@
           {
             "flags": "--github-app <file>",
             "long": "--github-app",
-            "description": "GitHub App env file ({GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY_FILE, GITHUB_APP_INSTALLATION_ID?}, mode 600): runs' gh and git push act as that App; default ~/.config/synap-agent-app.env when it exists; without it a code run is refused, since a run never uses the person's own GitHub login",
-            "takesValue": "required"
+            "description": "deprecated, ignored: each code run's GitHub pass comes from the pod",
+            "takesValue": "required",
+            "hidden": true
           },
           {
             "flags": "--allowed-tools <list>",

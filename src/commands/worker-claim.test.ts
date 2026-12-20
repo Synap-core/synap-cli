@@ -185,7 +185,7 @@ const mk = (
       apiKey: "k",
       selfAgentId: "self",
       claim,
-      githubToken: { get: async () => "ghs_app" },
+      githubPass: () => ({ get: async () => "ghs_app" }),
       say: (l) => lines.push(l),
       ...extra,
     }

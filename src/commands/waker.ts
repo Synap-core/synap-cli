@@ -42,8 +42,7 @@ import { liveHolder, takeProcessFile } from "../lib/process-group.js";
 import { cliOutdatedOf, CliOutdatedError, OUTDATED_POLL_MS } from "../lib/cli-outdated.js";
 import { parseInterval, REWAKE_MS } from "./worker-timeouts.js";
 import { TRUSTED_FOLDERS_ENV, WAKER_HOSTS_ENV, WOKEN_FOR_ENV } from "./waker-env.js";
-import { liveRunsHere, refusedSessionIds, wakeMark, type WorkerProtocol } from "./worker-state.js";
-import { defaultGithubAppFile, githubAppUsable } from "./worker-github-app.js";
+import { liveRunsHere, refusedSessionIds, wakeMark } from "./worker-state.js";
 import { outputTail, scrubRunOutput } from "./worker-run-report.js";
 import { itemIdempotencyKey } from "../lib/idempotency-key.js";
 import { ERROR_MARK } from "../utils/logger.js";
@@ -532,7 +531,7 @@ export function createWaker(deps: WakerDeps): Waker {
           sayOnce(`refused:${name}`, `${name}'s worker state could not be read (${(err as Error).message}); the sessions it refused or said ended are not skipped`);
         }
       }
-      // A session its worker refuses is forgotten while the refusal stands: once it does not (the App is here, the
+      // A session its worker refuses is forgotten while the refusal stands: once it does not (the
       // refusal lapsed), it wakes the agent as new work, never only through the timed re-wake (a long-poll pod has none).
       for (const [agentUserId, ids] of refused) {
         const rec = woken.get(agentUserId);
@@ -954,22 +953,6 @@ async function computerOfThisPod(): Promise<{ podUrl: string; computerKey: strin
   return { podUrl: cfg.podUrl, computerKey: enrol.computerKey };
 }
 
-/**
- * The sessions the waker skips for agent `name`: those its worker refused and would refuse again. A code
- * session refused for want of agent GitHub access stops being skipped at the first poll that finds a
- * USABLE App file on this computer (read as the worker reads it; the waker's workers read the default
- * one): the agent is woken, its worker finds the App and starts the session, as its room line said it
- * would. A junk file unblocks nothing.
- */
-export function wakerRefusedSessions(
-  name: string,
-  takes: ReadonlySet<WorkerProtocol>,
-  appFile: string = defaultGithubAppFile(),
-  now: number = Date.now()
-): Set<string> {
-  return refusedSessionIds(name, takes, now, githubAppUsable(appFile));
-}
-
 export async function wakerCommand(opts: { interval?: string; once?: boolean; protocols?: string }): Promise<void> {
   const { endedSessionIds, launchedSince, parseProtocols } = await import("./worker-state.js");
   const takes = parseProtocols(opts.protocols); // a typo stops here, not in every worker
@@ -992,9 +975,9 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
     // A worker that stopped with an error: the session hears why, from the agent itself (its own key, its own pod).
     tellRoom: (name, sessionId, line, idempotencyKey) => postAsAgent({ name, wakerPodUrl: podUrl, sessionId, line, idempotencyKey }),
     launched: (name, sinceMs) => launchedSince(name, sinceMs),
-    // Its workers take the same --protocols: a session they refused wakes nothing.
-    // A session refused for want of agent GitHub access: woken again once this computer has the App.
-    refused: (name) => wakerRefusedSessions(name, takes),
+    // Its workers take the same --protocols: a session they refused wakes nothing. A session the pod refused
+    // a GitHub pass: woken again once the refusal lapses, when its worker asks the pod again.
+    refused: (name) => refusedSessionIds(name, takes),
     // A session whose run here ended and was said to: not re-woken while the pod's mark is the same (endedSessionIds);
     // on a long-poll pod the stamp never lapses, since the pod moves the mark for every wake it means.
     ended: (name, longPoll) => endedSessionIds(name, Date.now(), !longPoll),
