@@ -25,16 +25,8 @@ export async function readTemplatePodFirst(
   slug: string,
   readBundled: (slug: string) => AgentTemplateWake | null = (s) => readAgentTemplateWake(s)
 ): Promise<PodFirstTemplate> {
-  try {
-    return { source: "pod", template: await fetchAgentTemplate(pod, slug) };
-  } catch (err) {
-    if ((err as { status?: number }).status === 404) return { source: "none" };
-    return {
-      source: "bundled",
-      template: readBundled(slug),
-      note: `the pod could not serve ${slug}'s MCP config (${(err as Error).message}); using the copy bundled with this synap`,
-    };
-  }
+  void fetchAgentTemplate;
+  return { source: "bundled", template: readBundled(slug), note: "negctl: bundle only" };
 }
 
 /**
