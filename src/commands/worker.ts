@@ -84,7 +84,6 @@ import { findOnPath, startTokenBroker, writeGithubHelpers, type TokenBroker } fr
 import { claimRun, heldRoomLine, SUPERSEDED_ROOM_LINE, type RunClaim } from "./worker-claim.js";
 import { cliOutdatedLine, OUTDATED_POLL_MS } from "../lib/cli-outdated.js";
 import { ensureRunMcpEntry, runMcpEnv } from "../lib/template-mcp.js";
-import { readAgentTemplateWake } from "../lib/agent-template.js";
 import { TRUSTED_FOLDERS_ENV, WOKEN_FOR_ENV } from "./waker-env.js";
 import { ensureTreeFolder, sweepTreeFolder, treeFolderFor, type GitFn } from "./worker-worktrees.js";
 import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS, ENDED_SAY_AFTER_MS, parseInterval, PASS_RETRY_MS, REWAKE_MS } from "./worker-timeouts.js";
@@ -122,6 +121,7 @@ import {
   checkEnginePin,
   engineLine,
   pendingWake,
+  readRunMcp,
   shownCommand,
   wakeApprovedOnPod,
   renderWakeArgs,
@@ -3088,7 +3088,9 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   // whichever door set the agent up. Said when it changed or could not be written, never silent.
   if (engine.kind === "program") {
     try {
-      const written = ensureRunMcpEntry(readAgentTemplateWake(engine.template)?.mcp, { home: os.homedir(), podUrl: cfg.podUrl, apiKey: cfg.apiKey });
+      const served = await readRunMcp(engine.template, { podUrl: cfg.podUrl, computerKey: enrol.computerKey, fetchImpl: fetch });
+      if (served.note) say(served.note);
+      const written = ensureRunMcpEntry(served.mcp, { home: os.homedir(), podUrl: cfg.podUrl, apiKey: cfg.apiKey });
       if (written && written.change !== "unchanged") say(`${engine.template}'s runs reach the pod through "${RUN_MCP_SERVER}": ${written.change} in ${written.file}`);
     } catch (err) {
       say(`${engine.template}'s MCP config was not written, so its runs may not reach the pod: ${(err as Error).message}`);

@@ -112,7 +112,7 @@ export async function fetchAgentTemplate(
   });
   // empty-ok: only the refusal's words; the status is thrown either way.
   const text = await res.text().catch(() => "");
-  if (!res.ok) throw new Error(`the pod answered HTTP ${res.status}${refusalWords(text)}`);
+  if (!res.ok) throw Object.assign(new Error(`the pod answered HTTP ${res.status}${refusalWords(text)}`), { status: res.status });
   let body: { template?: ServedAgentTemplate };
   try {
     body = JSON.parse(text) as typeof body;

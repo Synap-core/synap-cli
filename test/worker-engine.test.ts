@@ -26,6 +26,7 @@ import {
   rosterTemplateSlug,
   writeEnginePin,
   pinFor,
+  readRunMcp,
   shownCommand,
   wakeApprovedOnPod,
   wakeHash,
@@ -345,6 +346,46 @@ describe("which engine, and why not", () => {
     expect(e).toMatchObject({ kind: "program", template: "hermes", program: "hermes", programPath: hermesBin() });
     const refused: McpCallClient = { call: async () => ({ isError: true, text: "forbidden" }) };
     await expect(resolveWorkerEngine("hermes-mac", refused, SELF, path.join(tmp, "bin"), tpl)).rejects.toThrow(/roster could not be read: forbidden/);
+  });
+
+  describe("readRunMcp: the pod serves the template's MCP config", () => {
+    const BUNDLED_MCP = { config: "~/.old/config.toml", format: "toml", key: "mcp_servers", entry: "url-env-headers" } as const;
+    const POD_MCP = { config: "~/.codex/config.toml", format: "toml", key: "mcp_servers", entry: "url-env-headers" };
+    const bundled = (): AgentTemplateWake => ({ slug: "codex", harness: "codex", wake: null, mcp: { ...BUNDLED_MCP } });
+    const answer = (status: number, body: unknown) =>
+      ({ podUrl: "https://pod.test/", computerKey: "ck", fetchImpl: (async () => new Response(JSON.stringify(body), { status })) as typeof fetch });
+
+    it("the pod's block wins over the bundled copy, read with the computer's key", async () => {
+      let seen: { url?: string; auth?: string } = {};
+      const fetchImpl = (async (url: string, init: RequestInit) => {
+        seen = { url, auth: (init.headers as Record<string, string>).Authorization };
+        return new Response(JSON.stringify({ template: { slug: "codex", mcp: POD_MCP } }), { status: 200 });
+      }) as unknown as typeof fetch;
+      const r = await readRunMcp("codex", { podUrl: "https://pod.test/", computerKey: "ck", fetchImpl }, bundled);
+      expect(r).toEqual({ mcp: POD_MCP });
+      expect(seen).toEqual({ url: "https://pod.test/api/hub/agent-templates/codex", auth: "Bearer ck" });
+    });
+
+    it("a pod that cannot answer falls back to the bundled copy and says so", async () => {
+      const r = await readRunMcp("codex", answer(503, { code: "X", error: "down" }), bundled);
+      expect(r.mcp).toEqual(BUNDLED_MCP);
+      expect(r.note).toMatch(/pod could not serve codex's MCP config.*HTTP 503.*bundled/);
+      const unreachable = await readRunMcp(
+        "codex",
+        { podUrl: "https://pod.test", computerKey: "ck", fetchImpl: (async () => { throw new Error("ECONNREFUSED"); }) as unknown as typeof fetch },
+        bundled
+      );
+      expect(unreachable.mcp).toEqual(BUNDLED_MCP);
+      expect(unreachable.note).toMatch(/ECONNREFUSED/);
+    });
+
+    it("a pod that has no such template serves none: no fallback, as before", async () => {
+      expect(await readRunMcp("codex", answer(404, { code: "NOT_FOUND", error: "no" }), bundled)).toEqual({ mcp: null });
+    });
+
+    it("a template the pod serves with no mcp block declares none", async () => {
+      expect(await readRunMcp("codex", answer(200, { template: { slug: "codex", mcp: null } }), bundled)).toEqual({ mcp: null });
+    });
   });
 
   it("the pod's served wake block is the source; the catalog answers only an older pod or a built-in template", async () => {
