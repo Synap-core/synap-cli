@@ -4,7 +4,7 @@
 
 Synap CLI — connect AI agents to your data pod
 
-266 commands. Hidden commands and hidden options are omitted here (5 hidden commands); `cli.json` lists them with `"hidden": true`.
+267 commands. Hidden commands and hidden options are omitted here (5 hidden commands); `cli.json` lists them with `"hidden": true`.
 
 Every command also accepts `-h, --help`.
 
@@ -129,7 +129,7 @@ Every command also accepts `-h, --help`.
   - [`synap session evaluate`](#synap-session-evaluate) — Run every pending acceptance-criterion check (evidence, capability, judge) and print the verdicts
   - [`synap session wait`](#synap-session-wait) — Block until the human replies in the session room (or, with --events, until the session changes), then print it. Session: the argument, else the one attached to this terminal. Exit 0 replied · 1 timeout · 2 failure (auth/network/broken read); with --hook: 2 nudge · 0 anything else
   - [`synap session wait-on`](#synap-session-wait-on) — Pause a session until a PR, a repo's main or a devbox job moves, and have the pod wake it then (ref: pr:<owner/name>#<n> \| main:<owner/name> \| job:<devbox job name>). Session: the argument, else the one attached to this terminal. End your turn after it: the pod wakes the session, nothing waits in a process
-  - [`synap session post`](#synap-session-post) — Message ANOTHER of your sessions' agent: blocked_on_you / handoff may wake it, done / fyi never do. Replying to a message that woke you? Pass its id as --cause. Exit 0 delivered · 1 pod does not deliver agent messages · 2 failure
+  - [`synap session post`](#synap-session-post) — Message ANOTHER of your sessions' agent: blocked_on_you / handoff may wake it, done / fyi never do. Replying to a message that woke you? Pass its id as --cause: a reply wakes the session that asked. Exit 0 delivered · 1 pod does not deliver agent messages · 2 failure
 - [`synap hooks`](#synap-hooks) — Claude Code hooks that connect a terminal to its Synap session
   - [`synap hooks install-wake`](#synap-hooks-install-wake) — Add the nudge hook (a Stop hook running `synap session wait --hook`) to this project's .claude/settings.json — idempotent, other hooks kept
 - [`synap playbook`](#synap-playbook) — Run playbooks — governed, reusable processes
@@ -191,6 +191,7 @@ Every command also accepts `-h, --help`.
   - [`synap automation list`](#synap-automation-list) — List automations on the pod
   - [`synap automation describe`](#synap-automation-describe) — Show full details of an automation
   - [`synap automation create`](#synap-automation-create) — Create an automation (quick flags or --from file.yaml)
+  - [`synap automation update`](#synap-automation-update) — Edit an automation: its steps, trigger, name, description or status (an agent key's edit is proposed)
   - [`synap automation enable`](#synap-automation-enable) — Activate an automation
   - [`synap automation disable`](#synap-automation-disable) — Pause an automation
   - [`synap automation delete`](#synap-automation-delete) — Delete an automation
@@ -1775,7 +1776,6 @@ Run this computer's work: the sessions handed to an agent, and the installs the 
 | `--claude-bin <path>` | The claude binary | `"claude"` |
 | `--claude-config-dir <dir>` | CLAUDE_CONFIG_DIR for launched runs — picks which Claude subscription they use |  |
 | `--accounts <file>` | Claude accounts to rotate across ({version:1, reserve, accounts:[{id,label,token,design?}]}, mode 600); default ~/.config/synap-worker/accounts.json when it exists, else the environment's login |  |
-| `--github-app <file>` | GitHub App env file ({GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY_FILE, GITHUB_APP_INSTALLATION_ID?}, mode 600): runs' gh and git push act as that App; default ~/.config/synap-agent-app.env when it exists; without it a code run is refused, since a run never uses the person's own GitHub login |  |
 | `--allowed-tools <list>` | Comma-separated Claude tools allowed without asking (the pod MCP server is always added) |  |
 | `--skip-permissions` | Launch with --dangerously-skip-permissions instead of an allow-list |  |
 | `--dry-run` | Claim and log what would launch, without launching Claude |  |
@@ -2178,7 +2178,7 @@ Pause a session until a PR, a repo's main or a devbox job moves, and have the po
 synap session post [options] <toSessionId> <text...>
 ```
 
-Message ANOTHER of your sessions' agent: blocked_on_you / handoff may wake it, done / fyi never do. Replying to a message that woke you? Pass its id as --cause. Exit 0 delivered · 1 pod does not deliver agent messages · 2 failure
+Message ANOTHER of your sessions' agent: blocked_on_you / handoff may wake it, done / fyi never do. Replying to a message that woke you? Pass its id as --cause: a reply wakes the session that asked. Exit 0 delivered · 1 pod does not deliver agent messages · 2 failure
 
 | Argument | Required | Description |
 |---|---|---|
@@ -2187,7 +2187,7 @@ Message ANOTHER of your sessions' agent: blocked_on_you / handoff may wake it, d
 
 | Option | Description | Default |
 |---|---|---|
-| `--intent <intent>` | blocked_on_you \| handoff \| done \| fyi | `"fyi"` |
+| `--intent <intent>` | blocked_on_you \| handoff \| done \| fyi \| reply (default: none with --cause, the pod makes it a reply; else fyi) |  |
 | `--cause <messageId>` | The message that woke you (the id `synap session wait` printed), when this replies to it |  |
 | `--from <sessionId>` | Your session, when this terminal is not bound to it |  |
 | `--ref <kind:id[:label]>` | The state behind the message: session:<id>, blocked_by:<id>, proposal:<id>, slot:<sessionId>:<label> (repeatable) | `[]` |
@@ -3173,7 +3173,7 @@ synap automation [options] [command]
 
 Create, manage, and inspect pod automations
 
-Subcommands: [`list`](#synap-automation-list), [`describe`](#synap-automation-describe), [`create`](#synap-automation-create), [`enable`](#synap-automation-enable), [`disable`](#synap-automation-disable), [`delete`](#synap-automation-delete), [`schema`](#synap-automation-schema)
+Subcommands: [`list`](#synap-automation-list), [`describe`](#synap-automation-describe), [`create`](#synap-automation-create), [`update`](#synap-automation-update), [`enable`](#synap-automation-enable), [`disable`](#synap-automation-disable), [`delete`](#synap-automation-delete), [`schema`](#synap-automation-schema)
 
 ## `synap automation list`
 
@@ -3226,6 +3226,28 @@ Create an automation (quick flags or --from file.yaml)
 | `--description <text>` | Description |  |
 | `--workspace <id>` | Workspace ID |  |
 | `--from <file>` | Create from YAML/JSON file instead of flags |  |
+
+## `synap automation update`
+
+```
+synap automation update [options] <id>
+```
+
+Edit an automation: its steps, trigger, name, description or status (an agent key's edit is proposed)
+
+| Argument | Required | Description |
+|---|---|---|
+| `id` | yes |  |
+
+| Option | Description | Default |
+|---|---|---|
+| `--from <file>` | YAML/JSON with what changes (create --from's shape; flowDefinition replaces the steps whole) |  |
+| `--name <name>` | New name |  |
+| `--description <text>` | New description |  |
+| `--status <status>` | draft \| paused \| active (active asks to turn it on) |  |
+| `--reason <text>` | Why: shown to the person who reviews the change |  |
+| `--workspace <id>` | The automation's workspace |  |
+| `--json` | Output raw JSON |  |
 
 ## `synap automation enable`
 

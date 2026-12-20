@@ -193,7 +193,7 @@ describe("agent_add: the collect contract (backend#1764)", () => {
     // The program's own config holds the pod's server with the AGENT's key, 0600.
     const file = path.join(c.home, ".hermes", "config.yaml");
     const cfg = YAML.parse(fs.readFileSync(file, "utf8")) as { mcp_servers: Record<string, { url: string; headers: { Authorization: string } }> };
-    expect(cfg.mcp_servers["synap-example"]).toEqual({ url: `${POD}/mcp`, headers: { Authorization: `Bearer ${AGENT_KEY}` } });
+    expect(cfg.mcp_servers["synap-worker"]).toEqual({ url: `${POD}/mcp`, headers: { Authorization: `Bearer ${AGENT_KEY}` } });
     expect(fs.statSync(file).mode & 0o777).toBe(0o600);
     expect(saved).toEqual([KEY_ANSWER]);
     // The template names its MCP config: init's writer is not used.

@@ -73,7 +73,7 @@ describe("an end report that throws never wedges the worker", () => {
           apiKey: "k",
           selfAgentId: "self",
           claim: async () => ({ kind: "claimed", epoch: 1 }),
-          githubToken: { get: async () => "ghs_app" },
+          githubPass: () => ({ get: async () => "ghs_app" }),
           say: () => {},
         }
       );

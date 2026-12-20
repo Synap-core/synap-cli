@@ -1,15 +1,17 @@
 /**
  * The worker end to end with a fake `claude`: each code run gets its own tree
- * folder, runs as the App token, and finished runs' trees are swept.
+ * folder, runs on its GitHub pass from the pod, and finished runs' trees are swept.
  */
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createWorker } from "./worker.js";
+import type { RunClaim } from "./worker-claim.js";
+import type { InstallationTokenSource } from "./worker-github-app.js";
 import { refusedSessionIds } from "./worker-state.js";
-import { wakerRefusedSessions } from "./waker.js";
+import { REWAKE_MS } from "./worker-timeouts.js";
 import { sweepTreeFolder } from "./worker-worktrees.js";
 
 const git = (cwd: string, ...a: string[]) =>
@@ -73,6 +75,7 @@ sleep 1
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   process.env.HOME = oldHome;
   delete process.env.VERCEL_TOKEN;
   delete process.env.GH_TOKEN;
@@ -85,15 +88,25 @@ const sessionText = JSON.stringify({ session: { id: "s", goal: "g", work: "code"
 
 const mk = (
   ids: string[],
-  deps: { githubToken?: { get(): Promise<string> }; findGithubApp?: () => { get(): Promise<string> } | undefined } = {},
-  o: { session?: string; claudeBin?: string; posts?: Array<Record<string, unknown>>; claims?: string[] } = {}
+  deps: { githubPass?: () => InstallationTokenSource; fetchImpl?: typeof fetch; now?: () => number } = {},
+  o: {
+    session?: string;
+    claudeBin?: string;
+    posts?: Array<Record<string, unknown>>;
+    claims?: string[];
+    /** The claim's answer (default: a pod older than the claim). */
+    claim?: RunClaim;
+    /** Every MCP call, with its headers. */
+    calls?: Array<{ tool: string; headers: Record<string, string> }>;
+  } = {}
 ) => {
   const lines: string[] = [];
   const worker = createWorker(
     { agent: "w1-test", cwd: path.join(root, "code"), claudeBin: o.claudeBin ?? claude, maxParallel: "3", workRoot: path.join(root, "work") },
     {
       mcp: {
-        call: async (tool: string, args?: Record<string, unknown>) => {
+        call: async (tool: string, args?: Record<string, unknown>, extras?: { headers?: Record<string, string> }) => {
+          o.calls?.push({ tool, headers: extras?.headers ?? {} });
           if (tool === "synap_orient") return { isError: false, text: handed(...ids) };
           if (tool === "synap_post_message") o.posts?.push(args ?? {});
           return { isError: false, text: o.session ?? sessionText };
@@ -102,9 +115,9 @@ const mk = (
       podUrl: "http://pod.test",
       apiKey: "k",
       selfAgentId: "self",
-      claim: async (sessionId: string) => {
-        o.claims?.push(sessionId);
-        return { kind: "unsupported" as const };
+      claim: async (sessionId: string, proc: string) => {
+        o.claims?.push(`${sessionId}|${proc}`);
+        return o.claim ?? { kind: "unsupported" as const };
       },
       say: (l) => lines.push(l),
       ...deps,
@@ -115,9 +128,9 @@ const mk = (
 };
 
 describe("a code run gets a tree folder of its own", () => {
-  it("two runs at once work in different folders, as the App token; clean trees go, unpushed or dirty ones stay and are named", async () => {
+  it("two runs at once work in different folders, on their pod pass; clean trees go, unpushed or dirty ones stay and are named", async () => {
     process.env.VERCEL_TOKEN = "vercel-secret";
-    const { worker, lines } = mk(Object.values(SIDS), { githubToken: { get: async () => "ghs_app_token" } });
+    const { worker, lines } = mk(Object.values(SIDS), { githubPass: () => ({ get: async () => "ghs_app_token" }) });
     expect((await worker.tick()).launched).toBe(3);
     await worker.waitForChildren();
 
@@ -141,10 +154,12 @@ describe("a code run gets a tree folder of its own", () => {
     expect(worker.state.runs[SIDS.bbbbbbbb].result).toMatch(/KEPT.*uncommitted changes/);
     expect(worker.state.runs[SIDS.cccccccc].result).toMatch(/KEPT.*unpushed commits/);
     expect(lines.join("\n")).not.toContain("ghs_app_token");
+    // Never in the worker's own environment either.
+    expect(Object.values(process.env)).not.toContain("ghs_app_token");
   });
 
   it("the same hand-off is not launched twice, before or after its tree is swept", async () => {
-    const { worker } = mk([SIDS.aaaaaaaa], { githubToken: { get: async () => "t" } });
+    const { worker } = mk([SIDS.aaaaaaaa], { githubPass: () => ({ get: async () => "t" }) });
     expect((await worker.tick()).launched).toBe(1);
     expect((await worker.tick()).launched).toBe(0); // still running
     await worker.waitForChildren();
@@ -152,98 +167,163 @@ describe("a code run gets a tree folder of its own", () => {
     expect(fs.readFileSync(path.join(out, "runs.log"), "utf8").trim().split("\n")).toHaveLength(1);
   });
 
-  it("without the App a code run is REFUSED: nothing claimed or started, one room line, and the waker skips it", async () => {
+  const codeSession = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1", work: "code" }, outcomes: { status: "ok", outcomes: [] } });
+  /** The pod's github-pass door, answering `answer()` (status, body); every ask is kept. */
+  const passDoor = (answer: () => [number, unknown], asked: Array<{ url: string; body: unknown }> = []) =>
+    (async (url: string, init: { body: string }) => {
+      asked.push({ url, body: JSON.parse(init.body) });
+      const [status, body] = answer();
+      return { ok: status < 400, status, text: async () => JSON.stringify(body) };
+    }) as unknown as typeof fetch;
+  const ended = (calls: Array<{ tool: string; headers: Record<string, string> }>) =>
+    calls.filter((c) => c.headers["X-Synap-Runner-State"] === "ended").map((c) => `${c.tool}|${c.headers["X-Synap-Process"]}`);
+
+  it.each([
+    [403, { code: "GITHUB_PUSH_NOT_GRANTED", error: "The person has not allowed agents to push to GitHub." }, "GITHUB_PUSH_NOT_GRANTED", /allow agents to push to your GitHub repositories, in pod admin/],
+    [403, { code: "GITHUB_MINT_REFUSED", cpCode: "GITHUB_NOT_CONNECTED", error: "x" }, "GITHUB_MINT_REFUSED, GITHUB_NOT_CONNECTED", /connect your GitHub installation on the Control Plane/],
+    // The CP's 503 GITHUB_MINT_DISABLED, as the pod relays it.
+    [502, { code: "GITHUB_MINT_REFUSED", cpCode: "GITHUB_MINT_DISABLED", error: "x" }, "GITHUB_MINT_REFUSED, GITHUB_MINT_DISABLED", /switch GitHub token minting on, on the Control Plane/],
+    [412, { code: "GITHUB_POD_NOT_ENROLLED", error: "x" }, "GITHUB_POD_NOT_ENROLLED", /enrol this pod/],
+    [503, { code: "GITHUB_NO_CONTROL_PLANE", error: "x" }, "GITHUB_NO_CONTROL_PLANE", /connect this pod to a Control Plane/],
+  ])("the pod refuses the run's first pass (%i %o): claimed, the claim ended, nothing started, one room line with the code and what the person does; the waker skips it", async (status, body, named, lifts) => {
     const posts: Array<Record<string, unknown>> = [];
     const claims: string[] = [];
-    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1", work: "code" }, outcomes: { status: "ok", outcomes: [] } });
-    const { worker, lines } = mk([SIDS.aaaaaaaa], {}, { session, posts, claims });
-    expect((await worker.tick()).launched).toBe(0);
-    expect((await worker.tick()).launched).toBe(0); // the refusal stands: not read or said again
+    const calls: Array<{ tool: string; headers: Record<string, string> }> = [];
+    const asked: Array<{ url: string; body: unknown }> = [];
+    const { worker, lines } = mk(
+      [SIDS.aaaaaaaa],
+      { fetchImpl: passDoor(() => [status, body], asked) },
+      { session: codeSession, posts, claims, calls, claim: { kind: "claimed", epoch: 7 } }
+    );
+    await worker.tick(); // an attempt: the pod refuses after the claim
+    expect((await worker.tick()).launched).toBe(0); // the refusal stands: not claimed, asked or said again
     await worker.waitForChildren();
     expect(fs.existsSync(path.join(out, "runs.log"))).toBe(false);
-    expect(claims).toEqual([]);
     expect(worker.state.runs[SIDS.aaaaaaaa]).toBeUndefined();
+    // Asked once, for the claim's own process and epoch.
+    expect(claims).toHaveLength(1);
+    const proc = claims[0].split("|")[1];
+    expect(asked).toEqual([{ url: `http://pod.test/api/hub/focus-sessions/${SIDS.aaaaaaaa}/github-pass`, body: { process: proc, epoch: 7 } }]);
+    // The claim is ended: its process reported ended, no verdict line.
+    expect(ended(calls)).toEqual([`synap_get_session|${proc}`]);
     expect(posts).toHaveLength(1);
     expect(posts[0].channelId).toBe("room-1");
-    expect(posts[0].idempotencyKey).toBe(`worker-no-github:w1-test:${SIDS.aaaaaaaa}`);
-    expect(posts[0].content).toMatch(/code work.*no GitHub access of their own.*Nothing was started.*never uses your own GitHub login/);
+    expect(posts[0].idempotencyKey).toBe(`worker-no-github:w1-test:${SIDS.aaaaaaaa}:${body.code}`);
+    expect(posts[0].content).toContain(`no GitHub pass (${named})`);
+    expect(posts[0].content).toMatch(lifts);
+    expect(posts[0].content).toMatch(/Nothing was started.*never uses your own GitHub login/);
     expect(worker.state.refused?.[SIDS.aaaaaaaa]?.why).toBe("github");
     // The waker, which takes every protocol, still skips it while the refusal stands.
     expect([...refusedSessionIds("w1-test", new Set(["code", "work-folder"] as const))]).toEqual([SIDS.aaaaaaaa]);
-    expect(lines.join("\n")).not.toMatch(/environment's GitHub login/);
+  });
+
+  it("no App file is read: one on this computer neither gives a run a token nor lifts the pod's refusal", async () => {
+    const appFile = path.join(home, ".config", "synap-agent-app.env");
+    fs.mkdirSync(path.dirname(appFile), { recursive: true });
+    fs.writeFileSync(path.join(home, ".config", "synap-agent-app.pem"), "a key", { mode: 0o600 });
+    fs.writeFileSync(appFile, `GITHUB_APP_ID=1\nGITHUB_APP_PRIVATE_KEY_FILE=${path.join(home, ".config", "synap-agent-app.pem")}\n`, { mode: 0o600 });
+    const read = vi.spyOn(fs, "readFileSync");
+    const { worker } = mk(
+      [SIDS.aaaaaaaa],
+      { fetchImpl: passDoor(() => [403, { code: "GITHUB_PUSH_NOT_GRANTED", error: "x" }]) },
+      { session: codeSession, claim: { kind: "claimed", epoch: 1 } }
+    );
+    await worker.tick(); // an attempt: the pod refuses after the claim
+    expect(worker.state.refused?.[SIDS.aaaaaaaa]?.why).toBe("github");
+    expect(read.mock.calls.map((c) => String(c[0])).filter((f) => f.includes("synap-agent-app"))).toEqual([]);
+    expect([...refusedSessionIds("w1-test", new Set(["code", "work-folder"] as const))]).toEqual([SIDS.aaaaaaaa]);
   });
 
   it("a refusal its room could not hear is still kept: the waker does not wake the agent for it every poll", async () => {
-    // No room on the session: the post fails.
+    // No room on the session: the post fails. A pod older than the claim's epoch: no pass (GITHUB_PASS_UNSUPPORTED).
     const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", work: "code" }, outcomes: { status: "ok", outcomes: [] } });
     const { worker } = mk([SIDS.aaaaaaaa], {}, { session });
-    expect((await worker.tick()).launched).toBe(0);
+    await worker.tick(); // an attempt: the pod refuses after the claim
     expect(worker.state.refused?.[SIDS.aaaaaaaa]?.why).toBe("github");
-    expect([...wakerRefusedSessions("w1-test", new Set(["code", "work-folder"] as const), path.join(home, "no-app.env"))]).toEqual([SIDS.aaaaaaaa]);
+    expect([...refusedSessionIds("w1-test", new Set(["code", "work-folder"] as const))]).toEqual([SIDS.aaaaaaaa]);
   });
 
-  it("once the App is set up, the refused code session starts on its own: the waker wakes it at its next poll, and its worker launches it", async () => {
-    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1", work: "code" }, outcomes: { status: "ok", outcomes: [] } });
+  it("once the refusal lapses, the session is asked again: the person lifted it, so the run starts on its pod pass", async () => {
+    let t = Date.now();
+    let granted = false;
     const posts: Array<Record<string, unknown>> = [];
-    const first = mk([SIDS.aaaaaaaa], {}, { session, posts });
-    expect((await first.worker.tick()).launched).toBe(0);
-    first.worker.stop();
-    const appFile = path.join(home, ".config", "synap-agent-app.env");
-    const takes = new Set(["code", "work-folder"] as const);
-    // No App on this computer: the waker skips the session (no wake every poll).
-    expect([...wakerRefusedSessions("w1-test", takes, appFile)]).toEqual([SIDS.aaaaaaaa]);
-    // The person sets the App up: the next poll no longer skips it, inside the 15 min the refusal stands.
-    fs.mkdirSync(path.dirname(appFile), { recursive: true });
-    const keyFile = path.join(home, ".config", "synap-agent-app.pem");
-    fs.writeFileSync(keyFile, "a key", { mode: 0o600 });
-    fs.writeFileSync(appFile, `GITHUB_APP_ID=1\nGITHUB_APP_PRIVATE_KEY_FILE=${keyFile}\n`, { mode: 0o600 });
-    expect([...wakerRefusedSessions("w1-test", takes, appFile)]).toEqual([]);
-    // The worker the waker starts has the App: the refusal is dropped and the session launched at once.
-    const second = mk([SIDS.aaaaaaaa], { githubToken: { get: async () => "ghs_app_token" } }, { session, posts });
-    expect(second.worker.state.refused?.[SIDS.aaaaaaaa]).toBeUndefined();
-    expect((await second.worker.tick()).launched).toBe(1);
-    await second.worker.waitForChildren();
-    const run = fs.readFileSync(path.join(out, "runs.log"), "utf8").trim().split("|");
-    expect(run[2]).toBe("ghs_app_token");
+    const { worker } = mk(
+      [SIDS.aaaaaaaa],
+      {
+        now: () => t,
+        fetchImpl: passDoor(() =>
+          granted ? [200, { token: "ghs_from_pod", expiresAt: new Date(t + 3600_000).toISOString() }] : [403, { code: "GITHUB_PUSH_NOT_GRANTED", error: "x" }]
+        ),
+      },
+      { session: codeSession, posts, claim: { kind: "claimed", epoch: 1 } }
+    );
+    await worker.tick(); // an attempt: the pod refuses after the claim
+    granted = true;
+    expect((await worker.tick()).launched).toBe(0); // still stands
+    t += REWAKE_MS + 1_000;
+    expect([...refusedSessionIds("w1-test", new Set(["code", "work-folder"] as const), t)]).toEqual([]); // the waker wakes it
+    expect((await worker.tick()).launched).toBe(1);
+    await worker.waitForChildren();
+    expect(fs.readFileSync(path.join(out, "runs.log"), "utf8").trim().split("|")[2]).toBe("ghs_from_pod");
     expect(posts.filter((p) => String(p.idempotencyKey).startsWith("worker-no-github"))).toHaveLength(1);
   });
 
-  it("an unusable App file unblocks nothing: the waker still skips the refused session, and a worker starting on it stays refused and says why once", async () => {
-    const appFile = path.join(home, ".config", "synap-agent-app.env");
-    fs.mkdirSync(path.dirname(appFile), { recursive: true });
-    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1", work: "code" }, outcomes: { status: "ok", outcomes: [] } });
-    const takes = new Set(["code", "work-folder"] as const);
-    // Junk, then an id whose key file is not there: neither is an App.
-    fs.writeFileSync(appFile, "not an app\n", { mode: 0o600 });
-    const { worker, lines } = mk([SIDS.aaaaaaaa], {}, { session }); // the worker starts: it does not throw
-    expect((await worker.tick()).launched).toBe(0);
-    expect(worker.state.refused?.[SIDS.aaaaaaaa]?.why).toBe("github");
-    expect([...wakerRefusedSessions("w1-test", takes, appFile)]).toEqual([SIDS.aaaaaaaa]);
-    fs.writeFileSync(appFile, `GITHUB_APP_ID=1\nGITHUB_APP_PRIVATE_KEY_FILE=${path.join(home, "missing.pem")}\n`, { mode: 0o600 });
-    expect([...wakerRefusedSessions("w1-test", takes, appFile)]).toEqual([SIDS.aaaaaaaa]);
-    expect((await worker.tick()).launched).toBe(0);
-    expect(fs.existsSync(path.join(out, "runs.log"))).toBe(false);
-    const said = lines.filter((l) => l.includes("code runs stay refused until it is fixed"));
-    expect(said).toHaveLength(2); // once per problem: the junk file, then the missing key
-    expect(said[0]).toMatch(/needs GITHUB_APP_ID and GITHUB_APP_PRIVATE_KEY_FILE/);
-    expect(said[1]).toMatch(/private key .*could not be read/);
-  });
-
-  it("a long-running worker finds an App set up after it started, and launches the code session it refused at the next tick", async () => {
-    const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1", work: "code" }, outcomes: { status: "ok", outcomes: [] } });
-    let app: { get(): Promise<string> } | undefined;
-    const { worker, lines } = mk([SIDS.aaaaaaaa], { findGithubApp: () => app }, { session });
-    expect((await worker.tick()).launched).toBe(0);
-    expect(worker.state.refused?.[SIDS.aaaaaaaa]?.why).toBe("github");
-    app = { get: async () => "ghs_later" };
-    expect((await worker.tick()).launched).toBe(1);
-    await worker.waitForChildren();
+  it("a pass refused for a passing reason (rate limit, a 5xx, the network) ends the claim and starts nothing, with no room line and no refusal; the session is not claimed again before 1 min, then 2 min", async () => {
+    let t = Date.now();
+    let fails = 2;
+    const posts: Array<Record<string, unknown>> = [];
+    const claims: string[] = [];
+    const calls: Array<{ tool: string; headers: Record<string, string> }> = [];
+    const { worker, lines } = mk(
+      [SIDS.aaaaaaaa],
+      {
+        now: () => t,
+        fetchImpl: passDoor(() =>
+          fails-- > 0 ? [429, { code: "GITHUB_PASS_RATE_LIMITED", error: "x" }] : [200, { token: "ghs_later", expiresAt: new Date(t + 3600_000).toISOString() }]
+        ),
+      },
+      { session: codeSession, posts, calls, claims, claim: { kind: "claimed", epoch: 1 } }
+    );
+    await worker.tick();
+    expect(worker.state.runs[SIDS.aaaaaaaa]).toBeUndefined();
     expect(worker.state.refused?.[SIDS.aaaaaaaa]).toBeUndefined();
+    expect(ended(calls)).toHaveLength(1);
+    expect(posts).toEqual([]);
+    expect(lines.join("\n")).toMatch(/not launched: no GitHub pass .*GITHUB_PASS_RATE_LIMITED.*asked again in 60 s/);
+    expect(claims).toHaveLength(1);
+    await worker.tick(); // inside the minute: not claimed again
+    expect(claims).toHaveLength(1);
+    t += 61_000;
+    await worker.tick(); // claimed again, fails again: the wait doubles
+    expect(claims).toHaveLength(2);
+    expect(lines.join("\n")).toMatch(/asked again in 120 s/);
+    t += 61_000;
+    await worker.tick();
+    expect(claims).toHaveLength(2);
+    t += 61_000;
+    expect((await worker.tick()).launched).toBe(1);
+    expect(claims).toHaveLength(3);
+    await worker.waitForChildren();
     expect(fs.readFileSync(path.join(out, "runs.log"), "utf8").trim().split("|")[2]).toBe("ghs_later");
-    expect(lines.join("\n")).toMatch(/GitHub App found/);
+    expect(worker.state.passRetry?.[SIDS.aaaaaaaa]).toBeUndefined(); // a pass given clears the wait
   });
 
-  it("without the App a non-code run still launches, and can reach none of the person's GitHub logins", async () => {
+  it("409 RUN_SUPERSEDED on the first pass: another run holds the session; nothing starts, nothing is said in the room or refused", async () => {
+    const posts: Array<Record<string, unknown>> = [];
+    const { worker, lines } = mk(
+      [SIDS.aaaaaaaa],
+      { fetchImpl: passDoor(() => [409, { code: "RUN_SUPERSEDED", by: "other:1:1", epoch: 2, message: "This run was replaced." }]) },
+      { session: codeSession, posts, claim: { kind: "claimed", epoch: 1 } }
+    );
+    await worker.tick();
+    expect(worker.state.runs[SIDS.aaaaaaaa]).toBeUndefined();
+    expect(worker.state.refused?.[SIDS.aaaaaaaa]).toBeUndefined();
+    expect(posts).toEqual([]);
+    expect(fs.existsSync(path.join(out, "runs.log"))).toBe(false);
+    expect(lines.join("\n")).toMatch(/not launched: another run took this session over/);
+  });
+
+  it("a non-code run asks no pass, still launches, and can reach none of the person's GitHub logins", async () => {
     // The person's logins, as the run's HOME holds them: a git credential helper, gh's hosts file, a token in the env.
     fs.writeFileSync(
       path.join(home, ".gitconfig"),
@@ -269,7 +349,8 @@ describe("a code run gets a tree folder of its own", () => {
     );
     const session = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1", work: "work-folder" }, outcomes: { status: "ok", outcomes: [] } });
     const posts: Array<Record<string, unknown>> = [];
-    const { worker } = mk([SIDS.aaaaaaaa], {}, { session, posts, claudeBin: probe });
+    const asked: Array<{ url: string; body: unknown }> = [];
+    const { worker } = mk([SIDS.aaaaaaaa], { fetchImpl: passDoor(() => [500, null], asked) }, { session, posts, claudeBin: probe, claim: { kind: "claimed", epoch: 1 } });
     expect((await worker.tick()).launched).toBe(1);
     await worker.waitForChildren();
     const probed = fs.readFileSync(path.join(out, "probe.log"), "utf8");
@@ -282,9 +363,10 @@ describe("a code run gets a tree folder of its own", () => {
     expect(probed).toMatch(/ssh=ssh -F \/dev\/null .*IdentityAgent=none.*IdentityFile=\/dev\/null/);
     expect(probed).not.toContain("password="); // no helper of the person's is asked
     expect(posts.filter((p) => String(p.idempotencyKey).startsWith("worker-no-github"))).toEqual([]);
+    expect(asked).toEqual([]); // a run with no code work asks no GitHub pass
   });
 
-  it("without the App, an ad-hoc session that names no code (a pod that sends no work type) is general work: launched, never refused (founder, 17 Dec 2026)", async () => {
+  it("an ad-hoc session that names no code (a pod that sends no work type) is general work: launched, never refused (founder, 17 Dec 2026)", async () => {
     const session = JSON.stringify({
       session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1", playbookId: null, expectedOutputs: [{ kind: "document", label: "Plan" }] },
       outcomes: { status: "ok", outcomes: [] },
@@ -298,28 +380,14 @@ describe("a code run gets a tree folder of its own", () => {
     expect(posts.filter((p) => String(p.idempotencyKey).startsWith("worker-no-github"))).toEqual([]);
   });
 
-  it("CONTROL: the same session naming its pull request is code work, refused without the App", async () => {
+  it("CONTROL: the same session naming its pull request is code work, refused when the pod gives no pass", async () => {
     const session = JSON.stringify({
       session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1", playbookId: null, expectedOutputs: [{ kind: "pull_request", label: "PR" }] },
       outcomes: { status: "ok", outcomes: [] },
     });
     const { worker } = mk([SIDS.aaaaaaaa], {}, { session });
-    expect((await worker.tick()).launched).toBe(0);
+    await worker.tick(); // an attempt: the pod refuses after the claim
     expect(worker.state.refused?.[SIDS.aaaaaaaa]?.why).toBe("github");
-  });
-
-  it("a failing App token does not launch the run, and does not record it (retried next tick)", async () => {
-    const { worker, lines } = mk([SIDS.aaaaaaaa], {
-      githubToken: {
-        get: async () => {
-          throw new Error("GitHub POST … answered 401");
-        },
-      },
-    });
-    expect((await worker.tick()).launched).toBe(1); // counted as attempted; nothing ran
-    expect(worker.state.runs[SIDS.aaaaaaaa]).toBeUndefined();
-    expect(fs.existsSync(path.join(out, "runs.log"))).toBe(false);
-    expect(lines.join("\n")).toMatch(/no GitHub App token.*not launching/);
   });
 });
 

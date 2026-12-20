@@ -79,7 +79,7 @@ function workerFor(agent: string, p: ReturnType<typeof pod>) {
       apiKey: "k",
       selfAgentId: "self",
       claim: async () => ({ kind: "claimed", epoch: 1 }),
-      githubToken: { get: async () => "ghs_app" },
+      githubPass: () => ({ get: async () => "ghs_app" }),
       say: () => {},
     }
   );

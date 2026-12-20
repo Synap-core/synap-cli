@@ -22,6 +22,13 @@ export const DEFAULT_CLAUDE_RUN_TIMEOUT_MS = 180 * 60_000;
 export const REWAKE_MS = 15 * 60_000;
 
 /**
+ * A code session whose GitHub pass failed for a passing reason (a rate limit, a 5xx, the network) is not
+ * claimed again before this long, doubled at each failure in a row, at most {@link REWAKE_MS}: every claim
+ * is a fresh epoch, so the pod's passes-per-run limit alone would never slow the retries.
+ */
+export const PASS_RETRY_MS = 60_000;
+
+/**
  * A handed session whose run on this computer ended this long ago, with
  * nothing new in its room since, is said once to have ended here (its room
  * hears what to do), and the waker stops re-waking its agent for it.

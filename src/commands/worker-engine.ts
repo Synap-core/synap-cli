@@ -34,6 +34,8 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { readAgentTemplateWake, type AgentTemplateWake, type AgentWakeSpec } from "../lib/agent-template.js";
+import { fetchAgentTemplate, type AgentAddContext } from "../lib/host/agent-add.js";
+import { parseMcpSpec, type AgentMcpSpec } from "../lib/template-mcp.js";
 import type { McpCallClient } from "../lib/mcp-call.js";
 import { writeFileAtomic } from "../lib/atomic-file.js";
 import { findOnPath } from "./worker-github-broker.js";
@@ -275,6 +277,40 @@ export async function resolveWorkerEngine(
     : readTemplate(ref.slug);
   const e = engineFor(agent, ref.slug, tpl, searchPath);
   return { ...e, version: ref.version, source: fromPod ? "pod" : "catalog", official: ref.official };
+}
+
+/**
+ * Where the template's program reads its MCP server (`spec.mcp`): read from the
+ * pod (`GET /api/hub/agent-templates/:slug`, the computer's key), the source,
+ * never this synap's bundled catalog. The bundled copy answers only when the
+ * pod cannot (`note` then says so: never a silent fallback). A pod that
+ * answers "no such template" serves none: `mcp: null`, as before.
+ *
+ * The file is written with the run's key, so the pod's answer may name only a
+ * file in the folder of the program this computer pinned (`~/.<program>/`):
+ * where the key goes follows the command the person approved, never a template
+ * edit alone. Another path is refused and said.
+ */
+export async function readRunMcp(
+  slug: string,
+  program: string,
+  pod: Pick<AgentAddContext, "podUrl" | "computerKey" | "fetchImpl">,
+  readBundled: (slug: string) => AgentTemplateWake | null = (s) => readAgentTemplateWake(s)
+): Promise<{ mcp: AgentMcpSpec | null; note?: string }> {
+  try {
+    const mcp = parseMcpSpec(slug, (await fetchAgentTemplate(pod, slug)).mcp);
+    if (mcp && !mcp.config.startsWith(`~/.${program}/`)) {
+      return { mcp: null, note: `the pod's template for ${slug} names "${mcp.config}", outside ~/.${program}/ (the program this computer runs): not written` };
+    }
+    return { mcp };
+  } catch (err) {
+    if ((err as { status?: number }).status === 404) return { mcp: null };
+    const bundled = readBundled(slug)?.mcp ?? null;
+    return {
+      mcp: bundled,
+      note: `the pod could not serve ${slug}'s MCP config (${(err as Error).message}); using the copy bundled with this synap`,
+    };
+  }
 }
 
 // ─── the pin: what this computer agreed to run ────────────────────────────────

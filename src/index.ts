@@ -1406,10 +1406,7 @@ const worker = program
     "--accounts <file>",
     "Claude accounts to rotate across ({version:1, reserve, accounts:[{id,label,token,design?}]}, mode 600); default ~/.config/synap-worker/accounts.json when it exists, else the environment's login"
   )
-  .option(
-    "--github-app <file>",
-    "GitHub App env file ({GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY_FILE, GITHUB_APP_INSTALLATION_ID?}, mode 600): runs' gh and git push act as that App; default ~/.config/synap-agent-app.env when it exists; without it a code run is refused, since a run never uses the person's own GitHub login"
-  )
+  .addOption(new Option("--github-app <file>", "deprecated, ignored: each code run's GitHub pass comes from the pod").hideHelp())
   .option("--allowed-tools <list>", "Comma-separated Claude tools allowed without asking (the pod MCP server is always added)")
   .option("--skip-permissions", "Launch with --dangerously-skip-permissions instead of an allow-list")
   .option("--dry-run", "Claim and log what would launch, without launching Claude")
@@ -1780,9 +1777,9 @@ session
 session
   .command("post <toSessionId> <text...>")
   .description(
-    "Message ANOTHER of your sessions' agent: blocked_on_you / handoff may wake it, done / fyi never do. Replying to a message that woke you? Pass its id as --cause. Exit 0 delivered · 1 pod does not deliver agent messages · 2 failure"
+    "Message ANOTHER of your sessions' agent: blocked_on_you / handoff may wake it, done / fyi never do. Replying to a message that woke you? Pass its id as --cause: a reply wakes the session that asked. Exit 0 delivered · 1 pod does not deliver agent messages · 2 failure"
   )
-  .option("--intent <intent>", "blocked_on_you | handoff | done | fyi", "fyi")
+  .option("--intent <intent>", "blocked_on_you | handoff | done | fyi | reply (default: none with --cause, the pod makes it a reply; else fyi)")
   .option("--cause <messageId>", "The message that woke you (the id `synap session wait` printed), when this replies to it")
   .option("--from <sessionId>", "Your session, when this terminal is not bound to it")
   .option("--ref <kind:id[:label]>", "The state behind the message: session:<id>, blocked_by:<id>, proposal:<id>, slot:<sessionId>:<label> (repeatable)", collect, [])
@@ -2593,6 +2590,21 @@ automation
   .action(async (opts) => {
     const { automationCreate } = await import("./commands/automation.js");
     await automationCreate(opts);
+  });
+
+automation
+  .command("update <id>")
+  .description("Edit an automation: its steps, trigger, name, description or status (an agent key's edit is proposed)")
+  .option("--from <file>", "YAML/JSON with what changes (create --from's shape; flowDefinition replaces the steps whole)")
+  .option("--name <name>", "New name")
+  .option("--description <text>", "New description")
+  .option("--status <status>", "draft | paused | active (active asks to turn it on)")
+  .option("--reason <text>", "Why: shown to the person who reviews the change")
+  .option("--workspace <id>", "The automation's workspace")
+  .option("--json", "Output raw JSON")
+  .action(async (id: string, opts) => {
+    const { automationUpdate } = await import("./commands/automation.js");
+    await automationUpdate(id, opts);
   });
 
 automation

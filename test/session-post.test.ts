@@ -117,6 +117,18 @@ describe("sessionPostCommand", () => {
     await exitCodeOf(() => sessionPostCommand(TARGET, ["fyi"], { ...OPTS }));
     expect(posted?.intent).toBe("fyi");
   });
+
+  it("with --cause and no --intent it sends no intent: the pod makes it a reply, an older pod does not refuse it", async () => {
+    stubPod({
+      success: true,
+      messageId: "m-4",
+      sessionPost: { intent: "reply", from: { sessionId: "s-a" }, to: { sessionId: TARGET }, hop: 1, wake: true },
+    });
+    await exitCodeOf(() => sessionPostCommand(TARGET, ["main"], { ...OPTS, cause: CAUSE }));
+    expect(posted).toBeDefined();
+    expect(posted && "intent" in posted).toBe(false);
+    expect(posted?.cause).toBe(CAUSE);
+  });
 });
 
 describe("parseRef", () => {

@@ -146,7 +146,7 @@ describe("a run cut off by a usage limit resumes on the next account", () => {
     const said: string[] = [];
     const w = createWorker(
       { agent: "night", claudeBin: fakeClaude, cwd: tmp, accounts, maxParallel: "2" },
-      { mcp: stubPod({ [S1]: { goal: "fix the bug", outcomes: plain } }), podUrl: "https://pod.example", apiKey: "synap_hub_k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), githubToken: TEST_APP, fetchImpl: probe.fetchImpl, say: (l) => said.push(l) }
+      { mcp: stubPod({ [S1]: { goal: "fix the bug", outcomes: plain } }), podUrl: "https://pod.example", apiKey: "synap_hub_k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), githubPass: () => TEST_APP, fetchImpl: probe.fetchImpl, say: (l) => said.push(l) }
     );
 
     await w.tick();
@@ -186,7 +186,7 @@ describe("a run cut off by a usage limit resumes on the next account", () => {
     vi.stubEnv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-INHERITED");
     const w = createWorker(
       { agent: "night2", claudeBin: fakeClaude, cwd: tmp, accounts: writeAccounts() },
-      { mcp: stubPod({ [S1]: { goal: "g", outcomes: plain } }), podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), githubToken: TEST_APP, fetchImpl: probeFetch({}).fetchImpl, say: () => {} }
+      { mcp: stubPod({ [S1]: { goal: "g", outcomes: plain } }), podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), githubPass: () => TEST_APP, fetchImpl: probeFetch({}).fetchImpl, say: () => {} }
     );
     await w.tick();
     await w.waitForChildren();
@@ -199,7 +199,7 @@ describe("a run cut off by a usage limit resumes on the next account", () => {
     const probe = probeFetch({});
     const w = createWorker(
       { agent: "night3", claudeBin: fakeClaude, cwd: tmp },
-      { mcp: stubPod({ [S1]: { goal: "g", outcomes: plain } }), podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), githubToken: TEST_APP, fetchImpl: probe.fetchImpl, say: () => {} }
+      { mcp: stubPod({ [S1]: { goal: "g", outcomes: plain } }), podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), githubPass: () => TEST_APP, fetchImpl: probe.fetchImpl, say: () => {} }
     );
     await w.tick();
     await w.waitForChildren();
@@ -214,7 +214,7 @@ describe("a run cut off by a usage limit resumes on the next account", () => {
     const said: string[] = [];
     const w = createWorker(
       { agent: "night4", claudeBin: fakeClaude, cwd: tmp, accounts: writeAccounts() },
-      { mcp: stubPod({ [S1]: { goal: "g", outcomes: plain } }), podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), githubToken: TEST_APP, fetchImpl: probe.fetchImpl, say: (l) => said.push(l) }
+      { mcp: stubPod({ [S1]: { goal: "g", outcomes: plain } }), podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), githubPass: () => TEST_APP, fetchImpl: probe.fetchImpl, say: (l) => said.push(l) }
     );
     await w.tick();
     await w.tick();
@@ -247,7 +247,7 @@ describe("a design run launches with --bg on the design account and is watched t
     const { exec, calls } = fakeExec(phase);
     const w = createWorker(
       { agent: "night5", claudeBin: "claude", cwd: tmp, accounts: writeAccounts() },
-      { mcp: stubPod({ [D1]: { goal: "design the page", outcomes: designOutcomes } }), podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), githubToken: TEST_APP, fetchImpl: probe.fetchImpl, exec, say: () => {} }
+      { mcp: stubPod({ [D1]: { goal: "design the page", outcomes: designOutcomes } }), podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), githubPass: () => TEST_APP, fetchImpl: probe.fetchImpl, exec, say: () => {} }
     );
     await w.tick();
     const launch = calls.find((c) => c.args[0] === "--bg");
@@ -281,7 +281,7 @@ describe("a design run launches with --bg on the design account and is watched t
     const said: string[] = [];
     const w = createWorker(
       { agent: "night6", claudeBin: "claude", cwd: tmp, accounts: writeAccounts() },
-      { mcp: stubPod({ [D1]: { goal: "design", outcomes: designOutcomes } }), podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), githubToken: TEST_APP, fetchImpl: probe.fetchImpl, exec, say: (l) => said.push(l) }
+      { mcp: stubPod({ [D1]: { goal: "design", outcomes: designOutcomes } }), podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), githubPass: () => TEST_APP, fetchImpl: probe.fetchImpl, exec, say: (l) => said.push(l) }
     );
     await w.tick();
     await w.tick();
@@ -304,7 +304,7 @@ describe("a design run launches with --bg on the design account and is watched t
     const { exec, calls } = fakeExec(phase);
     const w = createWorker(
       { agent: "night7", claudeBin: "claude", cwd: tmp, accounts: writeAccounts() },
-      { mcp: stubPod({ [D1]: { goal: "design", outcomes: designOutcomes } }), podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), githubToken: TEST_APP, fetchImpl, exec, say: () => {} }
+      { mcp: stubPod({ [D1]: { goal: "design", outcomes: designOutcomes } }), podUrl: "https://pod.example", apiKey: "k", selfAgentId: "self", claim: async () => ({ kind: "unsupported" as const }), githubPass: () => TEST_APP, fetchImpl, exec, say: () => {} }
     );
     await w.tick();
     await w.watch();

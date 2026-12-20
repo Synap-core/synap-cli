@@ -696,16 +696,16 @@ describe("a code run's own tree folder in the prompt", () => {
 
 describe("workerEnv with a GitHub token", () => {
   const g = { token: "ghs_app", sock: "/s", binDir: "/bin-synap", gitHelper: "/bin-synap/h", ghConfigDir: "/c" };
-  it("puts the App token in GH_TOKEN and the helpers first on PATH, over an inherited GH_TOKEN", () => {
+  it("puts the run's pass token in GH_TOKEN and the helpers first on PATH, over an inherited GH_TOKEN", () => {
     const env = workerEnv({ GH_TOKEN: "founder", PATH: "/usr/bin" }, undefined, undefined, g);
     expect(env.GH_TOKEN).toBe("ghs_app");
     expect(env.GITHUB_TOKEN).toBe("ghs_app");
     expect(env.PATH).toBe("/bin-synap:/usr/bin");
   });
-  it("without the App, an inherited GH_TOKEN is NOT passed on", () => {
+  it("without a pass, an inherited GH_TOKEN is NOT passed on", () => {
     expect(workerEnv({ GH_TOKEN: "founder" }).GH_TOKEN).toBeUndefined();
   });
-  it("a run without the App reaches none of the person's GitHub logins: empty gh config, no credential helper, no ssh key", () => {
+  it("a run without a pass reaches none of the person's GitHub logins: empty gh config, no credential helper, no ssh key", () => {
     const env = workerEnv(
       { PATH: "/usr/bin", HOME: "/h", GH_TOKEN: "founder", GITHUB_TOKEN: "founder", GH_ENTERPRISE_TOKEN: "founder", SSH_AUTH_SOCK: "/ssh" },
       undefined,
@@ -722,7 +722,7 @@ describe("workerEnv with a GitHub token", () => {
     expect(env.GH_TOKEN).toBe(NO_AGENT_GITHUB_TOKEN);
     for (const k of ["GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "SSH_AUTH_SOCK"]) expect(env[k], k).toBeUndefined();
   });
-  it("with the App, the run's own gh config and the ssh floor hold too", () => {
+  it("with a pass, the run's own gh config and the ssh floor hold too", () => {
     const env = workerEnv({ PATH: "/usr/bin" }, undefined, undefined, { ...g, ghConfigDir: "/run-gh" }, "/run-gh");
     expect(env.GH_CONFIG_DIR).toBe("/run-gh");
     expect(env.GIT_SSH_COMMAND).toContain("IdentityFile=/dev/null");
@@ -912,14 +912,25 @@ describe("the work-folder protocol in the prompt", () => {
     expect(ends).toContain("and end blocked. The person's answer starts this session again on this computer.");
     expect(ends).not.toContain("synap_wait_for_answer");
     expect(ends).not.toContain(`up to ${ASK_WAIT_MINUTES} minutes`);
-    // A code run: only the person's question ends it; the orchestrating AI's reply is a plain room post, which
-    // restarts nothing, so a kind "update" question is still waited for in the run.
+    // A code run (finding 1c64219e): a question for the orchestrating AI goes to the session that handed the
+    // work, as a coordination post that wakes it; its reply wakes this session. Both questions end the run.
     const code = buildWorkerPrompt({ sessionId: sid, goal: "g", agentName: "cc", cwd: "/w", mcpServer: "m", askEndsRun: true });
-    expect(code).toContain('A kind "question": do not wait in this run; record what you have (step 5) and end with WORKER-RESULT: blocked — <the question>');
-    expect(code).toContain('A kind "update": wait for the reply: read synap_get_thread_context about every 60 seconds (Bash "sleep 60" between reads)');
-    // An older pod: the run waits for the answer itself, as before.
+    expect(code).toContain(`synap_post_message {toSessionId: <parentSessionId>, fromSessionId: "${sid}", intent: "blocked_on_you", content: "QUESTION: <the question>"}`);
+    expect(code).toContain('a decision only the person can make: post in the room starting with "QUESTION:", kind "question"');
+    // A rate-limited question woke nobody: the run asks in the room instead of ending blocked unheard.
+    expect(code).toContain("If that call's reply says wake: false (the lead was not woken), ask in the room instead, as below.");
+    expect(code).toContain("Then, for either question, do not wait in this run: record what you have (step 5) and end with WORKER-RESULT: blocked — <the question>");
+    expect(code).not.toContain("synap_wait_for_answer");
+    // No reply wait inside the run, ever: no sleep loop, no polling of the room.
+    for (const p of [code, buildWorkerPrompt({ sessionId: sid, goal: "g", agentName: "cc", cwd: "/w", mcpServer: "m" })]) {
+      expect(p).not.toContain("sleep 60");
+      expect(p).not.toMatch(/synap_get_thread_context about every/);
+      expect(p).not.toContain('kind "update" when the orchestrating AI can answer it');
+    }
+    // Nothing restarts the run on the answer (an older pod, a one-shot run): it waits through the one wait door.
     const before = buildWorkerPrompt({ sessionId: sid, goal: "g", agentName: "cc", cwd: "/w", mcpServer: "m" });
-    expect(before).toContain('Then wait for the reply: read synap_get_thread_context about every 60 seconds');
+    expect(before).toContain('synap_wait_for_answer {sessionId, events: ["answer", "owner_message", "session_message"], timeoutSeconds: 90}');
+    expect(before).toContain(`up to ${ASK_WAIT_MINUTES} minutes`);
     expect(before).not.toContain("do not wait in this run");
   });
 
