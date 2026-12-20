@@ -352,8 +352,8 @@ export function replyLine(e: Extract<SessionFeedEvent, { kind: "session_message"
   const to = e.from.sessionId;
   if (!to) return null;
   return (
-    `synap session post ${to} --cause ${e.id} --intent <done|fyi|blocked_on_you|handoff> "<your reply>"` +
-    `   (MCP: synap_post_message toSessionId=${to} cause=${e.id} intent=…)`
+    `synap session post ${to} --cause ${e.id} "<your reply>"` +
+    `   (MCP: synap_post_message toSessionId=${to} cause=${e.id}; intent reply, the default with cause, wakes the session that asked)`
   );
 }
 
