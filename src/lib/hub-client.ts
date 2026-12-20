@@ -1258,6 +1258,7 @@ export const HUB_WRITE_PENDING_CODE = "WRITE_PENDING";
 export const HUB_WRITE_LOST_CODE = "WRITE_LOST";
 
 async function bodyCode(res: Response): Promise<{ code?: unknown; outcome?: unknown; operationId?: unknown } | null> {
+  // empty-ok: a body that is not JSON is not a guarded-write answer; the caller returns the response untouched and its own reader surfaces the real error
   return (await res.clone().json().catch(() => null)) as {
     code?: unknown;
     outcome?: unknown;
@@ -1318,7 +1319,7 @@ async function followPendingWrite(
       15_000
     );
     if (!opRes.ok) {
-      throw hubError("GET", opPath, opRes.status, await opRes.text().catch(() => ""), undefined, { podUrl });
+      throw hubError("GET", opPath, opRes.status, await opRes.text().catch((e: unknown) => `(operation reply unreadable: ${e instanceof Error ? e.message : String(e)})`), undefined, { podUrl });
     }
     const op = (await opRes.json()) as {
       status?: string;
