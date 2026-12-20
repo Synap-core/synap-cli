@@ -20,6 +20,7 @@ import path from "node:path";
 import { parse as parseYaml } from "yaml";
 import { resolveInstalledCatalogRoot } from "./catalog-templates.js";
 import { RESERVED_AGENT_TYPES } from "./pod.js";
+import { fetchAgentTemplateList } from "./host/agent-add.js";
 import { parseMcpSpec, type AgentMcpSpec } from "./template-mcp.js";
 
 interface AgentManifest {
@@ -28,13 +29,48 @@ interface AgentManifest {
   spec?: { harness?: unknown; aliases?: unknown };
 }
 
-/** Every agent template the installed catalog ships: slug + the types it names. */
+type TemplateTypes = Array<{ slug: string; types: string[] }>;
+
+/** What the pod said about its installed templates in THIS command (`primeAgentTemplatesFromPod`). */
+let podTemplates: TemplateTypes | null = null;
+
+/** Forget what the pod said (tests; a command that runs twice). */
+export function resetPodAgentTemplates(): void {
+  podTemplates = null;
+}
+
+/**
+ * Read the pod's installed templates once (the pod is the source; the type to
+ * slug mapping is read sync from many places), so `installedAgentTemplates`
+ * answers from it for the rest of the command. An answer wins, even an empty
+ * one. A pod that cannot answer leaves this synap's bundled catalog, and
+ * `note` says so; never silent.
+ */
+export async function primeAgentTemplatesFromPod(
+  pod: Parameters<typeof fetchAgentTemplateList>[0],
+): Promise<{ source: "pod" | "bundled"; note?: string }> {
+  try {
+    const list = await fetchAgentTemplateList(pod);
+    podTemplates = list.map((t) => ({ slug: t.slug, types: [t.harness, ...t.aliases] }));
+    return { source: "pod" };
+  } catch (err) {
+    podTemplates = null;
+    return {
+      source: "bundled",
+      note: `the pod could not list its agent templates (${(err as Error).message}); using the catalog bundled with this synap`,
+    };
+  }
+}
+
+/** Every agent template: the pod's when this command read it, else the installed catalog's: slug + the types it names. */
 export function installedAgentTemplates(
-  catalogRoot: string | null = resolveInstalledCatalogRoot(),
-): Array<{ slug: string; types: string[] }> {
+  catalogRoot?: string | null,
+): TemplateTypes {
+  if (catalogRoot === undefined && podTemplates) return podTemplates;
+  catalogRoot = catalogRoot === undefined ? resolveInstalledCatalogRoot() : catalogRoot;
   const dir = catalogRoot ? path.join(catalogRoot, "agents") : null;
   if (!dir || !fs.existsSync(dir)) return [];
-  const out: Array<{ slug: string; types: string[] }> = [];
+  const out: TemplateTypes = [];
   for (const file of fs.readdirSync(dir).sort()) {
     if (!/\.agent\.ya?ml$/.test(file)) continue;
     let doc: AgentManifest;

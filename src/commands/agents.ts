@@ -34,7 +34,7 @@ import {
   resolveAgentPod,
 } from "../lib/agent-door.js";
 import { provisionAgentKey } from "../lib/targets.js";
-import { catalogTypeForSlug } from "../lib/agent-template.js";
+import { catalogTypeForSlug, primeAgentTemplatesFromPod } from "../lib/agent-template.js";
 import { isPresenceRefusal, needsYouInPodAdmin } from "../lib/presence-refusal.js";
 import { connectionLines, type PodConnection } from "../lib/agent-connections.js";
 import { thisComputerInstanceIds } from "../lib/machine-instance.js";
@@ -445,6 +445,9 @@ export async function agentsAdd(kind: string | undefined, opts: AgentsAddOpts = 
   }
   const pod = { ...picked, apiKey: enrol.computerKey };
   const scope = { workspaceId: opts.workspace, projectId: opts.project };
+  // The pod's installed templates name the agent types; this synap's bundled catalog answers only when the pod cannot (said).
+  const templates = await primeAgentTemplatesFromPod({ podUrl: pod.podUrl, computerKey: enrol.computerKey, fetchImpl: fetch });
+  if (templates.note) log.warn(templates.note);
 
   let ok: boolean;
   if (plan.mode === "known") {

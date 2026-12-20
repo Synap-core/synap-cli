@@ -349,7 +349,7 @@ describe("which engine, and why not", () => {
   });
 
   describe("readRunMcp: the pod serves the template's MCP config", () => {
-    const BUNDLED_MCP = { config: "~/.old/config.toml", format: "toml", key: "mcp_servers", entry: "url-env-headers" } as const;
+    const BUNDLED_MCP = { config: "~/.codex/old-config.toml", format: "toml", key: "mcp_servers", entry: "url-env-headers" } as const;
     const POD_MCP = { config: "~/.codex/config.toml", format: "toml", key: "mcp_servers", entry: "url-env-headers" };
     const bundled = (): AgentTemplateWake => ({ slug: "codex", harness: "codex", wake: null, mcp: { ...BUNDLED_MCP } });
     const answer = (status: number, body: unknown) =>

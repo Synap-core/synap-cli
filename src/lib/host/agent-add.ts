@@ -124,6 +124,36 @@ export async function fetchAgentTemplate(
 }
 
 /**
+ * The installed templates, lean, read with the same key (`GET /api/hub/agent-templates`):
+ * slug, harness and aliases are what names the agent types. THROWS when it cannot be read
+ * (an older pod without the route throws status 404).
+ */
+export async function fetchAgentTemplateList(
+  c: Pick<AgentAddContext, "podUrl" | "computerKey" | "fetchImpl">
+): Promise<Array<{ slug: string; harness: string; aliases: string[] }>> {
+  const res = await c.fetchImpl(`${podBase(c.podUrl)}/api/hub/agent-templates`, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${c.computerKey}` },
+    signal: AbortSignal.timeout(30_000),
+  });
+  // empty-ok: only the refusal's words; the status is thrown either way.
+  const text = await res.text().catch(() => "");
+  if (!res.ok) throw Object.assign(new Error(`the pod answered HTTP ${res.status}${refusalWords(text)}`), { status: res.status });
+  let body: { templates?: unknown };
+  try {
+    body = JSON.parse(text) as typeof body;
+  } catch {
+    throw new Error("the pod's answer is not JSON");
+  }
+  if (!Array.isArray(body.templates)) throw new Error("the pod's answer carries no templates");
+  return body.templates.flatMap((t: { slug?: unknown; harness?: unknown; aliases?: unknown }) =>
+    typeof t?.slug === "string" && typeof t.harness === "string"
+      ? [{ slug: t.slug, harness: t.harness, aliases: Array.isArray(t.aliases) ? t.aliases.filter((a): a is string => typeof a === "string") : [] }]
+      : []
+  );
+}
+
+/**
  * `POST /host-jobs/:id/agent-key {leaseId}`: the agent's key, once. A 404, or
  * a 409 `LEASE_LOST`, is the lease gone ({@link HostLeaseLostError}); any
  * other refusal THROWS with the pod's own words. No error ever carries the
