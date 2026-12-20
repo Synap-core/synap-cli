@@ -285,14 +285,24 @@ export async function resolveWorkerEngine(
  * never this synap's bundled catalog. The bundled copy answers only when the
  * pod cannot (`note` then says so: never a silent fallback). A pod that
  * answers "no such template" serves none: `mcp: null`, as before.
+ *
+ * The file is written with the run's key, so the pod's answer may name only a
+ * file in the folder of the program this computer pinned (`~/.<program>/`):
+ * where the key goes follows the command the person approved, never a template
+ * edit alone. Another path is refused and said.
  */
 export async function readRunMcp(
   slug: string,
+  program: string,
   pod: Pick<AgentAddContext, "podUrl" | "computerKey" | "fetchImpl">,
   readBundled: (slug: string) => AgentTemplateWake | null = (s) => readAgentTemplateWake(s)
 ): Promise<{ mcp: AgentMcpSpec | null; note?: string }> {
   try {
-    return { mcp: parseMcpSpec(slug, (await fetchAgentTemplate(pod, slug)).mcp) };
+    const mcp = parseMcpSpec(slug, (await fetchAgentTemplate(pod, slug)).mcp);
+    if (mcp && !mcp.config.startsWith(`~/.${program}/`)) {
+      return { mcp: null, note: `the pod's template for ${slug} names "${mcp.config}", outside ~/.${program}/ (the program this computer runs): not written` };
+    }
+    return { mcp };
   } catch (err) {
     if ((err as { status?: number }).status === 404) return { mcp: null };
     const bundled = readBundled(slug)?.mcp ?? null;

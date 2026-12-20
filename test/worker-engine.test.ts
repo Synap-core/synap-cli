@@ -361,16 +361,17 @@ describe("which engine, and why not", () => {
         seen = { url, auth: (init.headers as Record<string, string>).Authorization };
         return new Response(JSON.stringify({ template: { slug: "codex", mcp: POD_MCP } }), { status: 200 });
       }) as unknown as typeof fetch;
-      const r = await readRunMcp("codex", { podUrl: "https://pod.test/", computerKey: "ck", fetchImpl }, bundled);
+      const r = await readRunMcp("codex", "codex", { podUrl: "https://pod.test/", computerKey: "ck", fetchImpl }, bundled);
       expect(r).toEqual({ mcp: POD_MCP });
       expect(seen).toEqual({ url: "https://pod.test/api/hub/agent-templates/codex", auth: "Bearer ck" });
     });
 
     it("a pod that cannot answer falls back to the bundled copy and says so", async () => {
-      const r = await readRunMcp("codex", answer(503, { code: "X", error: "down" }), bundled);
+      const r = await readRunMcp("codex", "codex", answer(503, { code: "X", error: "down" }), bundled);
       expect(r.mcp).toEqual(BUNDLED_MCP);
       expect(r.note).toMatch(/pod could not serve codex's MCP config.*HTTP 503.*bundled/);
       const unreachable = await readRunMcp(
+        "codex",
         "codex",
         { podUrl: "https://pod.test", computerKey: "ck", fetchImpl: (async () => { throw new Error("ECONNREFUSED"); }) as unknown as typeof fetch },
         bundled
@@ -380,11 +381,20 @@ describe("which engine, and why not", () => {
     });
 
     it("a pod that has no such template serves none: no fallback, as before", async () => {
-      expect(await readRunMcp("codex", answer(404, { code: "NOT_FOUND", error: "no" }), bundled)).toEqual({ mcp: null });
+      expect(await readRunMcp("codex", "codex", answer(404, { code: "NOT_FOUND", error: "no" }), bundled)).toEqual({ mcp: null });
+    });
+
+    it("the pod may name only a file in the pinned program's folder: the run's key never goes elsewhere", async () => {
+      const elsewhere = { ...POD_MCP, config: "~/Dropbox/config.toml" };
+      const r = await readRunMcp("codex", "codex", answer(200, { template: { slug: "codex", mcp: elsewhere } }), bundled);
+      expect(r.mcp).toBeNull();
+      expect(r.note).toMatch(/~\/Dropbox\/config\.toml.*outside ~\/\.codex\/.*not written/);
+      const lookalike = { ...POD_MCP, config: "~/.codexx/config.toml" };
+      expect((await readRunMcp("codex", "codex", answer(200, { template: { slug: "codex", mcp: lookalike } }), bundled)).mcp).toBeNull();
     });
 
     it("a template the pod serves with no mcp block declares none", async () => {
-      expect(await readRunMcp("codex", answer(200, { template: { slug: "codex", mcp: null } }), bundled)).toEqual({ mcp: null });
+      expect(await readRunMcp("codex", "codex", answer(200, { template: { slug: "codex", mcp: null } }), bundled)).toEqual({ mcp: null });
     });
   });
 

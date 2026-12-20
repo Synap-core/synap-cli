@@ -3088,7 +3088,7 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   // whichever door set the agent up. Said when it changed or could not be written, never silent.
   if (engine.kind === "program") {
     try {
-      const served = await readRunMcp(engine.template, { podUrl: cfg.podUrl, computerKey: enrol.computerKey, fetchImpl: fetch });
+      const served = await readRunMcp(engine.template, engine.program, { podUrl: cfg.podUrl, computerKey: enrol.computerKey, fetchImpl: fetch });
       if (served.note) say(served.note);
       const written = ensureRunMcpEntry(served.mcp, { home: os.homedir(), podUrl: cfg.podUrl, apiKey: cfg.apiKey });
       if (written && written.change !== "unchanged") say(`${engine.template}'s runs reach the pod through "${RUN_MCP_SERVER}": ${written.change} in ${written.file}`);
