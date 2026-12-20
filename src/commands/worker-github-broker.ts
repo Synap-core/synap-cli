@@ -101,6 +101,9 @@ export function startTokenBroker(): TokenBroker {
   };
 }
 
+/** The only host a run's GitHub pass is for: the git credential helper answers nothing for another. */
+export const GITHUB_PASS_HOST = "github.com";
+
 const sh = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 
 export { findOnPath } from "../lib/find-on-path.js";
@@ -134,9 +137,17 @@ c.on("end", () => {
   put(
     "git-credential-synap",
     `#!/bin/sh
-# git credential helper: only "get" answers; the token is asked for now, never stored.
+# git credential helper: only "get" answers, and only for https on the pass's own host (git sends
+# protocol= and host= on stdin); any other remote gets nothing and no token. Never stored.
 [ "$1" = get ] || exit 0
-cat >/dev/null
+proto=; host=
+while IFS= read -r line; do
+  case "$line" in
+    protocol=*) proto=\${line#protocol=} ;;
+    host=*) host=\${line#host=} ;;
+  esac
+done
+[ "$proto" = https ] && [ "$host" = ${sh(GITHUB_PASS_HOST)} ] || exit 0
 t=$(${sh(tokenBin)}) || exit 1
 printf 'username=x-access-token\\npassword=%s\\n' "$t"
 `
