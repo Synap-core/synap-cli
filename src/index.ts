@@ -2593,6 +2593,21 @@ automation
   });
 
 automation
+  .command("update <id>")
+  .description("Edit an automation: its steps, trigger, name, description or status (an agent key's edit is proposed)")
+  .option("--from <file>", "YAML/JSON with what changes (create --from's shape; flowDefinition replaces the steps whole)")
+  .option("--name <name>", "New name")
+  .option("--description <text>", "New description")
+  .option("--status <status>", "draft | paused | active (active asks to turn it on)")
+  .option("--reason <text>", "Why: shown to the person who reviews the change")
+  .option("--workspace <id>", "The automation's workspace")
+  .option("--json", "Output raw JSON")
+  .action(async (id: string, opts) => {
+    const { automationUpdate } = await import("./commands/automation.js");
+    await automationUpdate(id, opts);
+  });
+
+automation
   .command("enable <id>")
   .description("Activate an automation")
   .option("--workspace <id>")

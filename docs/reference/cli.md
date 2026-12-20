@@ -4,7 +4,7 @@
 
 Synap CLI — connect AI agents to your data pod
 
-266 commands. Hidden commands and hidden options are omitted here (5 hidden commands); `cli.json` lists them with `"hidden": true`.
+267 commands. Hidden commands and hidden options are omitted here (5 hidden commands); `cli.json` lists them with `"hidden": true`.
 
 Every command also accepts `-h, --help`.
 
@@ -191,6 +191,7 @@ Every command also accepts `-h, --help`.
   - [`synap automation list`](#synap-automation-list) — List automations on the pod
   - [`synap automation describe`](#synap-automation-describe) — Show full details of an automation
   - [`synap automation create`](#synap-automation-create) — Create an automation (quick flags or --from file.yaml)
+  - [`synap automation update`](#synap-automation-update) — Edit an automation: its steps, trigger, name, description or status (an agent key's edit is proposed)
   - [`synap automation enable`](#synap-automation-enable) — Activate an automation
   - [`synap automation disable`](#synap-automation-disable) — Pause an automation
   - [`synap automation delete`](#synap-automation-delete) — Delete an automation
@@ -3172,7 +3173,7 @@ synap automation [options] [command]
 
 Create, manage, and inspect pod automations
 
-Subcommands: [`list`](#synap-automation-list), [`describe`](#synap-automation-describe), [`create`](#synap-automation-create), [`enable`](#synap-automation-enable), [`disable`](#synap-automation-disable), [`delete`](#synap-automation-delete), [`schema`](#synap-automation-schema)
+Subcommands: [`list`](#synap-automation-list), [`describe`](#synap-automation-describe), [`create`](#synap-automation-create), [`update`](#synap-automation-update), [`enable`](#synap-automation-enable), [`disable`](#synap-automation-disable), [`delete`](#synap-automation-delete), [`schema`](#synap-automation-schema)
 
 ## `synap automation list`
 
@@ -3225,6 +3226,28 @@ Create an automation (quick flags or --from file.yaml)
 | `--description <text>` | Description |  |
 | `--workspace <id>` | Workspace ID |  |
 | `--from <file>` | Create from YAML/JSON file instead of flags |  |
+
+## `synap automation update`
+
+```
+synap automation update [options] <id>
+```
+
+Edit an automation: its steps, trigger, name, description or status (an agent key's edit is proposed)
+
+| Argument | Required | Description |
+|---|---|---|
+| `id` | yes |  |
+
+| Option | Description | Default |
+|---|---|---|
+| `--from <file>` | YAML/JSON with what changes (create --from's shape; flowDefinition replaces the steps whole) |  |
+| `--name <name>` | New name |  |
+| `--description <text>` | New description |  |
+| `--status <status>` | draft \| paused \| active (active asks to turn it on) |  |
+| `--reason <text>` | Why: shown to the person who reviews the change |  |
+| `--workspace <id>` | The automation's workspace |  |
+| `--json` | Output raw JSON |  |
 
 ## `synap automation enable`
 
