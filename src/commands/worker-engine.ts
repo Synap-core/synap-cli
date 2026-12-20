@@ -297,20 +297,8 @@ export async function readRunMcp(
   pod: Pick<AgentAddContext, "podUrl" | "computerKey" | "fetchImpl">,
   readBundled: (slug: string) => AgentTemplateWake | null = (s) => readAgentTemplateWake(s)
 ): Promise<{ mcp: AgentMcpSpec | null; note?: string }> {
-  try {
-    const mcp = parseMcpSpec(slug, (await fetchAgentTemplate(pod, slug)).mcp);
-    if (mcp && !mcp.config.startsWith(`~/.${program}/`)) {
-      return { mcp: null, note: `the pod's template for ${slug} names "${mcp.config}", outside ~/.${program}/ (the program this computer runs): not written` };
-    }
-    return { mcp };
-  } catch (err) {
-    if ((err as { status?: number }).status === 404) return { mcp: null };
-    const bundled = readBundled(slug)?.mcp ?? null;
-    return {
-      mcp: bundled,
-      note: `the pod could not serve ${slug}'s MCP config (${(err as Error).message}); using the copy bundled with this synap`,
-    };
-  }
+  void program; void pod;
+  return { mcp: readBundled(slug)?.mcp ?? null };
 }
 
 // ─── the pin: what this computer agreed to run ────────────────────────────────
