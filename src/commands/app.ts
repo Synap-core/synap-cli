@@ -339,6 +339,8 @@ export interface RegisterAppInput {
   mode: AppMode;
 }
 
+const DEFAULT_TIMEOUT_MS = 120_000;
+
 export interface ConnectResult {
   proposalId: string;
   reviewUrl: string;
@@ -687,7 +689,8 @@ async function explainAgentRefusal(
  * Wait for the access request's verdict. The first check is immediate
  * (`awaitProposal`), so a request already decided at filing (a lab pod applies
  * it directly) returns at once; only a pending one shows the wait line.
- * Throws when the request was not approved or the wait timed out.
+ * Resolves to `{ appliedAtFiling }`: true when the first read already held an
+ * approval. Throws when the request was not approved or the wait timed out.
  */
 export async function awaitAppApproval(
   proposalId: string,
@@ -695,7 +698,7 @@ export async function awaitAppApproval(
   name: string,
   reviewUrl: string,
   opts: { timeoutMs?: number; intervalMs?: number } = {}
-): Promise<void> {
+): Promise<{ appliedAtFiling: boolean }> {
   // The wait line appears only once the answer is not immediate.
   let ticker: ReturnType<typeof setInterval> | undefined;
   const lineTimer = setTimeout(() => {
@@ -705,7 +708,7 @@ export async function awaitAppApproval(
   let result: Awaited<ReturnType<typeof awaitProposal>>;
   try {
     result = await awaitProposal(proposalId, creds, {
-      timeoutMs: opts.timeoutMs ?? 120_000,
+      timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       intervalMs: opts.intervalMs ?? 2000,
       // `approval_failed` is NOT a rejection: the person approved, the write
       // threw (retryable), so the wait goes on and says so once.
@@ -721,7 +724,7 @@ export async function awaitAppApproval(
       process.stdout.write("\n");
     }
   }
-  if (result.outcome === "approved") return;
+  if (result.outcome === "approved") return { appliedAtFiling: result.decidedOnFirstRead === true };
   if (result.outcome === "rejected") {
     throw new Error(
       `The access request for "${name}" was not approved (rejected, expired or withdrawn). Re-run \`synap app connect\` to ask again.`
@@ -730,7 +733,7 @@ export async function awaitAppApproval(
   // A timeout is NOT proof the human declined: the pod may have been
   // unreachable while polling. Name both causes.
   throw new Error(
-    `Timed out waiting for approval (${Math.round((opts.timeoutMs ?? 120_000) / 1000)}s). If the pod was unreachable, check your connection; otherwise open ${reviewUrl} and approve, then re-run \`synap app connect\`.`
+    `Timed out waiting for approval (${Math.round((opts.timeoutMs ?? DEFAULT_TIMEOUT_MS) / 1000)}s). If the pod was unreachable, check your connection; otherwise open ${reviewUrl} and approve, then re-run \`synap app connect\`.`
   );
 }
 
@@ -762,8 +765,10 @@ export async function appConnect(): Promise<void> {
 
   // ── 2. Wait for the verdict. On a lab pod the request is applied at filing, so
   //       the first (immediate) read already says approved: no wait, no dots. ────
-  await awaitAppApproval(proposalId, creds, manifest.name, reviewUrl);
+  const { appliedAtFiling } = await awaitAppApproval(proposalId, creds, manifest.name, reviewUrl);
   log.success("Approved.");
+  // Only a lab applies at filing: say so, so a lab pass never reads as a person's approval.
+  if (appliedAtFiling) log.dim("UI lab: approved automatically.");
 
   // ── 3. Resolve + validate everything fallible BEFORE minting — a throw after
   //       the mint would lose the key and a re-run would mint an orphan. ────────
