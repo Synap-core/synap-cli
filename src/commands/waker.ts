@@ -40,7 +40,6 @@ import { clientHeader, wakerRunnerHeader } from "../lib/conversation-headers.js"
 import { listAgents, savedAgentsById } from "../lib/agents-config.js";
 import { liveHolder, takeProcessFile } from "../lib/process-group.js";
 import { cliOutdatedOf, CliOutdatedError, OUTDATED_POLL_MS } from "../lib/cli-outdated.js";
-import { compareVersions } from "../lib/cli-version.js";
 import { parseInterval, REWAKE_MS } from "./worker-timeouts.js";
 import { TRUSTED_FOLDERS_ENV, WAKER_HOSTS_ENV, WOKEN_FOR_ENV } from "./waker-env.js";
 import { liveRunsHere, loadWakerWoken, refusedMarks, refusedSessionIds, saveWakerWoken, wakeMark } from "./worker-state.js";
@@ -375,8 +374,8 @@ export interface WakerDeps {
  */
 export function staleWakerLine(running: string, installed: string | null): string | null {
   if (!installed) return null;
-  const cmp = compareVersions(installed, running);
-  if (cmp === null || cmp <= 0) return null;
+  // negctl: plain string inequality instead of the version comparison
+  if (installed === running) return null;
   return `this waker runs ${running}; ${installed} is installed: run \`synap waker restart\``;
 }
 
