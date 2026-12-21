@@ -251,6 +251,7 @@ describe("a code run gets a tree folder of its own", () => {
       { session: codeSession, calls, claim: { kind: "claimed", epoch: 1 } }
     );
     await held.worker.tick();
+    await held.worker.waitForChildren();
     const end = calls.find((c) => c.headers["X-Synap-Runner-State"] === "ended")!;
     expect(end.headers["X-Synap-Run-Verdict"]).toBe("blocked");
     // Percent-encoded on the wire (`encodeRunReason`), `<CODE>: <message>` once decoded.
@@ -266,6 +267,7 @@ describe("a code run gets a tree folder of its own", () => {
       { session: codeSession, calls: cpCalls, claim: { kind: "claimed", epoch: 1 } }
     );
     await cp.worker.tick();
+    await cp.worker.waitForChildren();
     expect(decodeURIComponent(cpCalls.find((c) => c.headers["X-Synap-Runner-State"] === "ended")!.headers["X-Synap-Run-Reason"]!)).toMatch(/^GITHUB_MINT_DISABLED: /);
 
     const transientCalls: Array<{ tool: string; headers: Record<string, string> }> = [];
@@ -275,6 +277,7 @@ describe("a code run gets a tree folder of its own", () => {
       { session: codeSession, calls: transientCalls, claim: { kind: "claimed", epoch: 1 } }
     );
     await transient.worker.tick();
+    await transient.worker.waitForChildren();
     const tEnd = transientCalls.find((c) => c.headers["X-Synap-Runner-State"] === "ended")!;
     expect(tEnd.headers["X-Synap-Run-Verdict"]).toBeUndefined();
     expect(tEnd.headers["X-Synap-Run-Reason"]).toBeUndefined();
@@ -292,23 +295,28 @@ describe("a code run gets a tree folder of its own", () => {
     );
     const sid = SIDS.aaaaaaaa;
     await worker.tick();
+    await worker.waitForChildren();
     expect(worker.state.refused?.[sid]).toMatchObject({ why: "github", code: "GITHUB_PUSH_NOT_GRANTED", tries: 1 });
     t += REWAKE_MS + 1_000; // the first hold (15 min) lapsed: asked again, refused again
     await worker.tick();
+    await worker.waitForChildren();
     expect(asked).toHaveLength(2);
     expect(worker.state.refused?.[sid]?.tries).toBe(2);
     t += REWAKE_MS + 1_000; // 15 min into a 30 min hold: not asked
     await worker.tick();
+    await worker.waitForChildren();
     expect(asked).toHaveLength(2);
     expect([...refusedSessionIds("w1-test", new Set(["code", "work-folder"] as const), t)]).toEqual([sid]);
     t += REWAKE_MS; // 30 min since the second refusal: asked again
     answer = [403, { code: "GITHUB_REPOS_NOT_GRANTED", error: "x" }];
     await worker.tick();
+    await worker.waitForChildren();
     expect(asked).toHaveLength(3);
     expect(worker.state.refused?.[sid]).toMatchObject({ code: "GITHUB_REPOS_NOT_GRANTED", tries: 1 }); // another code: starts over
     t += REWAKE_MS + 1_000;
     answer = [200, { token: "ghs_x", expiresAt: new Date(t + 3600_000).toISOString() }];
     await worker.tick();
+    await worker.waitForChildren();
     await worker.waitForChildren();
     expect(worker.state.refused?.[sid]).toBeUndefined(); // a pass granted clears it
   });
