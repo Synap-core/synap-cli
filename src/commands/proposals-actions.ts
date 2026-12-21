@@ -212,9 +212,7 @@ export async function approveProposal(
   if (cred.kind === "absent") {
     // No human key configured → the existing browser handoff, not an error.
     // Approval is still possible; it just happens where the human already is.
-    log.info(`Approval is human review, and ${cred.reason}.`);
-    renderCannotReview(id, await resolveHubConfig(opts), "approve");
-    process.exit(1);
+    await renderCannotReview(id, await resolveHubConfig(opts), "approve", cred.reason);
     return;
   }
   const cfg = cred.config;
@@ -236,8 +234,8 @@ export async function approveProposal(
     // classify is never blocked locally — the 403 translation below is the
     // authoritative backstop.
     if ((await classifyActiveCredential(cfg)) === "agent") {
-      renderCannotReview(id, cfg, "approve");
-      process.exit(1);
+      await renderCannotReview(id, cfg, "approve");
+      return;
     }
 
     const res = await hubPost(
@@ -259,8 +257,8 @@ export async function approveProposal(
     // the server's 403 is the truth. Translate it into the same explanatory
     // message rather than dumping a raw "(HTTP 403)".
     if (isAgentReviewRejection(e)) {
-      renderCannotReview(id, cfg, "approve");
-      process.exit(1);
+      await renderCannotReview(id, cfg, "approve");
+      return;
     }
     // A page-only proposal: the pod's 409 is a refusal to approve from here,
     // so print the page that can, not the raw status.
