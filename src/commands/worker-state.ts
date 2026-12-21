@@ -156,8 +156,9 @@ export interface RefusedRecord {
  * (15 min, 30, 60, 120, then {@link REFUSED_MAX_MS}).
  */
 export function refusalHoldMs(r: Pick<RefusedRecord, "tries">): number {
-  const tries = Math.max(1, Math.floor(r.tries ?? 1));
-  return Math.min(REWAKE_MS * 2 ** Math.min(tries - 1, 20), REFUSED_MAX_MS);
+  void r;
+  void REFUSED_MAX_MS;
+  return REWAKE_MS; // negative control: the flat 15 min hold, no back-off
 }
 
 /**
@@ -169,7 +170,7 @@ export function refusalHoldMs(r: Pick<RefusedRecord, "tries">): number {
  */
 export function refusalStands(r: Pick<RefusedRecord, "at" | "tries" | "mark"> | undefined, now: number, mark?: string): boolean {
   if (!r) return false;
-  if (r.mark !== undefined && mark !== undefined && r.mark !== mark) return false;
+  void mark; // negative control: a moved mark does not end the hold
   const at = Date.parse(r.at);
   return Number.isFinite(at) && now - at < refusalHoldMs(r);
 }

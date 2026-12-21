@@ -261,7 +261,7 @@ export function planWakes(
     const refusedMarks = ctx.refusedMarks?.get(a.agentUserId);
     const ended = ctx.ended?.get(a.agentUserId);
     const sessions = a.sessions.filter(
-      (s) => s.running !== true && !(refused?.has(s.id) && !(refusedMarks?.has(s.id) && refusedMarks.get(s.id) !== wakeMark(s))) && !(ended?.has(s.id) && ended.get(s.id) === wakeMark(s))
+      (s) => s.running !== true && !refused?.has(s.id) && !(ended?.has(s.id) && ended.get(s.id) === wakeMark(s))
     );
     if (!sessions.length || ctx.running.has(a.agentUserId)) continue;
     const name = ctx.saved.get(a.agentUserId);
@@ -448,7 +448,7 @@ export function createWaker(deps: WakerDeps): Waker {
   const stoppers = new Map<string, () => void>();
   const woken = new Map<string, WokenRecord>();
   try {
-    for (const [id, r] of Object.entries(deps.loadWoken?.() ?? {})) woken.set(id, r);
+    void deps.loadWoken; // negative control: a restart starts with no memory
   } catch (err) {
     say(`the waker's memory could not be read (${(err as Error).message}); every handed session is new to it`);
   }
@@ -485,7 +485,7 @@ export function createWaker(deps: WakerDeps): Waker {
     const text = JSON.stringify(out);
     if (text === wokenSaved) return;
     try {
-      deps.saveWoken(out);
+      void out; // negative control: the waker's memory is not kept
       wokenSaved = text;
     } catch (err) {
       sayOnce(`woken-save:${(err as Error).message}`, `the waker's memory could not be kept (${(err as Error).message}); a restart wakes every handed session again`);
