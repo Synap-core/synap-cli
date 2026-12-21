@@ -26,15 +26,9 @@ import chalk from "chalk";
 import { HubApiError, HubRestClient } from "@synap-core/hub-rest-client";
 import { log } from "../utils/logger.js";
 import { renderHubError, resolveHubConfig, type HubConfig } from "../lib/hub-client.js";
-import { pollForApproval } from "../lib/approval-poll.js";
 import { listPodProfiles } from "../lib/pod.js";
 import { samePodOrigin } from "../lib/project-ref.js";
-import {
-  APPROVAL_FAILED,
-  approvalFailedLine,
-  classifyProposalStatus,
-  statusOf,
-} from "./proposals-await.js";
+import { approvalFailedLine, awaitProposal } from "./proposals-await.js";
 
 // ─── Manifest (APP-CONNECT-SPEC §1) ────────────────────────────────────────────
 
@@ -689,6 +683,57 @@ async function explainAgentRefusal(
   process.exitCode = 1;
 }
 
+/**
+ * Wait for the access request's verdict. The first check is immediate
+ * (`awaitProposal`), so a request already decided at filing (a lab pod applies
+ * it directly) returns at once; only a pending one shows the wait line.
+ * Throws when the request was not approved or the wait timed out.
+ */
+export async function awaitAppApproval(
+  proposalId: string,
+  creds: HubConfig,
+  name: string,
+  reviewUrl: string,
+  opts: { timeoutMs?: number; intervalMs?: number } = {}
+): Promise<void> {
+  // The wait line appears only once the answer is not immediate.
+  let ticker: ReturnType<typeof setInterval> | undefined;
+  const lineTimer = setTimeout(() => {
+    process.stdout.write(chalk.dim("  Waiting for approval"));
+    ticker = setInterval(() => process.stdout.write(chalk.dim(".")), 2000);
+  }, 1000);
+  let result: Awaited<ReturnType<typeof awaitProposal>>;
+  try {
+    result = await awaitProposal(proposalId, creds, {
+      timeoutMs: opts.timeoutMs ?? 120_000,
+      intervalMs: opts.intervalMs ?? 2000,
+      // `approval_failed` is NOT a rejection: the person approved, the write
+      // threw (retryable), so the wait goes on and says so once.
+      onApprovalFailed: () => {
+        process.stdout.write("\n");
+        log.error(approvalFailedLine(reviewUrl));
+      },
+    });
+  } finally {
+    clearTimeout(lineTimer);
+    if (ticker) {
+      clearInterval(ticker);
+      process.stdout.write("\n");
+    }
+  }
+  if (result.outcome === "approved") return;
+  if (result.outcome === "rejected") {
+    throw new Error(
+      `The access request for "${name}" was not approved (rejected, expired or withdrawn). Re-run \`synap app connect\` to ask again.`
+    );
+  }
+  // A timeout is NOT proof the human declined: the pod may have been
+  // unreachable while polling. Name both causes.
+  throw new Error(
+    `Timed out waiting for approval (${Math.round((opts.timeoutMs ?? 120_000) / 1000)}s). If the pod was unreachable, check your connection; otherwise open ${reviewUrl} and approve, then re-run \`synap app connect\`.`
+  );
+}
+
 /** File the proposal, print the review URL, wait for approval, mint + deploy the key. */
 export async function appConnect(): Promise<void> {
   const root = process.cwd();
@@ -715,37 +760,9 @@ export async function appConnect(): Promise<void> {
   log.info("Approve it on your phone: " + chalk.cyan(reviewUrl));
   log.dim(`Proposal ${proposalId}`);
 
-  // ── 2. Poll until the human approves ────────────────────────────────────────
-  process.stdout.write(chalk.dim("  Waiting for approval"));
-  const ticker = setInterval(() => process.stdout.write(chalk.dim(".")), 2000);
-  let approvalFailedShown = false;
-  try {
-    await pollForApproval<Record<string, unknown>>({
-      url: `${creds.podUrl.replace(/\/+$/, "")}/api/hub/proposals/${proposalId}`,
-      headers: { Authorization: `Bearer ${creds.apiKey}` },
-      isApproved: (d) => classifyProposalStatus(statusOf(d)) === "approved",
-      isRejected: (d) => classifyProposalStatus(statusOf(d)) === "rejected",
-      onApproved: (d) => d as Record<string, unknown>,
-      // `classifyProposalStatus` maps rejected / expired / withdrawn / reverted
-      // to one "rejected" — say "not approved", never assert a rejection we
-      // cannot prove. `approval_failed` is NOT one of them: the pod says a
-      // verdict is still owed (retryable), so the wait goes on and says so once.
-      onTick: ({ data }) => {
-        if (approvalFailedShown || statusOf(data) !== APPROVAL_FAILED) return;
-        approvalFailedShown = true;
-        process.stdout.write("\n");
-        log.error(approvalFailedLine(reviewUrl));
-      },
-      rejectedError: `The access request for "${manifest.name}" was not approved (rejected, expired or withdrawn). Re-run \`synap app connect\` to ask again.`,
-      // A timeout is NOT proof the human declined: the pod may have been
-      // unreachable while polling. Name both causes.
-      timeoutError:
-        `Timed out waiting for approval (120s). If the pod was unreachable, check your connection; otherwise open ${reviewUrl} and approve, then re-run \`synap app connect\`.`,
-    });
-  } finally {
-    clearInterval(ticker);
-    process.stdout.write("\n");
-  }
+  // ── 2. Wait for the verdict. On a lab pod the request is applied at filing, so
+  //       the first (immediate) read already says approved: no wait, no dots. ────
+  await awaitAppApproval(proposalId, creds, manifest.name, reviewUrl);
   log.success("Approved.");
 
   // ── 3. Resolve + validate everything fallible BEFORE minting — a throw after
