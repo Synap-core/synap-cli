@@ -1868,7 +1868,7 @@
           {
             "flags": "--job-status <jobId>",
             "long": "--job-status",
-            "description": "Re-poll a background import started by an earlier run (no waiting); with --source superwhisper, a bulk store-first job",
+            "description": "Re-poll a background import started by an earlier run (no waiting). Works for a Superwhisper job too: the job id is looked up on this computer",
             "takesValue": "required"
           }
         ],
