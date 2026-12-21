@@ -1529,6 +1529,15 @@ waker
   });
 
 waker
+  .command("restart")
+  .description("Restart the waker's service on the synap installed now (waits for work it started; --now restarts anyway)")
+  .option("--now", "Restart even while work the waker started is running")
+  .action(async (opts: { now?: boolean }) => {
+    const { wakerRestartCommand } = await import("./commands/waker.js");
+    await wakerRestartCommand(opts);
+  });
+
+waker
   .command("uninstall")
   .description("Remove the waker's service from this computer")
   .action(async () => {

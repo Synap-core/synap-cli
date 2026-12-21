@@ -40,9 +40,10 @@ import { clientHeader, wakerRunnerHeader } from "../lib/conversation-headers.js"
 import { listAgents, savedAgentsById } from "../lib/agents-config.js";
 import { liveHolder, takeProcessFile } from "../lib/process-group.js";
 import { cliOutdatedOf, CliOutdatedError, OUTDATED_POLL_MS } from "../lib/cli-outdated.js";
+import { compareVersions } from "../lib/cli-version.js";
 import { parseInterval, REWAKE_MS } from "./worker-timeouts.js";
 import { TRUSTED_FOLDERS_ENV, WAKER_HOSTS_ENV, WOKEN_FOR_ENV } from "./waker-env.js";
-import { liveRunsHere, refusedSessionIds, wakeMark } from "./worker-state.js";
+import { liveRunsHere, loadWakerWoken, refusedMarks, refusedSessionIds, saveWakerWoken, wakeMark } from "./worker-state.js";
 import { outputTail, scrubRunOutput } from "./worker-run-report.js";
 import { itemIdempotencyKey } from "../lib/idempotency-key.js";
 import { ERROR_MARK } from "../utils/logger.js";
@@ -70,6 +71,8 @@ export const WAKER_MIN_INTERVAL_MS = 5_000;
 export const WAKER_MAX_INTERVAL_MS = 60_000;
 /** Back-off after failed polls never waits longer than this. */
 export const WAKER_MAX_BACKOFF_MS = 10 * 60_000;
+/** How often a running waker looks at which synap is installed (read-only and cheap; a tick is a long-poll). */
+export const WAKER_STALE_CHECK_MS = 10 * 60_000;
 /** The launchd label of this computer's waker service. */
 export const WAKER_LABEL = "live.synap.waker";
 
@@ -248,6 +251,8 @@ export function planWakes(
     woken: Map<string, WokenRecord>;
     now: number;
     refused?: ReadonlyMap<string, ReadonlySet<string>>;
+    /** Per agent, the mark a GitHub refusal was made under: a session whose mark moved is not skipped. */
+    refusedMarks?: ReadonlyMap<string, ReadonlyMap<string, string>>;
     ended?: ReadonlyMap<string, ReadonlyMap<string, string>>;
     longPoll?: boolean;
   }
@@ -256,9 +261,10 @@ export function planWakes(
   if (!list.wakesAgents) return plan;
   for (const a of list.agents) {
     const refused = ctx.refused?.get(a.agentUserId);
+    const refusedMarks = ctx.refusedMarks?.get(a.agentUserId);
     const ended = ctx.ended?.get(a.agentUserId);
     const sessions = a.sessions.filter(
-      (s) => s.running !== true && !refused?.has(s.id) && !(ended?.has(s.id) && ended.get(s.id) === wakeMark(s))
+      (s) => s.running !== true && !(refused?.has(s.id) && !(refusedMarks?.has(s.id) && refusedMarks.get(s.id) !== wakeMark(s))) && !(ended?.has(s.id) && ended.get(s.id) === wakeMark(s))
     );
     if (!sessions.length || ctx.running.has(a.agentUserId)) continue;
     const name = ctx.saved.get(a.agentUserId);
@@ -327,6 +333,18 @@ export interface WakerDeps {
   /** The sessions a saved agent's worker refused by protocol (its state file); THROWS when that cannot be read. */
   refused?: (name: string) => ReadonlySet<string>;
   /**
+   * The pod's mark ({@link wakeMark}) each GitHub refusal that stands was made under (the worker's `refusedMarks`):
+   * a session whose mark has moved is woken at once, whatever the refusal's back-off. THROWS when it cannot be read.
+   */
+  refusedMarks?: (name: string) => ReadonlyMap<string, string>;
+  /**
+   * What the waker remembered of the agents it woke, as the last waker process saved it (`loadWakerWoken`): a restart
+   * is then not "fresh" for every handed session. Absent: no memory kept.
+   */
+  loadWoken?: () => Record<string, WokenRecord>;
+  /** Keeps the waker's memory (`saveWakerWoken`, atomic), after a tick changed it. A throw is said once, never fails a tick. */
+  saveWoken?: (woken: Record<string, WokenRecord>) => void;
+  /**
    * The sessions whose run on this computer ended and was said to (its worker's `endedSessionIds`: session id →
    * its {@link wakeMark} then); THROWS when that cannot be read. `longPoll`: this poll was the pod's long-poll
    * (its stamps then stand until the mark moves, never lapse).
@@ -345,6 +363,21 @@ export interface WakerDeps {
    * whether one is due (at most once an hour, never while work runs here: `runAutoUpdate`).
    */
   autoUpdate?: () => Promise<void>;
+  /** The synap version this waker process runs. With `installedVersion`, turns on the "restart me" notice. */
+  runningVersion?: string;
+  /** The version of the synap installed now (read from disk, not from this process); null when it cannot be read. */
+  installedVersion?: () => string | null;
+}
+
+/**
+ * The notice a waker says when the synap installed here is newer than the one it runs,
+ * or null (same, older, or either not a version: unknown is never "stale"). It says it, never restarts itself.
+ */
+export function staleWakerLine(running: string, installed: string | null): string | null {
+  if (!installed) return null;
+  const cmp = compareVersions(installed, running);
+  if (cmp === null || cmp <= 0) return null;
+  return `this waker runs ${running}; ${installed} is installed: run \`synap waker restart\``;
 }
 
 /** A worker the waker started. */
@@ -432,11 +465,49 @@ export function createWaker(deps: WakerDeps): Waker {
   const running = new Map<string, Promise<number | null>>();
   const stoppers = new Map<string, () => void>();
   const woken = new Map<string, WokenRecord>();
+  try {
+    for (const [id, r] of Object.entries(deps.loadWoken?.() ?? {})) woken.set(id, r);
+  } catch (err) {
+    say(`the waker's memory could not be read (${(err as Error).message}); every handed session is new to it`);
+  }
+  let wokenSaved = JSON.stringify(Object.fromEntries(woken));
   const said = new Set<string>();
   const sayOnce = (key: string, line: string) => {
     if (said.has(key)) return;
     said.add(key);
     say(line);
+  };
+  /**
+   * Keeps the memory when it changed: only sessions the pod still hands are kept (an agent the poll names, its handed
+   * sessions; an agent the pod says it could not read is kept as it was), so it stays as small as the handed work.
+   */
+  const persistWoken = (list: WakeList) => {
+    if (!deps.saveWoken) return;
+    const handed = new Map(list.agents.map((a) => [a.agentUserId, new Set(a.sessions.map((s) => s.id))]));
+    const out: Record<string, WokenRecord> = {};
+    for (const [id, r] of woken) {
+      const keep = handed.get(id);
+      if (!keep && !list.unreadable.includes(id)) continue;
+      if (!keep) {
+        out[id] = r;
+        continue;
+      }
+      const sessions = r.sessions.filter((x) => keep.has(x));
+      out[id] = {
+        ...r,
+        sessions,
+        ...(r.marks ? { marks: Object.fromEntries(Object.entries(r.marks).filter(([k]) => keep.has(k))) } : {}),
+        ...(r.unlaunched ? { unlaunched: r.unlaunched.filter((x) => keep.has(x)) } : {}),
+      };
+    }
+    const text = JSON.stringify(out);
+    if (text === wokenSaved) return;
+    try {
+      deps.saveWoken(out);
+      wokenSaved = text;
+    } catch (err) {
+      sayOnce(`woken-save:${(err as Error).message}`, `the waker's memory could not be kept (${(err as Error).message}); a restart wakes every handed session again`);
+    }
   };
   /** "Update automatically", as the last good poll said it (a refusal may say it too). */
   let autoUpdate = false;
@@ -448,8 +519,23 @@ export function createWaker(deps: WakerDeps): Waker {
   let noLongPollAt: number | null = null;
   /** The long-poll in flight: a worker that exits ends it, so what its end changed is asked for at once. */
   let inFlight: AbortController | null = null;
+  let staleCheckedAt: number | null = null;
+  /** Once per {@link WAKER_STALE_CHECK_MS}: is a newer synap installed than the one this waker runs? Said once per installed version. */
+  const checkStale = () => {
+    if (!deps.runningVersion || !deps.installedVersion) return;
+    if (staleCheckedAt !== null && now() - staleCheckedAt < WAKER_STALE_CHECK_MS) return;
+    staleCheckedAt = now();
+    try {
+      const installed = deps.installedVersion();
+      const line = staleWakerLine(deps.runningVersion, installed);
+      if (line) sayOnce(`stale:${installed}`, line);
+    // empty-ok: a notice that cannot be worked out is no notice; it never fails a tick
+    } catch {
+    }
+  };
   return {
     async tick() {
+      checkStale();
       let list: WakeList;
       let longPoll = false;
       let paced = false;
@@ -519,12 +605,14 @@ export function createWaker(deps: WakerDeps): Waker {
       for (const id of list.unreadable) sayOnce(`unreadable:${id}`, `the pod could not read the work handed to agent ${id}; asking again every poll`);
       const savedNow = saved();
       const refused = new Map<string, ReadonlySet<string>>();
+      const refusedMarks = new Map<string, ReadonlyMap<string, string>>();
       const ended = new Map<string, ReadonlyMap<string, string>>();
-      for (const a of deps.refused || deps.ended ? list.agents : []) {
+      for (const a of deps.refused || deps.ended || deps.refusedMarks ? list.agents : []) {
         const name = savedNow.get(a.agentUserId);
         if (!name) continue;
         try {
           if (deps.refused) refused.set(a.agentUserId, deps.refused(name));
+          if (deps.refusedMarks) refusedMarks.set(a.agentUserId, deps.refusedMarks(name));
           if (deps.ended) ended.set(a.agentUserId, deps.ended(name, longPoll));
         } catch (err) {
           // Unreadable is not "nothing refused": said, and the agent is woken as before (its worker reads the file itself).
@@ -537,7 +625,7 @@ export function createWaker(deps: WakerDeps): Waker {
         const rec = woken.get(agentUserId);
         if (rec) rec.sessions = rec.sessions.filter((id) => !ids.has(id));
       }
-      const plan = planWakes(list, { saved: savedNow, running: new Set(running.keys()), woken, now: now(), refused, ended, longPoll });
+      const plan = planWakes(list, { saved: savedNow, running: new Set(running.keys()), woken, now: now(), refused, refusedMarks, ended, longPoll });
       for (const n of plan.notSaved) sayOnce(`unsaved:${n}`, `${n} has work handed to it on this computer, but is not saved here: run \`synap agents add\` for it on this computer`);
       const started: string[] = [];
       for (const s of plan.start) {
@@ -570,6 +658,7 @@ export function createWaker(deps: WakerDeps): Waker {
             }
             // What it launched no run of is retried after REWAKE_MS; all of it when that cannot be told.
             record.unlaunched = wokenFor.filter((id) => launched === null || !launched.has(id));
+            persistWoken(list);
             // It stopped with an error: the sessions it was woken for say why, once each.
             if (why && deps.tellRoom) {
               for (const sessionId of wokenFor) {
@@ -591,6 +680,7 @@ export function createWaker(deps: WakerDeps): Waker {
         if (stop) stoppers.set(s.agentUserId, stop);
         started.push(s.name);
       }
+      persistWoken(list);
       return { wakesAgents: true, started, longPoll, paced };
     },
     async waitForWorkers() {
@@ -960,24 +1050,35 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
   const { podUrl, computerKey } = await computerOfThisPod();
   const extra = opts.protocols ? ["--protocols", opts.protocols] : [];
   const { createDeviceReporter } = await import("../lib/device-manifest.js");
+  const { describeInstall } = await import("../lib/synap-installs.js");
+  const { cliBuild } = await import("../lib/cli-build.js");
   const device = createDeviceReporter({ reporter: "waker", log: (l) => console.error(`[synap-waker] device: ${l}`) });
   // THE host runner of this computer: the workers it starts, and any worker while it runs, run
   // none (`wakerRunsHostJobs`), so its lease never waits behind theirs.
   const host = await startWakerHostRunner(podUrl, computerKey, device);
   /** Why the automatic update waits, as last said (said again only when it changes). */
   let autoBusySaid: string | null = null;
+  // The version this process runs, kept where `synap waker status` reads it (the installed files change under a running waker).
+  const runningVersion = cliBuild().version;
+  writeWakerRunningVersion(os.homedir(), runningVersion);
   const stop = new AbortController();
   const waker = createWaker({
     podUrl,
     computerKey,
     signal: stop.signal,
     startWorker: wakerWorkerStart(extra, !!host),
+    runningVersion,
+    installedVersion: () => describeInstall(process.argv[1] ?? "")?.version ?? null,
     // A worker that stopped with an error: the session hears why, from the agent itself (its own key, its own pod).
     tellRoom: (name, sessionId, line, idempotencyKey) => postAsAgent({ name, wakerPodUrl: podUrl, sessionId, line, idempotencyKey }),
     launched: (name, sinceMs) => launchedSince(name, sinceMs),
     // Its workers take the same --protocols: a session they refused wakes nothing. A session the pod refused
     // a GitHub pass: woken again once the refusal lapses, when its worker asks the pod again.
     refused: (name) => refusedSessionIds(name, takes),
+    refusedMarks: (name) => refusedMarks(name),
+    // The waker's memory survives its restart: a session it already woke the agent for is not new to the next process.
+    loadWoken: () => loadWakerWoken(),
+    saveWoken: (woken) => saveWakerWoken(woken),
     // A session whose run here ended and was said to: not re-woken while the pod's mark is the same (endedSessionIds);
     // on a long-poll pod the stamp never lapses, since the pod moves the mark for every wake it means.
     ended: (name, longPoll) => endedSessionIds(name, Date.now(), !longPoll),
@@ -1416,6 +1517,84 @@ export async function restartWakerService(d: {
   return "unsupported";
 }
 
+/** Where a running waker writes the synap version it runs (`~/.synap/waker/version`). */
+export function wakerRunningVersionFile(home: string): string {
+  return path.join(home, ".synap", "waker", "version");
+}
+
+/** Keeps the running version for `synap waker status`. A failure is said, never the waker's. */
+function writeWakerRunningVersion(home: string, version: string): void {
+  try {
+    fs.mkdirSync(path.dirname(wakerRunningVersionFile(home)), { recursive: true });
+    fs.writeFileSync(wakerRunningVersionFile(home), `${version}\n`);
+  } catch (err) {
+    console.error(`[synap-waker] the running version could not be kept (${(err as Error).message}); \`synap waker status\` cannot tell a stale waker`);
+  }
+}
+
+/** The version the running waker wrote, or null (none written: a waker from before this, or not started). */
+export function readWakerRunningVersion(home: string): string | null {
+  try {
+    return fs.readFileSync(wakerRunningVersionFile(home), "utf8").trim() || null;
+  // empty-ok: no file is "unknown", said as such by the caller
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `synap waker restart`: the service restarts on the synap installed now. Work the waker started is waited for
+ * (looking every {@link UPDATE_WAIT_POLL_MS}, at most {@link UPDATE_WAIT_MAX_MS}); `now` restarts anyway.
+ * Returns the process exit code; 1 when nothing was restarted.
+ */
+export async function restartWakerCommandCore(
+  o: { now?: boolean },
+  d: {
+    service: import("./worker-service.js").ServiceDeps;
+    run?: RunCommand;
+    /** Why the restart would stop work, or null. */
+    busy: () => string | null;
+    sleep?: (ms: number) => Promise<void>;
+    say?: (line: string) => void;
+  }
+): Promise<number> {
+  const say = d.say ?? ((l: string) => console.log(l));
+  const sleep = d.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  if (!wakerServiceFile(d.service.home, d.service.platform)) {
+    say(
+      d.service.platform === "darwin" || d.service.platform === "linux"
+        ? "No waker service is installed on this computer, so there is nothing to restart. To install it: synap waker install"
+        : `This computer runs ${d.service.platform}: synap installs no waker service here. Restart the waker you keep running yourself.`
+    );
+    return 1;
+  }
+  if (!o.now) {
+    for (let waited = 0; ; waited += UPDATE_WAIT_POLL_MS) {
+      const why = d.busy();
+      if (!why) break;
+      if (waited >= UPDATE_WAIT_MAX_MS) {
+        say(`Not restarted: ${why}, still after ${UPDATE_WAIT_MAX_MS / 60_000} minutes. Run \`synap waker restart --now\` to restart anyway.`);
+        return 1;
+      }
+      if (waited === 0) say(`waiting for the work to end before restarting (up to ${UPDATE_WAIT_MAX_MS / 60_000} min; \`--now\` restarts anyway): ${why}`);
+      await sleep(UPDATE_WAIT_POLL_MS);
+    }
+  }
+  const r = await restartWakerService({ service: d.service, ...(d.run ? { run: d.run } : {}) });
+  if (r === "restarted") say("The waker restarted on the installed synap.");
+  else if (r === "stopped") say("The waker's service is installed but stopped: `synap waker install` starts it.");
+  return r === "restarted" ? 0 : 1;
+}
+
+export async function wakerRestartCommand(opts: { now?: boolean }): Promise<void> {
+  const ws = await import("./worker-service.js");
+  const code = await restartWakerCommandCore(opts, {
+    service: ws.liveDeps(),
+    busy: () => liveRunsLine(liveRunsOnThisComputer()),
+  });
+  if (code !== 0) process.exitCode = code;
+}
+
 export async function wakerStatusCommand(opts: { json?: boolean }): Promise<void> {
   const ws = await import("./worker-service.js");
   const deps = ws.liveDeps();
@@ -1434,9 +1613,22 @@ export async function wakerStatusCommand(opts: { json?: boolean }): Promise<void
   } catch (err) {
     pod = { error: (err as Error).message };
   }
-  const out = { service: state ? { state: state.state ?? "loaded", pid: state.pid ?? null } : null, pod };
+  // The running waker wrote its version at start; the installed one is read from the service's own synap, now.
+  const runningVersion = state ? readWakerRunningVersion(deps.home) : null;
+  let installedVersion: string | null = null;
+  try {
+    const entry = await wakerServiceSynap(deps.home, deps.platform);
+    const { describeInstall, synapOnPath } = await import("../lib/synap-installs.js");
+    installedVersion = (entry ? describeInstall(entry) : synapOnPath(process.env.PATH))?.version ?? null;
+  // empty-ok: an installed version that cannot be read leaves the staleness unknown, said below
+  } catch {
+  }
+  const stale = runningVersion ? staleWakerLine(runningVersion, installedVersion) : null;
+  const out = { service: state ? { state: state.state ?? "loaded", pid: state.pid ?? null } : null, runningVersion, installedVersion, stale: stale !== null, pod };
   if (opts.json) return void console.log(JSON.stringify(out, null, 2));
   console.log(state ? `Service: ${serviceName} ${state.state ?? "loaded"}${state.pid ? ` (pid ${state.pid})` : ""}` : "Service: not installed (`synap waker install`)");
+  if (stale) console.log(`Version: ${stale}`);
+  else if (state) console.log(runningVersion ? `Version: ${runningVersion}` : "Version: not known (this waker predates the check; `synap waker restart` once)");
   console.log(
     "error" in pod
       ? `Pod: could not be read: ${pod.error}`

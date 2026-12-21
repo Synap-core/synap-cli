@@ -36,6 +36,9 @@ import {
   stderrReasonKeeper,
   installWakerAfterInit,
   restartWakerService,
+  restartWakerCommandCore,
+  staleWakerLine,
+  WAKER_STALE_CHECK_MS,
   startWakerHostRunner,
   spawnWorker,
   wakerRunsHostJobs,
@@ -46,6 +49,7 @@ import {
 } from "../src/commands/waker.js";
 import { parsePlist, plistPathFor, renderPlist, type ServiceDeps } from "../src/commands/worker-service.js";
 import { REWAKE_MS } from "../src/commands/worker-timeouts.js";
+import { wakeMark } from "../src/commands/worker-state.js";
 import { serveHost, type RunnerDeps } from "../src/lib/host/lease.js";
 import { CliOutdatedError } from "../src/lib/cli-outdated.js";
 import { processCommand, processStartedAt } from "../src/lib/process-group.js";
@@ -206,6 +210,75 @@ describe("planWakes — a session a live runner already works wakes nothing (ded
     finish(0);
     await w.waitForWorkers();
     expect((await w.tick()).started).toEqual(["hermes-ct112"]);
+  });
+});
+
+describe("planWakes — a refusal's session whose pod mark moved is woken at once", () => {
+  const saved = new Map([["a-1", "hermes-ct112"]]);
+  const base = { saved, running: new Set<string>(), woken: new Map(), now: 1_000_000 };
+  const refused = new Map([["a-1", new Set(["s-1"])]]);
+  const l = list({ agents: [{ agentUserId: "a-1", name: "a", sessions: [{ id: "s-1", signalAt: "2026-12-02T00:00:00Z" }] }] });
+
+  it("the same mark stays skipped; a moved one (the person answered) wakes it, whatever the back-off", () => {
+    const same = new Map([["a-1", new Map([["s-1", wakeMark({ signalAt: "2026-12-02T00:00:00Z" })]])]]);
+    expect(planWakes(l, { ...base, refused, refusedMarks: same }).start).toEqual([]);
+    const older = new Map([["a-1", new Map([["s-1", wakeMark({ signalAt: "2026-12-01T00:00:00Z" })]])]]);
+    expect(planWakes(l, { ...base, refused, refusedMarks: older }).start.map((s) => s.reason)).toEqual(["handed s-1"]);
+  });
+});
+
+describe("createWaker — its memory survives a restart", () => {
+  const wakeList = () => pod([list({ agents: [agent("a-1", ["s-1", "gone"])] }), list({ agents: [agent("a-1", ["s-1"])] })]);
+  const mkWaker = (p: ReturnType<typeof pod>, store: { v: Record<string, unknown> }, started: string[]) =>
+    createWaker({
+      podUrl: "https://p",
+      computerKey: "k",
+      fetchImpl: p.fetchImpl,
+      saved: () => new Map([["a-1", "hermes-ct112"]]),
+      loadWoken: () => store.v as never,
+      saveWoken: (w) => void (store.v = w as never),
+      startWorker: (name) => {
+        started.push(name);
+        return { done: Promise.resolve(0) };
+      },
+      say: () => {},
+    });
+
+  it("a restarted waker does not wake the agent again for a session it already woke it for; one no longer handed is forgotten", async () => {
+    const store: { v: Record<string, unknown> } = { v: {} };
+    const started: string[] = [];
+    const first = mkWaker(wakeList(), store, started);
+    expect((await first.tick()).started).toEqual(["hermes-ct112"]);
+    await first.waitForWorkers();
+    expect(store.v).toMatchObject({ "a-1": { sessions: ["s-1", "gone"] } });
+    // The restart: a new waker over the saved memory, and the pod now hands s-1 only.
+    const second = mkWaker(pod([list({ agents: [agent("a-1", ["s-1"])] })]), store, started);
+    expect((await second.tick()).started).toEqual([]);
+    expect(started).toHaveLength(1);
+    expect((store.v["a-1"] as { sessions: string[] }).sessions).toEqual(["s-1"]); // pruned to what is handed
+  });
+
+  it("without a memory (the first start) every handed session is new", async () => {
+    const started: string[] = [];
+    const w = mkWaker(pod([list({ agents: [agent("a-1", ["s-1"])] })]), { v: {} }, started);
+    expect((await w.tick()).started).toEqual(["hermes-ct112"]);
+  });
+
+  it("a memory that cannot be kept is said once and never fails the tick", async () => {
+    const said: string[] = [];
+    const w = createWaker({
+      podUrl: "https://p",
+      computerKey: "k",
+      fetchImpl: pod([list({ agents: [agent("a-1", ["s-1"])] })]).fetchImpl,
+      saved: () => new Map([["a-1", "x"]]),
+      saveWoken: () => {
+        throw new Error("disk full");
+      },
+      startWorker: () => ({ done: Promise.resolve(0) }),
+      say: (l) => said.push(l),
+    });
+    expect((await w.tick()).started).toEqual(["x"]);
+    expect(said.join("\n")).toContain("could not be kept (disk full)");
   });
 });
 
@@ -1193,5 +1266,137 @@ describe("a worker that stops before the work says why: in the waker's log and i
     const log = fs.readFileSync(path.join(home, ".synap", "waker", "codex.log"), "utf8");
     expect(log).toContain("out\n");
     expect(log).toContain(PIN_LINE);
+  });
+});
+
+describe("synap waker restart (restartWakerCommandCore)", () => {
+  const install = (mac: ReturnType<typeof fakeMac>) => {
+    fs.mkdirSync(path.dirname(plistPathFor(mac.home, WAKER_LABEL)), { recursive: true });
+    fs.writeFileSync(plistPathFor(mac.home, WAKER_LABEL), "<plist/>");
+  };
+
+  it("not installed: says so, restarts nothing, exits 1", async () => {
+    const mac = fakeMac();
+    const said: string[] = [];
+    expect(await restartWakerCommandCore({}, { service: mac.service, busy: () => null, say: (l) => said.push(l) })).toBe(1);
+    expect(said.join(" ")).toContain("No waker service is installed");
+    expect(mac.calls).toEqual([]);
+  });
+
+  it("idle: kickstart -k at once", async () => {
+    const mac = fakeMac([WAKER_LABEL]);
+    install(mac);
+    const said: string[] = [];
+    expect(await restartWakerCommandCore({}, { service: mac.service, busy: () => null, say: (l) => said.push(l) })).toBe(0);
+    expect(mac.calls).toContain(`kickstart -k gui/501/${WAKER_LABEL}`);
+  });
+
+  it("work running: waits (said), then restarts once it ended", async () => {
+    const mac = fakeMac([WAKER_LABEL]);
+    install(mac);
+    const said: string[] = [];
+    let looks = 0;
+    const sleep = vi.fn(async () => {});
+    const code = await restartWakerCommandCore(
+      {},
+      { service: mac.service, busy: () => (++looks <= 2 ? "work is running (a)" : null), sleep, say: (l) => said.push(l) }
+    );
+    expect(code).toBe(0);
+    expect(sleep).toHaveBeenCalledTimes(2);
+    expect(said[0]).toContain("waiting for the work to end");
+  });
+
+  it("work that never ends: gives up after the bound, restarts nothing", async () => {
+    const mac = fakeMac([WAKER_LABEL]);
+    install(mac);
+    const said: string[] = [];
+    const code = await restartWakerCommandCore({}, { service: mac.service, busy: () => "work is running (a)", sleep: async () => {}, say: (l) => said.push(l) });
+    expect(code).toBe(1);
+    expect(said.join(" ")).toContain("--now");
+    expect(mac.calls.some((c) => c.startsWith("kickstart"))).toBe(false);
+  });
+
+  it("--now restarts without looking at the work", async () => {
+    const mac = fakeMac([WAKER_LABEL]);
+    install(mac);
+    const busy = vi.fn(() => "work is running (a)");
+    expect(await restartWakerCommandCore({ now: true }, { service: mac.service, busy, say: () => {} })).toBe(0);
+    expect(busy).not.toHaveBeenCalled();
+    expect(mac.calls).toContain(`kickstart -k gui/501/${WAKER_LABEL}`);
+  });
+
+  it("Linux: systemctl --user restart", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "waker-linux-"));
+    const calls: string[] = [];
+    const run = async (cmd: string, args: string[]) => (calls.push(`${cmd} ${args.join(" ")}`), { code: 0, stdout: "", stderr: "" });
+    const service: ServiceDeps = { home, uid: 1000, platform: "linux", launchctl: async () => ({ code: 1, stdout: "", stderr: "" }) };
+    fs.mkdirSync(path.dirname(wakerUnitPath(home)), { recursive: true });
+    fs.writeFileSync(wakerUnitPath(home), "[Unit]\n");
+    expect(await restartWakerCommandCore({}, { service, run, busy: () => null, say: () => {} })).toBe(0);
+    expect(calls).toEqual([`systemctl --user restart ${WAKER_UNIT}`]);
+  });
+});
+
+describe("a waker whose synap was updated under it says so (staleWakerLine, createWaker)", () => {
+  it("only a NEWER installed version is stale; prerelease order holds; unknown is never stale", () => {
+    expect(staleWakerLine("1.13.1", "1.13.2")).toBe("this waker runs 1.13.1; 1.13.2 is installed: run `synap waker restart`");
+    expect(staleWakerLine("1.13.2", "1.13.2")).toBeNull();
+    expect(staleWakerLine("1.13.2", "1.13.1")).toBeNull();
+    expect(staleWakerLine("1.13.2-next.4", "1.13.2")).not.toBeNull();
+    expect(staleWakerLine("1.13.2", "1.13.2-next.4")).toBeNull();
+    expect(staleWakerLine("1.13.1", null)).toBeNull();
+    expect(staleWakerLine("unknown", "1.13.2")).toBeNull();
+  });
+
+  it("a tick logs it once, looks again only after the interval, and says a newer one again", async () => {
+    let t = 1_000_000;
+    let installed = "1.0.0";
+    const lines: string[] = [];
+    const reads = vi.fn(() => installed);
+    const w = createWaker({
+      podUrl: "https://p",
+      computerKey: "k",
+      fetchImpl: pod([list({ wakesAgents: false })]).fetchImpl,
+      saved: () => new Map(),
+      startWorker: () => {
+        throw new Error("must not start");
+      },
+      now: () => t,
+      say: (l) => lines.push(l),
+      runningVersion: "1.0.0",
+      installedVersion: reads,
+    });
+    await w.tick();
+    expect(lines.filter((l) => l.includes("synap waker restart"))).toEqual([]);
+    installed = "1.1.0";
+    await w.tick();
+    // Inside the interval: not read again, nothing said.
+    expect(reads).toHaveBeenCalledTimes(1);
+    t += WAKER_STALE_CHECK_MS;
+    await w.tick();
+    await w.tick();
+    expect(lines.filter((l) => l.includes("this waker runs 1.0.0; 1.1.0 is installed"))).toHaveLength(1);
+    installed = "1.2.0";
+    t += WAKER_STALE_CHECK_MS;
+    await w.tick();
+    expect(lines.filter((l) => l.includes("1.2.0 is installed"))).toHaveLength(1);
+  });
+
+  it("an unreadable installed version never fails a tick", async () => {
+    const w = createWaker({
+      podUrl: "https://p",
+      computerKey: "k",
+      fetchImpl: pod([list({ wakesAgents: false })]).fetchImpl,
+      saved: () => new Map(),
+      startWorker: () => {
+        throw new Error("must not start");
+      },
+      say: () => {},
+      runningVersion: "1.0.0",
+      installedVersion: () => {
+        throw new Error("EACCES");
+      },
+    });
+    await expect(w.tick()).resolves.toMatchObject({ wakesAgents: false });
   });
 });

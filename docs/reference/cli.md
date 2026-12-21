@@ -4,7 +4,7 @@
 
 Synap CLI — connect AI agents to your data pod
 
-267 commands. Hidden commands and hidden options are omitted here (5 hidden commands); `cli.json` lists them with `"hidden": true`.
+268 commands. Hidden commands and hidden options are omitted here (5 hidden commands); `cli.json` lists them with `"hidden": true`.
 
 Every command also accepts `-h, --help`.
 
@@ -112,6 +112,7 @@ Every command also accepts `-h, --help`.
 - [`synap waker`](#synap-waker) — Start this computer's agents when work is handed to them (the pod's "Wakes agents")
   - [`synap waker install`](#synap-waker-install) — Run the waker as a service (launchd on a Mac, systemd on Linux); opens pod admin when "Wakes agents" is off
   - [`synap waker status`](#synap-waker-status) — Show the waker service and what the pod says for this computer
+  - [`synap waker restart`](#synap-waker-restart) — Restart the waker's service on the synap installed now (waits for work it started; --now restarts anyway)
   - [`synap waker uninstall`](#synap-waker-uninstall) — Remove the waker's service from this computer
 - [`synap box`](#synap-box) — Run scripts in fresh isolated boxes on this computer (run box provisioner)
   - [`synap box serve`](#synap-box-serve) — Lease queued box runs from the pod and run each in a fresh box
@@ -1862,7 +1863,7 @@ Start this computer's agents when work is handed to them (the pod's "Wakes agent
 | `--once` | Ask once, start what is due, wait for those workers, exit |  |
 | `--protocols <list>` | Passed to every worker it starts: code, work-folder (comma-separated) |  |
 
-Subcommands: [`install`](#synap-waker-install), [`status`](#synap-waker-status), [`uninstall`](#synap-waker-uninstall)
+Subcommands: [`install`](#synap-waker-install), [`status`](#synap-waker-status), [`restart`](#synap-waker-restart), [`uninstall`](#synap-waker-uninstall)
 
 ## `synap waker install`
 
@@ -1883,6 +1884,18 @@ Show the waker service and what the pod says for this computer
 | Option | Description | Default |
 |---|---|---|
 | `--json` | Output as JSON |  |
+
+## `synap waker restart`
+
+```
+synap waker restart [options]
+```
+
+Restart the waker's service on the synap installed now (waits for work it started; --now restarts anyway)
+
+| Option | Description | Default |
+|---|---|---|
+| `--now` | Restart even while work the waker started is running |  |
 
 ## `synap waker uninstall`
 
