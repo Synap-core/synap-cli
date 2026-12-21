@@ -2058,16 +2058,12 @@ async function processCorpusImport(
   const label = `corpus:${source} (${mappedItems.length} files)`;
   const itemCount = mappedItems.length;
 
-  // The enqueue payload the pod builds is {userId, workspaceId, source, items}
-  // (hub-protocol/rest/capture.ts) — projectId and sessionId are accepted by the
-  // schema and then DROPPED before the job. Warn rather than let a passed flag
-  // vanish: on this path they genuinely do not apply.
-  if (!opts.json && (projOverride || sessionId)) {
-    const dropped = [projOverride ? "--project" : null, sessionId ? "--session" : null]
-      .filter(Boolean)
-      .join(" and ");
+  // --project does not apply here (the pod's enqueue takes no project). --session
+  // does: it rides the body as the run's explicit session. Without it the pod
+  // opens a top-level run, whatever session this terminal is tagged with.
+  if (!opts.json && projOverride) {
     log.warn(
-      `  ${dropped} ${projOverride && sessionId ? "do" : "does"} not apply to an import this size ` +
+      `  --project does not apply to an import this size ` +
         `(${CORPUS_THRESHOLD} or more notes). Set the project when you review it.`
     );
   }
@@ -2079,6 +2075,7 @@ async function processCorpusImport(
     aiStructure: batchReadsWithAi({ ai: opts.ai, source, fileCount: itemCount }),
     ...(workspaceId ? { workspaceId } : {}),
     ...(sourceRootId ? { sourceRootId } : {}),
+    ...(sessionId ? { sessionId } : {}),
   };
   // The whole corpus is ONE request: over the door's cap it is a 413 after the
   // upload. Refuse it here, before any byte is sent (the caller reports it).
