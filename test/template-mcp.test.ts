@@ -109,11 +109,13 @@ spec:
     expect(readAgentTemplateWake("hermes", root)?.mcp).toEqual(HERMES);
   });
 
-  it("agents add writes it only for a type whose catalog template declares one (the installed catalog)", () => {
+  it("agents add writes it only for a type whose catalog template declares one (the installed catalog)", async () => {
+    const down = (async () => { throw new Error("offline"); }) as never;
+    const pod = { podUrl: "https://pod.me.synap.live", apiKey: "ck" };
     // claude-code's template declares no spec.mcp (its config is written by its own installer): nothing to do.
-    expect(writeTemplateMcpFor("claude-code", "https://pod.me.synap.live", "k", home)).toBeNull();
+    expect(await writeTemplateMcpFor("claude-code", pod, "k", home, down)).toBeNull();
     // A type the catalog does not name: nothing to do.
-    expect(writeTemplateMcpFor("acme-bot", "https://pod.me.synap.live", "k", home)).toBeNull();
+    expect(await writeTemplateMcpFor("acme-bot", pod, "k", home, down)).toBeNull();
   });
 });
 

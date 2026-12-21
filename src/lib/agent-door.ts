@@ -49,7 +49,9 @@ import {
 } from "./targets.js";
 import { addAgent, type AgentProfile } from "./agents-config.js";
 import os from "node:os";
-import { agentTemplateFor, readAgentTemplateWake } from "./agent-template.js";
+import { agentTemplateFor } from "./agent-template.js";
+import { readTemplateMcp } from "./template-read.js";
+import type { FetchLike } from "./host/wire.js";
 import { writeTemplateMcp } from "./template-mcp.js";
 
 // ─── Plan (pure) ──────────────────────────────────────────────────────────────
@@ -391,7 +393,7 @@ export async function createCustomAgent(
 
   // A catalog agent template that says where its program reads MCP servers (`spec.mcp`, e.g. Hermes's
   // ~/.hermes/config.yaml) gets the pod's server written there: connected with no hand edit.
-  const written = writeTemplateMcpFor(agentType, pod.podUrl, hubApiKey);
+  const written = await writeTemplateMcpFor(agentType, pod, hubApiKey);
 
   // No CONTEXT.md wizard here: for a custom agent it wrote
   // ~/.synap/contexts/<type>.md, which no client reads, and its template prompt
@@ -413,19 +415,22 @@ export async function createCustomAgent(
  * catalog template declares where it lives (`spec.mcp`). `null` = the template
  * declares none (nothing to do); `false` = it could not be written (said).
  */
-export function writeTemplateMcpFor(
+export async function writeTemplateMcpFor(
   agentType: string,
-  podUrl: string,
+  pod: { podUrl: string; apiKey: string },
   hubApiKey: string,
-  home: string = os.homedir()
-): string | null | false {
+  home: string = os.homedir(),
+  fetchImpl: FetchLike = fetch
+): Promise<string | null | false> {
   const slug = agentTemplateFor(agentType);
   if (!slug) return null;
   try {
-    const mcp = readAgentTemplateWake(slug)?.mcp;
+    // The pod is the source; this synap's bundled copy answers only when the pod cannot, and says so.
+    const { mcp, note } = await readTemplateMcp(slug, { podUrl: pod.podUrl, computerKey: pod.apiKey, fetchImpl });
+    if (note) log.warn(note);
     if (!mcp) return null;
     // One name and one url, the ones a worker's start writes too (`writeTemplateMcp`): the key's own grant scopes it.
-    const { file, change } = writeTemplateMcp(mcp, { home, podUrl, apiKey: hubApiKey });
+    const { file, change } = writeTemplateMcp(mcp, { home, podUrl: pod.podUrl, apiKey: hubApiKey });
     log.success(`${change === "unchanged" ? "Already in" : change === "added" ? "Added to" : "Updated in"} ${slug}'s MCP config: ${file} (0600)`);
     return file;
     // empty-ok: `false` IS the failure (said in the catch); the caller still prints the key card, then exits 1.
