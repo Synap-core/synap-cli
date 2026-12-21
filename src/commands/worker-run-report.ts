@@ -260,6 +260,14 @@ export function lastChars(text: string, max: number): string {
   return chars.length > max ? chars.slice(-max).join("") : text;
 }
 
+/**
+ * The reason a launch the pod refused (a held refusal, only the person lifts it) is reported with:
+ * `<CODE>: <message>` on one line, at most 300 characters (`X-Synap-Run-Reason`). The pod reads the code before the colon.
+ */
+export function heldReason(code: string, message: string): string {
+  return cutLine(`${code}: ${message.replace(/\s+/g, " ").trim()}`, 300);
+}
+
 /** The one room line a verdict becomes. */
 export function verdictRoomLine(v: { status: VerdictStatus; sentence: string }): string {
   return `Result: ${v.status}${v.sentence ? ` — ${v.sentence}` : ""}`;

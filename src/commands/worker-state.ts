@@ -11,7 +11,7 @@ import path from "node:path";
 import { writeSecretFile } from "../lib/atomic-file.js";
 import { sameProcess } from "../lib/process-group.js";
 import type { PendingSettle } from "./worker-run-report.js";
-import { ENDED_REWAKE_MS, REWAKE_MS } from "./worker-timeouts.js";
+import { ENDED_REWAKE_MS, REFUSED_MAX_MS, REWAKE_MS } from "./worker-timeouts.js";
 
 /**
  * `code`: a git worktree, a `devbox/<id>` branch, a draft PR, room `QUESTION:`s.
@@ -125,7 +125,7 @@ export interface RunRecord {
    * `endedSessionIds`). Cleared by the next launch. A stamp from before `mark` carries `resume` only.
    * `transient`: a fresh run is due but waits (no Claude account with room): the stamp lapses on every pod.
    */
-  endedSaid?: { saidAt: string; checkedAt: string; resume?: true; mark?: string; transient?: true };
+  endedSaid?: { saidAt: string; checkedAt: string; resume?: true; mark?: string; transient?: true; silent?: true };
   /** The latest launch's end, not yet recorded on the pod (`settle`): retried each tick until it lands. */
   unsettled?: PendingSettle;
   /** When the latest end was recorded on the pod. */
@@ -141,20 +141,37 @@ export interface RefusedRecord {
   protocol: WorkerProtocol;
   /** Absent: refused by protocol. `github`: code work the pod refused a GitHub pass (never the person's login). */
   why?: "github";
-  /** When it was refused; it stands for {@link REWAKE_MS} from then (`refusalStands`). */
+  /** When it was refused; it stands for {@link refusalHoldMs} from then (`refusalStands`). */
   at: string;
+  /** `github`: the refusal's code (the Control Plane's `cpCode` when it names one); a changed code restarts the back-off. */
+  code?: string;
+  /** `github`: refusals of the same code in a row (1 when absent): the hold doubles per one, see {@link refusalHoldMs}. */
+  tries?: number;
+  /** `github`: the pod's {@link wakeMark} of the session when refused; a moved mark ends the hold at once. */
+  mark?: string;
 }
 
 /**
- * A refusal stands for REWAKE_MS (the waker's re-wake period) from when it was
- * said; then the session is read again, since its protocol may have changed (a
+ * How long a refusal stands: REWAKE_MS, doubled per consecutive refusal of the same code
+ * (15 min, 30, 60, 120, then {@link REFUSED_MAX_MS}).
+ */
+export function refusalHoldMs(r: Pick<RefusedRecord, "tries">): number {
+  const tries = Math.max(1, Math.floor(r.tries ?? 1));
+  return Math.min(REWAKE_MS * 2 ** Math.min(tries - 1, 20), REFUSED_MAX_MS);
+}
+
+/**
+ * A refusal stands for {@link refusalHoldMs} (REWAKE_MS, the waker's re-wake period, doubled per
+ * consecutive refusal of the same code) from when it was said, and ends at once when the pod's
+ * mark of the session (`mark`, as the caller sees it now) is not the one it was refused under; then the session is read again, since its protocol may have changed (a
  * playbook attached later), and refused again, re-stamped, if it is still not
  * this worker's. An unreadable time does not stand.
  */
-export function refusalStands(r: Pick<RefusedRecord, "at"> | undefined, now: number): boolean {
+export function refusalStands(r: Pick<RefusedRecord, "at" | "tries" | "mark"> | undefined, now: number, mark?: string): boolean {
   if (!r) return false;
+  if (r.mark !== undefined && mark !== undefined && r.mark !== mark) return false;
   const at = Date.parse(r.at);
-  return Number.isFinite(at) && now - at < REWAKE_MS;
+  return Number.isFinite(at) && now - at < refusalHoldMs(r);
 }
 
 export interface WorkerState {
@@ -234,6 +251,18 @@ export function refusedSessionIds(agent: string, takes: ReadonlySet<WorkerProtoc
   const refused = loadState(agent).refused ?? {};
   const wouldRefuse = (r: RefusedRecord) => r.why === "github" || !takes.has(r.protocol);
   return new Set(Object.keys(refused).filter((id) => wouldRefuse(refused[id]) && refusalStands(refused[id], now)));
+}
+
+/**
+ * The pod's mark ({@link wakeMark}) each GitHub refusal that stands was made under: session id → mark. The waker
+ * wakes the agent for such a session at once when the pod's mark is no longer that one, whatever the back-off.
+ */
+export function refusedMarks(agent: string, now: number = Date.now()): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const [id, r] of Object.entries(loadState(agent).refused ?? {})) {
+    if (r.why === "github" && r.mark !== undefined && refusalStands(r, now)) out.set(id, r.mark);
+  }
+  return out;
 }
 
 /**
@@ -329,4 +358,38 @@ export function saveState(agent: string, state: WorkerState): void {
   const tmp = path.join(dir, "state.json.tmp");
   writeSecretFile(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, path.join(dir, "state.json"));
+}
+
+// ─── the waker's memory ───────────────────────────────────────────────────────
+
+/** What the waker remembers of the agents it woke, per agent user id (see `WokenRecord` in waker.ts). */
+export type WakerWoken = Record<string, { sessions: string[]; at: number; marks?: Record<string, string>; unlaunched?: string[] }>;
+
+export function wakerWokenFile(home: string = os.homedir()): string {
+  return path.join(home, ".synap", "waker", "woken.json");
+}
+
+/** The waker's memory as the last process saved it; none (or an unreadable file) is an empty memory: every handed session is then fresh. */
+export function loadWakerWoken(file: string = wakerWokenFile()): WakerWoken {
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const out: WakerWoken = {};
+    for (const [id, r] of Object.entries(raw as Record<string, WakerWoken[string]>)) {
+      if (r && Array.isArray(r.sessions) && typeof r.at === "number") out[id] = r;
+    }
+    return out;
+  // empty-ok: no memory is the first start
+  } catch {
+    return {};
+  }
+}
+
+/** Writes the waker's memory whole, by a temp file and a rename (the state file's way), so a stop mid-write never leaves half of it. */
+export function saveWakerWoken(woken: WakerWoken, file: string = wakerWokenFile()): void {
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = `${file}.tmp`;
+  writeSecretFile(tmp, JSON.stringify(woken, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, file);
 }

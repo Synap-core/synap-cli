@@ -128,6 +128,30 @@ describe("a handed session whose run here ended long ago", () => {
     expect([...endedSessionIds(AGENT).keys()]).toEqual([S]);
   });
 
+  it("a DONE run the pod heard end, quiet since: stamped at once and silently (no room line yet), so the waker stops waking it; a failed one is not", async () => {
+    const mark = { id: S, goal: "g", handedAt: "2026-12-01T00:00:00.000Z" };
+    saveState(AGENT, {
+      runs: {
+        [S]: ended({
+          finishedAt: new Date(Date.now() - 60_000).toISOString(),
+          settledAt: new Date(Date.now() - 50_000).toISOString(),
+          claimedAt: "2026-11-30T00:00:00.000Z",
+        }),
+      },
+    });
+    const p = pod([], mark);
+    await mk(p).tick();
+    expect(p.posts()).toHaveLength(0);
+    expect(endedSessionIds(AGENT, Date.now(), false).get(S)).toBe(wakeMark(mark));
+    expect(loadState(AGENT).runs[S]!.endedSaid?.silent).toBe(true);
+
+    saveState(AGENT, {
+      runs: { [S]: ended({ status: "failed", finishedAt: new Date(Date.now() - 60_000).toISOString(), settledAt: new Date(Date.now() - 50_000).toISOString() }) },
+    });
+    await mk(pod([], mark)).tick();
+    expect(loadState(AGENT).runs[S]!.endedSaid).toBeUndefined();
+  });
+
   it("a run with no conversation to resume: its room is not read, and its line never says nothing came in", async () => {
     saveState(AGENT, { runs: { [S]: ended({ claudeSessionId: undefined }) } });
     const p = pod();

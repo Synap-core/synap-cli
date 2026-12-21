@@ -42,7 +42,7 @@ import { liveHolder, takeProcessFile } from "../lib/process-group.js";
 import { cliOutdatedOf, CliOutdatedError, OUTDATED_POLL_MS } from "../lib/cli-outdated.js";
 import { parseInterval, REWAKE_MS } from "./worker-timeouts.js";
 import { TRUSTED_FOLDERS_ENV, WAKER_HOSTS_ENV, WOKEN_FOR_ENV } from "./waker-env.js";
-import { liveRunsHere, refusedSessionIds, wakeMark } from "./worker-state.js";
+import { liveRunsHere, loadWakerWoken, refusedMarks, refusedSessionIds, saveWakerWoken, wakeMark } from "./worker-state.js";
 import { outputTail, scrubRunOutput } from "./worker-run-report.js";
 import { itemIdempotencyKey } from "../lib/idempotency-key.js";
 import { ERROR_MARK } from "../utils/logger.js";
@@ -248,6 +248,8 @@ export function planWakes(
     woken: Map<string, WokenRecord>;
     now: number;
     refused?: ReadonlyMap<string, ReadonlySet<string>>;
+    /** Per agent, the mark a GitHub refusal was made under: a session whose mark moved is not skipped. */
+    refusedMarks?: ReadonlyMap<string, ReadonlyMap<string, string>>;
     ended?: ReadonlyMap<string, ReadonlyMap<string, string>>;
     longPoll?: boolean;
   }
@@ -256,9 +258,10 @@ export function planWakes(
   if (!list.wakesAgents) return plan;
   for (const a of list.agents) {
     const refused = ctx.refused?.get(a.agentUserId);
+    const refusedMarks = ctx.refusedMarks?.get(a.agentUserId);
     const ended = ctx.ended?.get(a.agentUserId);
     const sessions = a.sessions.filter(
-      (s) => s.running !== true && !refused?.has(s.id) && !(ended?.has(s.id) && ended.get(s.id) === wakeMark(s))
+      (s) => s.running !== true && !(refused?.has(s.id) && !(refusedMarks?.has(s.id) && refusedMarks.get(s.id) !== wakeMark(s))) && !(ended?.has(s.id) && ended.get(s.id) === wakeMark(s))
     );
     if (!sessions.length || ctx.running.has(a.agentUserId)) continue;
     const name = ctx.saved.get(a.agentUserId);
@@ -326,6 +329,18 @@ export interface WakerDeps {
   saved?: () => Map<string, string>;
   /** The sessions a saved agent's worker refused by protocol (its state file); THROWS when that cannot be read. */
   refused?: (name: string) => ReadonlySet<string>;
+  /**
+   * The pod's mark ({@link wakeMark}) each GitHub refusal that stands was made under (the worker's `refusedMarks`):
+   * a session whose mark has moved is woken at once, whatever the refusal's back-off. THROWS when it cannot be read.
+   */
+  refusedMarks?: (name: string) => ReadonlyMap<string, string>;
+  /**
+   * What the waker remembered of the agents it woke, as the last waker process saved it (`loadWakerWoken`): a restart
+   * is then not "fresh" for every handed session. Absent: no memory kept.
+   */
+  loadWoken?: () => Record<string, WokenRecord>;
+  /** Keeps the waker's memory (`saveWakerWoken`, atomic), after a tick changed it. A throw is said once, never fails a tick. */
+  saveWoken?: (woken: Record<string, WokenRecord>) => void;
   /**
    * The sessions whose run on this computer ended and was said to (its worker's `endedSessionIds`: session id →
    * its {@link wakeMark} then); THROWS when that cannot be read. `longPoll`: this poll was the pod's long-poll
@@ -432,11 +447,49 @@ export function createWaker(deps: WakerDeps): Waker {
   const running = new Map<string, Promise<number | null>>();
   const stoppers = new Map<string, () => void>();
   const woken = new Map<string, WokenRecord>();
+  try {
+    for (const [id, r] of Object.entries(deps.loadWoken?.() ?? {})) woken.set(id, r);
+  } catch (err) {
+    say(`the waker's memory could not be read (${(err as Error).message}); every handed session is new to it`);
+  }
+  let wokenSaved = JSON.stringify(Object.fromEntries(woken));
   const said = new Set<string>();
   const sayOnce = (key: string, line: string) => {
     if (said.has(key)) return;
     said.add(key);
     say(line);
+  };
+  /**
+   * Keeps the memory when it changed: only sessions the pod still hands are kept (an agent the poll names, its handed
+   * sessions; an agent the pod says it could not read is kept as it was), so it stays as small as the handed work.
+   */
+  const persistWoken = (list: WakeList) => {
+    if (!deps.saveWoken) return;
+    const handed = new Map(list.agents.map((a) => [a.agentUserId, new Set(a.sessions.map((s) => s.id))]));
+    const out: Record<string, WokenRecord> = {};
+    for (const [id, r] of woken) {
+      const keep = handed.get(id);
+      if (!keep && !list.unreadable.includes(id)) continue;
+      if (!keep) {
+        out[id] = r;
+        continue;
+      }
+      const sessions = r.sessions.filter((x) => keep.has(x));
+      out[id] = {
+        ...r,
+        sessions,
+        ...(r.marks ? { marks: Object.fromEntries(Object.entries(r.marks).filter(([k]) => keep.has(k))) } : {}),
+        ...(r.unlaunched ? { unlaunched: r.unlaunched.filter((x) => keep.has(x)) } : {}),
+      };
+    }
+    const text = JSON.stringify(out);
+    if (text === wokenSaved) return;
+    try {
+      deps.saveWoken(out);
+      wokenSaved = text;
+    } catch (err) {
+      sayOnce(`woken-save:${(err as Error).message}`, `the waker's memory could not be kept (${(err as Error).message}); a restart wakes every handed session again`);
+    }
   };
   /** "Update automatically", as the last good poll said it (a refusal may say it too). */
   let autoUpdate = false;
@@ -519,12 +572,14 @@ export function createWaker(deps: WakerDeps): Waker {
       for (const id of list.unreadable) sayOnce(`unreadable:${id}`, `the pod could not read the work handed to agent ${id}; asking again every poll`);
       const savedNow = saved();
       const refused = new Map<string, ReadonlySet<string>>();
+      const refusedMarks = new Map<string, ReadonlyMap<string, string>>();
       const ended = new Map<string, ReadonlyMap<string, string>>();
-      for (const a of deps.refused || deps.ended ? list.agents : []) {
+      for (const a of deps.refused || deps.ended || deps.refusedMarks ? list.agents : []) {
         const name = savedNow.get(a.agentUserId);
         if (!name) continue;
         try {
           if (deps.refused) refused.set(a.agentUserId, deps.refused(name));
+          if (deps.refusedMarks) refusedMarks.set(a.agentUserId, deps.refusedMarks(name));
           if (deps.ended) ended.set(a.agentUserId, deps.ended(name, longPoll));
         } catch (err) {
           // Unreadable is not "nothing refused": said, and the agent is woken as before (its worker reads the file itself).
@@ -537,7 +592,7 @@ export function createWaker(deps: WakerDeps): Waker {
         const rec = woken.get(agentUserId);
         if (rec) rec.sessions = rec.sessions.filter((id) => !ids.has(id));
       }
-      const plan = planWakes(list, { saved: savedNow, running: new Set(running.keys()), woken, now: now(), refused, ended, longPoll });
+      const plan = planWakes(list, { saved: savedNow, running: new Set(running.keys()), woken, now: now(), refused, refusedMarks, ended, longPoll });
       for (const n of plan.notSaved) sayOnce(`unsaved:${n}`, `${n} has work handed to it on this computer, but is not saved here: run \`synap agents add\` for it on this computer`);
       const started: string[] = [];
       for (const s of plan.start) {
@@ -570,6 +625,7 @@ export function createWaker(deps: WakerDeps): Waker {
             }
             // What it launched no run of is retried after REWAKE_MS; all of it when that cannot be told.
             record.unlaunched = wokenFor.filter((id) => launched === null || !launched.has(id));
+            persistWoken(list);
             // It stopped with an error: the sessions it was woken for say why, once each.
             if (why && deps.tellRoom) {
               for (const sessionId of wokenFor) {
@@ -591,6 +647,7 @@ export function createWaker(deps: WakerDeps): Waker {
         if (stop) stoppers.set(s.agentUserId, stop);
         started.push(s.name);
       }
+      persistWoken(list);
       return { wakesAgents: true, started, longPoll, paced };
     },
     async waitForWorkers() {
@@ -978,6 +1035,10 @@ export async function wakerCommand(opts: { interval?: string; once?: boolean; pr
     // Its workers take the same --protocols: a session they refused wakes nothing. A session the pod refused
     // a GitHub pass: woken again once the refusal lapses, when its worker asks the pod again.
     refused: (name) => refusedSessionIds(name, takes),
+    refusedMarks: (name) => refusedMarks(name),
+    // The waker's memory survives its restart: a session it already woke the agent for is not new to the next process.
+    loadWoken: () => loadWakerWoken(),
+    saveWoken: (woken) => saveWakerWoken(woken),
     // A session whose run here ended and was said to: not re-woken while the pod's mark is the same (endedSessionIds);
     // on a long-poll pod the stamp never lapses, since the pod moves the mark for every wake it means.
     ended: (name, longPoll) => endedSessionIds(name, Date.now(), !longPoll),

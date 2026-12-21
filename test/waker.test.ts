@@ -46,6 +46,7 @@ import {
 } from "../src/commands/waker.js";
 import { parsePlist, plistPathFor, renderPlist, type ServiceDeps } from "../src/commands/worker-service.js";
 import { REWAKE_MS } from "../src/commands/worker-timeouts.js";
+import { wakeMark } from "../src/commands/worker-state.js";
 import { serveHost, type RunnerDeps } from "../src/lib/host/lease.js";
 import { CliOutdatedError } from "../src/lib/cli-outdated.js";
 import { processCommand, processStartedAt } from "../src/lib/process-group.js";
@@ -206,6 +207,75 @@ describe("planWakes — a session a live runner already works wakes nothing (ded
     finish(0);
     await w.waitForWorkers();
     expect((await w.tick()).started).toEqual(["hermes-ct112"]);
+  });
+});
+
+describe("planWakes — a refusal's session whose pod mark moved is woken at once", () => {
+  const saved = new Map([["a-1", "hermes-ct112"]]);
+  const base = { saved, running: new Set<string>(), woken: new Map(), now: 1_000_000 };
+  const refused = new Map([["a-1", new Set(["s-1"])]]);
+  const l = list({ agents: [{ agentUserId: "a-1", name: "a", sessions: [{ id: "s-1", signalAt: "2026-12-02T00:00:00Z" }] }] });
+
+  it("the same mark stays skipped; a moved one (the person answered) wakes it, whatever the back-off", () => {
+    const same = new Map([["a-1", new Map([["s-1", wakeMark({ signalAt: "2026-12-02T00:00:00Z" })]])]]);
+    expect(planWakes(l, { ...base, refused, refusedMarks: same }).start).toEqual([]);
+    const older = new Map([["a-1", new Map([["s-1", wakeMark({ signalAt: "2026-12-01T00:00:00Z" })]])]]);
+    expect(planWakes(l, { ...base, refused, refusedMarks: older }).start.map((s) => s.reason)).toEqual(["handed s-1"]);
+  });
+});
+
+describe("createWaker — its memory survives a restart", () => {
+  const wakeList = () => pod([list({ agents: [agent("a-1", ["s-1", "gone"])] }), list({ agents: [agent("a-1", ["s-1"])] })]);
+  const mkWaker = (p: ReturnType<typeof pod>, store: { v: Record<string, unknown> }, started: string[]) =>
+    createWaker({
+      podUrl: "https://p",
+      computerKey: "k",
+      fetchImpl: p.fetchImpl,
+      saved: () => new Map([["a-1", "hermes-ct112"]]),
+      loadWoken: () => store.v as never,
+      saveWoken: (w) => void (store.v = w as never),
+      startWorker: (name) => {
+        started.push(name);
+        return { done: Promise.resolve(0) };
+      },
+      say: () => {},
+    });
+
+  it("a restarted waker does not wake the agent again for a session it already woke it for; one no longer handed is forgotten", async () => {
+    const store: { v: Record<string, unknown> } = { v: {} };
+    const started: string[] = [];
+    const first = mkWaker(wakeList(), store, started);
+    expect((await first.tick()).started).toEqual(["hermes-ct112"]);
+    await first.waitForWorkers();
+    expect(store.v).toMatchObject({ "a-1": { sessions: ["s-1", "gone"] } });
+    // The restart: a new waker over the saved memory, and the pod now hands s-1 only.
+    const second = mkWaker(pod([list({ agents: [agent("a-1", ["s-1"])] })]), store, started);
+    expect((await second.tick()).started).toEqual([]);
+    expect(started).toHaveLength(1);
+    expect((store.v["a-1"] as { sessions: string[] }).sessions).toEqual(["s-1"]); // pruned to what is handed
+  });
+
+  it("without a memory (the first start) every handed session is new", async () => {
+    const started: string[] = [];
+    const w = mkWaker(pod([list({ agents: [agent("a-1", ["s-1"])] })]), { v: {} }, started);
+    expect((await w.tick()).started).toEqual(["hermes-ct112"]);
+  });
+
+  it("a memory that cannot be kept is said once and never fails the tick", async () => {
+    const said: string[] = [];
+    const w = createWaker({
+      podUrl: "https://p",
+      computerKey: "k",
+      fetchImpl: pod([list({ agents: [agent("a-1", ["s-1"])] })]).fetchImpl,
+      saved: () => new Map([["a-1", "x"]]),
+      saveWoken: () => {
+        throw new Error("disk full");
+      },
+      startWorker: () => ({ done: Promise.resolve(0) }),
+      say: (l) => said.push(l),
+    });
+    expect((await w.tick()).started).toEqual(["x"]);
+    expect(said.join("\n")).toContain("could not be kept (disk full)");
   });
 });
 
