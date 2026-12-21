@@ -541,6 +541,32 @@ function renderHubErrorBody(err: unknown, opts: { personDoor?: string }): void {
     log.hint(next);
     return;
   }
+  // The guarded-write protocol: each refusal says whether the write ran.
+  if (err.code === HUB_WRITE_PENDING_CODE) {
+    log.error(err.detail ?? err.message);
+    log.hint("It is not lost and will not run twice: run the same command again to get its answer.");
+    return;
+  }
+  if (err.code === HUB_WRITE_LOST_CODE) {
+    log.error(err.message);
+    log.hint("Check what it made (a list or get command) before sending it again.");
+    return;
+  }
+  if (err.status === 422 && err.code === "IDEMPOTENCY_KEY_REUSED") {
+    log.error("That idempotency key already ran a different request. Nothing was changed.");
+    log.hint("Use a new key for a new write.");
+    return;
+  }
+  if (err.status === 409 && err.code === "IN_PROGRESS") {
+    log.error("The same request is still running on the pod. Nothing was written twice.");
+    log.hint("Wait a few seconds and run the same command again.");
+    return;
+  }
+  if (err.status === 503 && err.code === "WRITE_LOOKUP_FAILED") {
+    log.error("The pod could not check whether this request already ran, so it sent nothing.");
+    log.hint("Run the same command again in a moment.");
+    return;
+  }
   // Connection-class failure — the execute door returns 424 with a machine
   // `errorClass` (+ `providerRef`) precisely so it SURVIVES the pod's 5xx egress
   // sanitizer. This is client-ACTIONABLE (reconnect), not a server fault, so name
@@ -1209,7 +1235,123 @@ async function waitOutRateLimit(
 }
 
 /**
- * fetch with client pacing + automatic 429 backoff.
+ * The pod's guarded-write protocol (synap-backend `_middleware/guarded-write.ts`):
+ *  - a write carries `X-Synap-Deadline-Ms` (its timeout), so the pod answers
+ *    202 `pending` + `operationId` before this client hangs up on a write that
+ *    goes on;
+ *  - a 202 `pending`, or a 409 `IN_PROGRESS` naming an operation, is followed
+ *    through `GET /operations/:id` to the write's own answer;
+ *  - a 503 `WRITE_LOOKUP_FAILED` means NOTHING was sent: retried;
+ *  - a 422 `IDEMPOTENCY_KEY_REUSED` is terminal (see `renderHubErrorBody`).
+ */
+const DEADLINE_HEADER = "X-Synap-Deadline-Ms";
+const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+/** How long a pending write is followed before the call says it still runs. */
+export const HUB_PENDING_MAX_WAIT_MS = 60_000;
+const HUB_PENDING_POLL_START_MS = 1_000;
+const HUB_PENDING_POLL_MAX_MS = 5_000;
+/** Re-sends of a write the pod refused before sending (WRITE_LOOKUP_FAILED). */
+const HUB_LOOKUP_FAILED_MAX_RETRIES = 2;
+/** Machine code on a write the pod keeps running after this CLI stopped waiting. */
+export const HUB_WRITE_PENDING_CODE = "WRITE_PENDING";
+/** Machine code on a write whose request died on the pod before it ended. */
+export const HUB_WRITE_LOST_CODE = "WRITE_LOST";
+
+async function bodyCode(res: Response): Promise<{ code?: unknown; outcome?: unknown; operationId?: unknown } | null> {
+  // empty-ok: a body that is not JSON is not a guarded-write answer; the caller returns the response untouched and its own reader surfaces the real error
+  return (await res.clone().json().catch(() => null)) as {
+    code?: unknown;
+    outcome?: unknown;
+    operationId?: unknown;
+  } | null;
+}
+
+/**
+ * A write the pod took as pending: read its operation until it ends and
+ * return the write's OWN answer as a Response, so every caller reads it as if
+ * the first call had answered. Not pending: `res` untouched.
+ */
+async function followPendingWrite(
+  res: Response,
+  method: string,
+  path: string,
+  podUrl: string,
+  headers: Record<string, string>
+): Promise<Response> {
+  if (res.status !== 202 && res.status !== 409) return res;
+  const peek = await bodyCode(res);
+  const operationId = typeof peek?.operationId === "string" ? peek.operationId : null;
+  const pending = res.status === 202 ? peek?.outcome === "pending" : peek?.code === "IN_PROGRESS";
+  if (!pending || !operationId) return res;
+
+  const readHeaders: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lk = k.toLowerCase();
+    if (lk === "content-type" || lk === "idempotency-key" || lk === DEADLINE_HEADER.toLowerCase()) continue;
+    readHeaders[k] = v;
+  }
+  const opPath = `/operations/${operationId}`;
+  const until = Date.now() + HUB_PENDING_MAX_WAIT_MS;
+  const asked = parseInt(res.headers.get("retry-after") ?? "", 10);
+  let delay = Math.min(
+    Number.isFinite(asked) && asked > 0 ? asked * 1000 : HUB_PENDING_POLL_START_MS,
+    HUB_PENDING_POLL_MAX_MS
+  );
+  for (;;) {
+    const left = until - Date.now();
+    if (left <= 0) {
+      throw new HubError({
+        message: `Hub ${method} ${path} failed (HTTP 202): still running on the pod (operation ${operationId}); it will not run twice. Run the same command again to get its answer.`,
+        status: 202,
+        code: HUB_WRITE_PENDING_CODE,
+        detail: `still running on the pod (operation ${operationId})`,
+        rawBody: "",
+        path,
+        method,
+        podUrl: originOf(podUrl),
+      });
+    }
+    await sleep(Math.min(delay, left));
+    const opRes = await hubFetchWithRetry(
+      `${podUrl}/api/hub${opPath}`,
+      { headers: readHeaders },
+      `GET ${opPath}`,
+      15_000
+    );
+    if (!opRes.ok) {
+      throw hubError("GET", opPath, opRes.status, await opRes.text().catch((e: unknown) => `(operation reply unreadable: ${e instanceof Error ? e.message : String(e)})`), undefined, { podUrl });
+    }
+    const op = (await opRes.json()) as {
+      status?: string;
+      answer?: { status: number; contentType: string | null; body: unknown };
+    };
+    if (op.status === "lost") {
+      throw new HubError({
+        message: `Hub ${method} ${path} failed: the pod lost track of this write (operation ${operationId}); it may or may not have landed. Read what it made before sending it again.`,
+        status: 500,
+        code: HUB_WRITE_LOST_CODE,
+        detail: "the write may not have landed",
+        rawBody: "",
+        path,
+        method,
+        podUrl: originOf(podUrl),
+      });
+    }
+    if ((op.status === "done" || op.status === "failed") && op.answer) {
+      const { status, contentType, body } = op.answer;
+      const text = body === null || body === undefined ? "" : typeof body === "string" ? body : JSON.stringify(body);
+      return new Response(status === 204 || status === 205 || status === 304 ? null : text, {
+        status,
+        headers: { "Content-Type": contentType ?? "application/json" },
+      });
+    }
+    delay = Math.min(Math.round(delay * 1.5), HUB_PENDING_POLL_MAX_MS);
+  }
+}
+
+/**
+ * fetch with client pacing + automatic 429 backoff, plus the guarded-write
+ * protocol above for a write.
  *
  * The timeout signal is built per attempt: one signal made before the loop
  * would be spent by the time a 429 wait (default ~62s) ends, and every retry
@@ -1224,17 +1366,44 @@ async function hubFetchWithRetry(
   const [labelMethod, ...labelRest] = label.split(" ");
   const labelPath = labelRest.join(" ");
   const rl: RateLimitState = { attempt: 0, waitedMs: 0 };
+  const isWrite = WRITE_METHODS.has((init.method ?? "GET").toUpperCase());
+  let lookupRetries = 0;
+  // Plain-object headers only (every caller passes one): a write names its budget.
+  const callerHeaders = (init.headers ?? {}) as Record<string, string>;
+  const sendInit: Omit<RequestInit, "signal"> = isWrite
+    ? {
+        ...init,
+        headers: Object.keys(callerHeaders).some((h) => h.toLowerCase() === DEADLINE_HEADER.toLowerCase())
+          ? callerHeaders
+          : { ...callerHeaders, [DEADLINE_HEADER]: String(timeoutMs) },
+      }
+    : init;
   for (;;) {
     await acquireHubSlot();
     let res: Response;
     try {
-      res = await podFetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+      res = await podFetch(url, { ...sendInit, signal: AbortSignal.timeout(timeoutMs) });
     } catch (err) {
       if (err instanceof PodMovedError) throw err;
       throw networkError(err, url, labelMethod, labelPath, timeoutMs);
     }
-    if (res.status !== 429) return res;
-    await waitOutRateLimit(res, rl, labelMethod, labelPath, label);
+    if (res.status === 429) {
+      await waitOutRateLimit(res, rl, labelMethod, labelPath, label);
+      continue;
+    }
+    if (!isWrite) return res;
+    if (res.status === 503 && lookupRetries < HUB_LOOKUP_FAILED_MAX_RETRIES) {
+      if ((await bodyCode(res))?.code === "WRITE_LOOKUP_FAILED") {
+        lookupRetries++;
+        console.error(
+          `[hub] the pod could not check for an earlier send; nothing was sent; retrying (${label}, retry ${lookupRetries}/${HUB_LOOKUP_FAILED_MAX_RETRIES})`
+        );
+        await sleep(2_000);
+        continue;
+      }
+    }
+    const hubBase = url.includes("/api/hub") ? url.slice(0, url.indexOf("/api/hub")) : new URL(url).origin;
+    return followPendingWrite(res, labelMethod, labelPath, hubBase, callerHeaders);
   }
 }
 
