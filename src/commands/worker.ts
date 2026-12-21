@@ -2768,7 +2768,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         continue;
       }
       // An expired refusal whose session is now this worker's: it no longer stands.
-      if (state.refused?.[item.id]) delete state.refused![item.id];
+      // A GitHub refusal is kept: its code and tries are what the next refusal doubles from (a pass granted clears it).
+      if (state.refused?.[item.id] && state.refused[item.id]!.why !== "github") delete state.refused![item.id];
       const account = await pick(shape.design);
       if (account === null) continue;
       await launch(item, { kind: "fresh" }, shape.design, shape.protocol, account);

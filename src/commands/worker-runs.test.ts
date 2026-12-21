@@ -243,45 +243,37 @@ describe("a code run gets a tree folder of its own", () => {
     expect([...refusedSessionIds("w1-test", new Set(["code", "work-folder"] as const))]).toEqual([SIDS.aaaaaaaa]);
   });
 
-  it("a held refusal ends the claim `blocked` with the reason `<CODE>: <message>`; a passing failure sends no verdict", async () => {
+  /** The first tick's launch, its claim ended: the calls the worker made (a fresh state folder per test: a refusal is kept on disk). */
+  const refusedOnce = async (answer: [number, unknown]) => {
     const calls: Array<{ tool: string; headers: Record<string, string> }> = [];
-    const held = mk(
-      [SIDS.aaaaaaaa],
-      { fetchImpl: passDoor(() => [403, { code: "GITHUB_PUSH_NOT_GRANTED", error: "The person has not allowed agents to push." }]) },
-      { session: codeSession, calls, claim: { kind: "claimed", epoch: 1 } }
-    );
-    await held.worker.tick();
-    await held.worker.waitForChildren();
-    const end = calls.find((c) => c.headers["X-Synap-Runner-State"] === "ended")!;
-    expect(end.headers["X-Synap-Run-Verdict"]).toBe("blocked");
+    const { worker } = mk([SIDS.aaaaaaaa], { fetchImpl: passDoor(() => answer) }, { session: codeSession, calls, claim: { kind: "claimed", epoch: 1 } });
+    await worker.tick();
+    await worker.waitForChildren();
+    return { worker, end: calls.find((c) => c.headers["X-Synap-Runner-State"] === "ended") };
+  };
+
+  it("a held refusal ends the claim `blocked` with the reason `<CODE>: <message>`", async () => {
+    const { end } = await refusedOnce([403, { code: "GITHUB_PUSH_NOT_GRANTED", error: "The person has not allowed agents to push." }]);
+    expect(end!.headers["X-Synap-Run-Verdict"]).toBe("blocked");
     // Percent-encoded on the wire (`encodeRunReason`), `<CODE>: <message>` once decoded.
-    const reason = decodeURIComponent(end.headers["X-Synap-Run-Reason"]);
+    const reason = decodeURIComponent(end!.headers["X-Synap-Run-Reason"]!);
     expect(reason).toMatch(/^GITHUB_PUSH_NOT_GRANTED: .*not allowed agents to push/);
     expect(reason.length).toBeLessThanOrEqual(300);
+  });
 
-    // The Control Plane's own code names the refusal when the pod relays one.
-    const cpCalls: Array<{ tool: string; headers: Record<string, string> }> = [];
-    const cp = mk(
-      [SIDS.aaaaaaaa],
-      { fetchImpl: passDoor(() => [502, { code: "GITHUB_MINT_REFUSED", cpCode: "GITHUB_MINT_DISABLED", error: "off" }]) },
-      { session: codeSession, calls: cpCalls, claim: { kind: "claimed", epoch: 1 } }
-    );
-    await cp.worker.tick();
-    await cp.worker.waitForChildren();
-    expect(decodeURIComponent(cpCalls.find((c) => c.headers["X-Synap-Runner-State"] === "ended")!.headers["X-Synap-Run-Reason"]!)).toMatch(/^GITHUB_MINT_DISABLED: /);
+  it("the Control Plane's own code names a held refusal the pod relays (424 GITHUB_MINT_REFUSED + cpCode)", async () => {
+    const { end } = await refusedOnce([424, { code: "GITHUB_MINT_REFUSED", cpCode: "GITHUB_MINT_DISABLED", error: "off" }]);
+    expect(end!.headers["X-Synap-Run-Verdict"]).toBe("blocked");
+    expect(decodeURIComponent(end!.headers["X-Synap-Run-Reason"]!)).toMatch(/^GITHUB_MINT_DISABLED: /);
+  });
 
-    const transientCalls: Array<{ tool: string; headers: Record<string, string> }> = [];
-    const transient = mk(
-      [SIDS.aaaaaaaa],
-      { fetchImpl: passDoor(() => [500, { error: "boom" }]) },
-      { session: codeSession, calls: transientCalls, claim: { kind: "claimed", epoch: 1 } }
-    );
-    await transient.worker.tick();
-    await transient.worker.waitForChildren();
-    const tEnd = transientCalls.find((c) => c.headers["X-Synap-Runner-State"] === "ended")!;
-    expect(tEnd.headers["X-Synap-Run-Verdict"]).toBeUndefined();
-    expect(tEnd.headers["X-Synap-Run-Reason"]).toBeUndefined();
-    expect(transient.worker.state.refused?.[SIDS.aaaaaaaa]).toBeUndefined();
+  it("a passing failure (5xx, no code) ends the claim with no verdict and keeps no refusal", async () => {
+    const { worker, end } = await refusedOnce([500, { error: "boom" }]);
+    expect(end).toBeDefined();
+    expect(end!.headers["X-Synap-Run-Verdict"]).toBeUndefined();
+    expect(end!.headers["X-Synap-Run-Reason"]).toBeUndefined();
+    expect(worker.state.refused?.[SIDS.aaaaaaaa]).toBeUndefined();
+    expect(worker.state.passRetry?.[SIDS.aaaaaaaa]?.tries).toBe(1);
   });
 
   it("the same refusal again doubles its hold (15 min, 30, 60...); another code starts over; a granted pass clears it", async () => {
