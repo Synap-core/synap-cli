@@ -823,17 +823,12 @@ program
   )
   .option(
     "--job-status <jobId>",
-    "Re-poll a background import started by an earlier run (no waiting); with --source superwhisper, a bulk store-first job"
+    "Re-poll a background import started by an earlier run (no waiting). Works for a Superwhisper job too: the job id is looked up on this computer"
   )
   .action(async (inputs: string[], opts) => {
-    if (opts.jobStatus && opts.source === "superwhisper") {
-      const { importSuperwhisperJobStatus } = await import("./lib/superwhisper-import.js");
-      await importSuperwhisperJobStatus(opts.jobStatus, opts);
-      return;
-    }
     const mod = await import("./commands/import.js");
     if (opts.jobStatus) {
-      await mod.importJobStatus(opts.jobStatus, opts);
+      await mod.importJobStatusAnySource(opts.jobStatus, opts);
       return;
     }
     await mod.importData(inputs ?? [], opts);

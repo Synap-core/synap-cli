@@ -2539,6 +2539,22 @@ function proposedForReview(
  * exist: a timeout message naming a command that does not resolve is worse than
  * no message. One GET, no waiting — it reports the current state and exits.
  */
+/**
+ * `--job-status <id>` with no need to say which kind of import it was. Two job
+ * stores exist (a corpus import, and a Superwhisper bulk upload); a job this
+ * computer's Superwhisper ledger knows is read there, any other id is a corpus
+ * job. `--source superwhisper` still forces the first, for a job started from
+ * another computer.
+ */
+export async function importJobStatusAnySource(jobId: string, opts: ImportOpts): Promise<void> {
+  const sw = await import("../lib/superwhisper-import.js");
+  if (opts.source === "superwhisper" || sw.isPendingSuperwhisperJob(jobId)) {
+    await sw.importSuperwhisperJobStatus(jobId, opts);
+    return;
+  }
+  await importJobStatus(jobId, opts);
+}
+
 export async function importJobStatus(
   jobId: string,
   opts: ImportOpts
@@ -2852,10 +2868,21 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
       console.error(chalk.dim("  e.g. synap import ./notes.md ./docs/ https://example.com/article"));
       console.error(
         chalk.dim(
-          "  e.g. synap import ~/Documents/superwhisper/recordings --source superwhisper --store-first --yes --limit 10"
+          "  e.g. synap import ~/Documents/superwhisper/recordings        (voice notes are recognised on their own)"
         )
       );
       process.exit(1);
+    }
+
+    // No --source: a folder in the Superwhisper layout is imported as one, so the
+    // person does not need to know the adapter exists. Say so, and how to opt out.
+    if (!opts.source) {
+      const { looksLikeSuperwhisper } = await import("../lib/superwhisper-import.js");
+      if (looksLikeSuperwhisper(inputs)) {
+        opts = { ...opts, source: "superwhisper" };
+        log.info("These are Superwhisper recordings: importing them as pod-wide notes, with their audio.");
+        log.dim("Add --no-with-audio to keep the transcripts only.");
+      }
     }
 
     // Superwhisper store-first: pair meta+wav → pod-wide notes (no AI structure on audio).

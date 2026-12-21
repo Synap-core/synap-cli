@@ -1440,7 +1440,8 @@ export async function turnOnAccess(
       await hubPost(`/tools/${t.id}/approve`, { approved: true }, cfg);
       turnedOn.push(t.name);
     } catch (err) {
-      refused.push({ name: t.name, reason: (err as Error).message });
+      // The pod's own sentence, not "Hub POST /tools/<id>/approve failed (HTTP 403): …".
+      refused.push({ name: t.name, reason: err instanceof HubError && err.detail ? err.detail : (err as Error).message });
     }
   }
   return { turnedOn, refused };

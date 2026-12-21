@@ -195,6 +195,38 @@ export function titleFromTranscript(
   return `Voice note ${id ?? "recording"}`;
 }
 
+/**
+ * Is this the Superwhisper recordings layout? A clip is a folder holding BOTH
+ * `meta.json` and `output.wav`; the root holds clip folders (or is one clip).
+ * Stops at the first clip, so a folder of thousands costs one directory read.
+ * Only ever reads: it never throws, and a miss means "treat it as ordinary
+ * files", never an error. Used to pick the adapter when `--source` is absent.
+ */
+export function looksLikeSuperwhisper(inputs: string[]): boolean {
+  if (inputs.length !== 1) return false;
+  const root = inputs[0];
+  const isClip = (dir: string) => existsSync(join(dir, "meta.json")) && existsSync(join(dir, "output.wav"));
+  try {
+    if (!statSync(root).isDirectory()) return false;
+    if (isClip(root)) return true;
+    for (const e of readdirSync(root, { withFileTypes: true }) as Dirent[]) {
+      if (e.isDirectory() && !e.name.startsWith(".") && isClip(join(root, e.name))) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+/**
+ * Did an earlier Superwhisper run on this computer start this job? Its id sits
+ * in the local ledger's `pendingJobs`, which is how `--job-status <id>` knows
+ * which of the two job stores to read without being told `--source`.
+ */
+export function isPendingSuperwhisperJob(jobId: string): boolean {
+  return (loadLedger().pendingJobs ?? []).some((j) => j.jobId === jobId);
+}
+
 /** Expand a Superwhisper recordings root (or a single clip dir) into units. */
 export function collectSuperwhisperUnits(root: string): SuperwhisperUnit[] {
   if (!existsSync(root)) {
