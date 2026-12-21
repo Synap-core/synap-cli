@@ -133,6 +133,46 @@ describe("hub writes follow the pod's guarded-write protocol", () => {
     expect(err?.code).toBe("WRITE_PENDING");
   });
 
+  it("a failed poll after the 202 keeps the operation id: WRITE_PENDING, not a generic error", async () => {
+    // Without the fix the poll's 503 became a generic "HTTP 503" HubError with no id.
+    script([pending, () => j({ error: "down" }, 503)]);
+    const settled = hubPost("/x", {}, cfg).then(
+      () => null,
+      (e: { code?: string; status?: number; message?: string }) => e
+    );
+    await vi.advanceTimersByTimeAsync(5_000);
+    const err = await settled;
+    expect(err?.code).toBe("WRITE_PENDING");
+    expect(err?.status).toBe(0);
+    expect(err?.message).toContain(OP);
+  });
+
+  it("a non-JSON poll body is WRITE_PENDING with the id, not a SyntaxError", async () => {
+    // Without the fix the unguarded opRes.json() threw a raw SyntaxError.
+    script([pending, () => new Response("<html>bad gateway</html>", { status: 200 })]);
+    const settled = hubPost("/x", {}, cfg).then(
+      () => null,
+      (e: { code?: string; message?: string }) => e
+    );
+    await vi.advanceTimersByTimeAsync(5_000);
+    const err = await settled;
+    expect(err?.code).toBe("WRITE_PENDING");
+    expect(err?.message).toContain(OP);
+  });
+
+  it("a 429 wait on the poll never sleeps past the remaining budget", async () => {
+    // Without the fix the poll slept the pod's 70s Retry-After (past the 60s budget) before giving up.
+    script([pending, () => j({ error: "slow" }, 429, { "Retry-After": "70" })]);
+    const settled = hubPost("/x", {}, cfg).then(
+      () => null,
+      (e: { code?: string }) => e
+    );
+    await vi.advanceTimersByTimeAsync(62_000);
+    const err = await settled;
+    expect(err?.code).toBe("WRITE_PENDING");
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("retries a 503 WRITE_LOOKUP_FAILED (nothing was sent), once it clears", async () => {
     script([() => j({ code: "WRITE_LOOKUP_FAILED", outcome: "not_sent" }, 503), () => j({ ok: 1 }, 200)]);
     const p = hubPost("/x", {}, cfg);
