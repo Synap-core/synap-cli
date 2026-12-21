@@ -20,6 +20,8 @@ export const DEFAULT_CLAUDE_RUN_TIMEOUT_MS = 180 * 60_000;
  * pod without the long-poll only: a pod with it moves the session's mark for every wake it means.
  */
 export const REWAKE_MS = 15 * 60_000;
+/** The longest a GitHub refusal stands: REWAKE_MS doubled per consecutive refusal of the same code, capped here (15, 30, 60, 120, 240 min). */
+export const REFUSED_MAX_MS = 240 * 60_000;
 
 /**
  * A code session whose GitHub pass failed for a passing reason (a rate limit, a 5xx, the network) is not

@@ -93,6 +93,7 @@ import {
   outputTail,
   pendingSettle,
   RUN_MCP_SERVER,
+  heldReason,
   runEndHeaders,
   runMcpConfig,
   scrubRunOutput,
@@ -111,6 +112,7 @@ import {
   wakeMark,
   workerPidFile,
   WORKER_PROTOCOLS,
+  type RefusedRecord,
   type RunRecord,
   type WorkerProtocol,
   type WorkerState,
@@ -1819,10 +1821,13 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
    * state `ended`, no verdict), so its claim holds the session no more. A failed report is said in the log; the
    * claim then lapses with its process's live window.
    */
-  const endClaim = async (sessionId: string, proc: string) => {
+  const endClaim = async (sessionId: string, proc: string, held?: { code: string; message: string }) => {
     try {
       const program = engine.kind === "program" ? engine.template : undefined;
-      const r = await deps.mcp.call("synap_get_session", { sessionId, detail: "lean" }, { headers: runEndHeaders({ process: proc, sessionId, program }, runnerMode) });
+      // A held refusal (only the person lifts it) ends `blocked`, its reason `<CODE>: <message>`: the pod stores the
+      // code. A passing one sends no verdict: the launch is asked again.
+      const verdict = held ? { status: "blocked" as const, sentence: heldReason(held.code, held.message) } : undefined;
+      const r = await deps.mcp.call("synap_get_session", { sessionId, detail: "lean" }, { headers: runEndHeaders({ process: proc, sessionId, program, verdict }, runnerMode) });
       if (r.isError) throw new Error(r.text.slice(0, 160));
     } catch (err) {
       log(`session ${sessionId}: its claim could not be ended (${(err as Error).message}); it lapses on its own`);
@@ -1849,10 +1854,16 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       await startGithub().ready;
       const token = await source.get();
       if (state.passRetry?.[sessionId]) delete state.passRetry[sessionId];
+      // A pass granted ends the back-off of a refusal that stood (the next one starts again at REWAKE_MS).
+      refusedNow.delete(sessionId);
+      if (state.refused?.[sessionId]?.why === "github") {
+        delete state.refused[sessionId];
+        save();
+      }
       return { token, source, admitted: (p) => void (pass = p) };
     } catch (err) {
-      await endClaim(sessionId, proc);
       const refusal = err instanceof GithubPassError ? err : undefined;
+      await endClaim(sessionId, proc, refusal?.personLifts ? { code: refusal.cpCode ?? refusal.code ?? "GITHUB_MINT_REFUSED", message: refusal.message } : undefined);
       if (refusal && (refusal.code === "RUN_SUPERSEDED" || refusal.personLifts)) {
         if (state.passRetry?.[sessionId]) delete state.passRetry[sessionId];
         if (refusal.personLifts) await refuse(sessionId, protocol, undefined, "github", refusal);
@@ -2516,9 +2527,11 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
    * again by the next process. Once it expires the session is read again and,
    * still not this worker's, refused again (the room post is deduped by its key).
    */
-  const refusedNow = new Map<string, { at: string; why?: "github" }>();
+  const refusedNow = new Map<string, RefusedRecord>();
+  /** What the pod said of each handed session at this tick ({@link wakeMark}): a GitHub refusal ends at once when it moves. */
+  const marks = new Map<string, string>();
   const isRefused = (sessionId: string) =>
-    refusalStands(state.refused?.[sessionId], now()) || refusalStands(refusedNow.get(sessionId), now());
+    refusalStands(state.refused?.[sessionId], now(), marks.get(sessionId)) || refusalStands(refusedNow.get(sessionId), now(), marks.get(sessionId));
   const refuse = async (
     sessionId: string,
     protocol: WorkerProtocol,
@@ -2527,9 +2540,20 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     refusal?: GithubPassError
   ) => {
     if (isRefused(sessionId)) return;
-    refusedNow.set(sessionId, { at: iso(), ...(why === "github" ? { why } : {}) });
+    // The same code again (the hold lapsed, or the pod's mark moved and it still refuses) doubles the hold;
+    // another code, or a first one, starts at REWAKE_MS.
+    const code = refusal ? (refusal.cpCode ?? refusal.code) : undefined;
+    const prev = state.refused?.[sessionId];
+    const tries = why === "github" && code && prev?.why === "github" && prev.code === code ? (prev.tries ?? 1) + 1 : 1;
+    const mark = marks.get(sessionId);
+    const record: RefusedRecord = {
+      protocol,
+      at: iso(),
+      ...(why === "github" ? { why, ...(code ? { code } : {}), tries, ...(mark !== undefined ? { mark } : {}) } : {}),
+    };
+    refusedNow.set(sessionId, record);
     const keep = () => {
-      (state.refused ??= {})[sessionId] = { protocol, at: iso(), ...(why === "github" ? { why } : {}) };
+      (state.refused ??= {})[sessionId] = record;
       save();
     };
     if (why === "github") {
@@ -2553,10 +2577,22 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
    * failed stamps nothing: the next look tries again.
    */
   const noteEnded = async (item: HandedItem, rec: RunRecord, why: EndedWhy) => {
-    if (!endedHere(rec, now(), item)) return;
     // What the pod said of the session at this look: the waker wakes the agent again once it differs.
     const resume = { ...(item.resume === true ? { resume: true as const } : {}), mark: wakeMark(item) };
-    if (!rec.endedSaid) {
+    if (!endedHere(rec, now(), item)) {
+      // A run that finished DONE and whose end the pod heard, with nothing new for it: stamped now, silently (no room
+      // line yet; that waits for ENDED_SAY_AFTER_MS), so the waker does not wake the agent for it for a day, and every
+      // restart of it. A failed run is not stamped: it may be relaunched.
+      if (rec.status === "done" && rec.finishedAt && rec.settledAt && !reHanded(rec, item) && !rec.endedSaid) {
+        rec.endedSaid = { saidAt: iso(), checkedAt: iso(), silent: true, ...resume };
+        save();
+      } else if (rec.endedSaid?.silent && rec.status === "done") {
+        rec.endedSaid = { ...rec.endedSaid, checkedAt: iso(), ...resume };
+        save();
+      }
+      return;
+    }
+    if (!rec.endedSaid || rec.endedSaid.silent) {
       const line = endedRoomLine(rec, deps.computerName ?? "this computer", why);
       if (!(await postRoomLine(item.id, line, `worker-ended:${agent}:${item.id}:${rec.process ?? ""}`))) return;
       log(`session ${item.id}: its run here ended ${rec.finishedAt} and starts nothing here (${why}); said once in its room, and the waker stops re-waking it for this`);
@@ -2677,6 +2713,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     // 0. Run ends the pod has not heard yet (a write that failed, a restart mid-write): retried.
     for (const rec of Object.values(state.runs)) if (rec.unsettled) await settleOwed(rec);
     const items = parseHandedToYou(res);
+    marks.clear();
+    for (const i of items) marks.set(i.id, wakeMark(i));
     await watch();
     const free = () => maxParallel - active();
     const handed = new Map(items.map((i) => [i.id, i]));

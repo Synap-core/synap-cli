@@ -243,6 +243,76 @@ describe("a code run gets a tree folder of its own", () => {
     expect([...refusedSessionIds("w1-test", new Set(["code", "work-folder"] as const))]).toEqual([SIDS.aaaaaaaa]);
   });
 
+  it("a held refusal ends the claim `blocked` with the reason `<CODE>: <message>`; a passing failure sends no verdict", async () => {
+    const calls: Array<{ tool: string; headers: Record<string, string> }> = [];
+    const held = mk(
+      [SIDS.aaaaaaaa],
+      { fetchImpl: passDoor(() => [403, { code: "GITHUB_PUSH_NOT_GRANTED", error: "The person has not allowed agents to push." }]) },
+      { session: codeSession, calls, claim: { kind: "claimed", epoch: 1 } }
+    );
+    await held.worker.tick();
+    const end = calls.find((c) => c.headers["X-Synap-Runner-State"] === "ended")!;
+    expect(end.headers["X-Synap-Run-Verdict"]).toBe("blocked");
+    // Percent-encoded on the wire (`encodeRunReason`), `<CODE>: <message>` once decoded.
+    const reason = decodeURIComponent(end.headers["X-Synap-Run-Reason"]);
+    expect(reason).toMatch(/^GITHUB_PUSH_NOT_GRANTED: .*not allowed agents to push/);
+    expect(reason.length).toBeLessThanOrEqual(300);
+
+    // The Control Plane's own code names the refusal when the pod relays one.
+    const cpCalls: Array<{ tool: string; headers: Record<string, string> }> = [];
+    const cp = mk(
+      [SIDS.aaaaaaaa],
+      { fetchImpl: passDoor(() => [502, { code: "GITHUB_MINT_REFUSED", cpCode: "GITHUB_MINT_DISABLED", error: "off" }]) },
+      { session: codeSession, calls: cpCalls, claim: { kind: "claimed", epoch: 1 } }
+    );
+    await cp.worker.tick();
+    expect(decodeURIComponent(cpCalls.find((c) => c.headers["X-Synap-Runner-State"] === "ended")!.headers["X-Synap-Run-Reason"]!)).toMatch(/^GITHUB_MINT_DISABLED: /);
+
+    const transientCalls: Array<{ tool: string; headers: Record<string, string> }> = [];
+    const transient = mk(
+      [SIDS.aaaaaaaa],
+      { fetchImpl: passDoor(() => [500, { error: "boom" }]) },
+      { session: codeSession, calls: transientCalls, claim: { kind: "claimed", epoch: 1 } }
+    );
+    await transient.worker.tick();
+    const tEnd = transientCalls.find((c) => c.headers["X-Synap-Runner-State"] === "ended")!;
+    expect(tEnd.headers["X-Synap-Run-Verdict"]).toBeUndefined();
+    expect(tEnd.headers["X-Synap-Run-Reason"]).toBeUndefined();
+    expect(transient.worker.state.refused?.[SIDS.aaaaaaaa]).toBeUndefined();
+  });
+
+  it("the same refusal again doubles its hold (15 min, 30, 60...); another code starts over; a granted pass clears it", async () => {
+    let t = Date.now();
+    let answer: [number, unknown] = [403, { code: "GITHUB_PUSH_NOT_GRANTED", error: "x" }];
+    const asked: Array<{ url: string; body: unknown }> = [];
+    const { worker } = mk(
+      [SIDS.aaaaaaaa],
+      { now: () => t, fetchImpl: passDoor(() => answer, asked) },
+      { session: codeSession, claim: { kind: "claimed", epoch: 1 } }
+    );
+    const sid = SIDS.aaaaaaaa;
+    await worker.tick();
+    expect(worker.state.refused?.[sid]).toMatchObject({ why: "github", code: "GITHUB_PUSH_NOT_GRANTED", tries: 1 });
+    t += REWAKE_MS + 1_000; // the first hold (15 min) lapsed: asked again, refused again
+    await worker.tick();
+    expect(asked).toHaveLength(2);
+    expect(worker.state.refused?.[sid]?.tries).toBe(2);
+    t += REWAKE_MS + 1_000; // 15 min into a 30 min hold: not asked
+    await worker.tick();
+    expect(asked).toHaveLength(2);
+    expect([...refusedSessionIds("w1-test", new Set(["code", "work-folder"] as const), t)]).toEqual([sid]);
+    t += REWAKE_MS; // 30 min since the second refusal: asked again
+    answer = [403, { code: "GITHUB_REPOS_NOT_GRANTED", error: "x" }];
+    await worker.tick();
+    expect(asked).toHaveLength(3);
+    expect(worker.state.refused?.[sid]).toMatchObject({ code: "GITHUB_REPOS_NOT_GRANTED", tries: 1 }); // another code: starts over
+    t += REWAKE_MS + 1_000;
+    answer = [200, { token: "ghs_x", expiresAt: new Date(t + 3600_000).toISOString() }];
+    await worker.tick();
+    await worker.waitForChildren();
+    expect(worker.state.refused?.[sid]).toBeUndefined(); // a pass granted clears it
+  });
+
   it("once the refusal lapses, the session is asked again: the person lifted it, so the run starts on its pod pass", async () => {
     let t = Date.now();
     let granted = false;
