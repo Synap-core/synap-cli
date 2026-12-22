@@ -61,6 +61,21 @@ describe("readTemplateMcp: the pod first", () => {
     expect(got.mcp).toBeNull();
     expect(got.note).toMatch(/bundled with this synap.*outside ~\/\.hermes\//);
   });
+
+  it("allows agy (Antigravity) to write inside ~/.gemini/config/ and ~/.gemini/antigravity/, and refuses paths outside them", async () => {
+    const agyMcp = { config: "~/.gemini/config/mcp_config.json", format: "json", key: "mcpServers", entry: "url-headers" } as const;
+    const agyServed = (mcp: unknown) => ({
+      template: { slug: "antigravity", name: "Antigravity", harness: "antigravity", mcp, wake: { program: "agy" } },
+    });
+    const ok = await readTemplateMcp("antigravity", pod(answer(200, agyServed(agyMcp))));
+    expect(ok).toEqual({ mcp: agyMcp });
+
+    for (const badPath of ["~/.gemini/other.json", "~/.ssh/authorized_keys"]) {
+      const refused = await readTemplateMcp("antigravity", pod(answer(200, agyServed({ ...agyMcp, config: badPath }))));
+      expect(refused.mcp).toBeNull();
+      expect(refused.note).toMatch(/outside ~\/\.agy\/ or ~\/\.gemini\/config\/ or ~\/\.gemini\/antigravity\//);
+    }
+  });
 });
 
 describe("writeTemplateMcpFor (synap agents add): the pod first", () => {

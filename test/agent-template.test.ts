@@ -65,6 +65,20 @@ describe("agentTemplateFor — the installed catalog names the template", () => 
     expect(agentTemplateFor("shared", t)).toBeNull();
     expect(agentTemplateFor("eve", t)).toBeNull();
   });
+
+  it("catalogTypeForSlug resolves non-reserved template slugs and unique aliases (antigravity / agy), never reserved client types", async () => {
+    const { catalogTemplateSlugs, catalogTypeForSlug, installedAgentTemplates } = await import("../src/lib/agent-template.js");
+    writeAgent("claude-code.agent.yaml", "claude-code", "claude-code", ["claude"]);
+    writeAgent("hermes.agent.yaml", "hermes", "hermes");
+    writeAgent("antigravity.agent.yaml", "antigravity", "antigravity", ["agy"]);
+    const t = installedAgentTemplates(root);
+    expect(catalogTemplateSlugs(t)).toEqual(["antigravity", "hermes"]);
+    expect(catalogTypeForSlug("antigravity", t)).toBe("antigravity");
+    expect(catalogTypeForSlug("agy", t)).toBe("antigravity");
+    expect(catalogTypeForSlug("hermes", t)).toBe("hermes");
+    expect(catalogTypeForSlug("claude-code", t)).toBeUndefined();
+    expect(catalogTypeForSlug("claude", t)).toBeUndefined();
+  });
 });
 
 describe("provisionAgentKey sends the template on the one connect request", () => {

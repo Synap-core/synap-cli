@@ -27,15 +27,17 @@ function editDistance(a: string, b: string): number {
 /**
  * The known clients closest to `name`, best first, at most 3: the same name
  * up to case and punctuation, then the names it starts, then those a few
- * typos away (at most 2, or a third of the name for a long one).
+ * typos away (at most 2, or a third of the name for a long one). `extra` adds
+ * catalog-only agent template slugs (`hermes`, `antigravity`, …) when routing
+ * `synap connect`.
  */
-export function suggestTargets(name: string): TargetName[] {
+export function suggestTargets(name: string, extra: readonly string[] = []): string[] {
   const want = squash(name);
   if (!want) return [];
-  const names = Object.keys(TARGETS) as TargetName[];
+  const names = [...new Set([...(Object.keys(TARGETS) as string[]), ...extra])];
   const exact = names.filter((n) => squash(n) === want);
   if (exact.length) return exact;
-  const scored: Array<{ n: TargetName; d: number }> = [];
+  const scored: Array<{ n: string; d: number }> = [];
   const limit = Math.max(2, Math.floor(want.length / 3));
   for (const n of names) {
     const s = squash(n);
