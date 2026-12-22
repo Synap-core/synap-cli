@@ -791,8 +791,9 @@ program
   )
   .option(
     "--source-id <id>",
-    "Stable identity of the imported folder (1-200 of A-Za-z0-9._:-). Default: derived from the folder's absolute path, " +
-      "so re-importing the same folder updates the same entities. Pass the same id if you move or rename the folder."
+    "Identity of the imported folder (1-200 of A-Za-z0-9._:-), so importing it again updates the same entries. " +
+      "Default: kept in .synap/import-source.json inside the folder (written once your pod accepts an import), " +
+      "so moving or copying the folder keeps it. An id given here is not written."
   )
   .option("--dry-run", "Preview only — do not write")
   .option("--yes", "Skip confirmation (also imports a folder's attachments without asking)")

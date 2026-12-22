@@ -53,8 +53,9 @@
  */
 
 import chalk from "chalk";
-import { readFileSync, statSync, readdirSync, existsSync, realpathSync, type Dirent } from "node:fs";
+import { readFileSync, statSync, readdirSync, existsSync, realpathSync, mkdirSync, type Dirent } from "node:fs";
 import { extname, basename, join, relative } from "node:path";
+import { readJsonStrict, writeFileAtomic } from "../lib/atomic-file.js";
 import { createHash } from "node:crypto";
 import * as readline from "node:readline/promises";
 import { stdin as input, stdout as output } from "node:process";
@@ -282,9 +283,48 @@ export function validateSourceId(id: string): string {
 }
 
 /**
- * Default id of an import root: `dir:` + 16 hex of sha256(realpath). Nothing is
- * written into the person's folder. Stable while the folder stays where it is;
- * moving or renaming it changes the id (pass `--source-id` to keep identity).
+ * The one file the import writes into the person's folder (notes are never
+ * edited): it keeps the folder's import id, so a moved or copied folder is
+ * still the same import. A dot folder, so the walk never imports it.
+ */
+const SOURCE_ID_FILE = [".synap", "import-source.json"];
+
+const SOURCE_ID_ABOUT =
+  "The id Synap uses to recognise this folder when you import it again; safe to keep.";
+
+type KeptSourceId =
+  | { state: "held"; id: string }
+  | { state: "none" }
+  | { state: "unreadable"; why: string };
+
+/** A file that cannot be read or parsed is `unreadable`, never `none`: it is not overwritten. */
+function readSourceIdFile(dir: string): KeptSourceId {
+  try {
+    const id = readJsonStrict<{ sourceId?: unknown }>(join(dir, ...SOURCE_ID_FILE))?.sourceId;
+    return typeof id === "string" && SOURCE_ROOT_ID_RE.test(id) ? { state: "held", id } : { state: "none" };
+  } catch (e) {
+    const cause = (e as { cause?: Error }).cause ?? (e as Error);
+    return { state: "unreadable", why: cause.message };
+  }
+}
+
+/** Write the id into the folder, unless its file already holds one or cannot be read. */
+function keepSourceId(dir: string, id: string, onFail: (message: string) => void): void {
+  if (readSourceIdFile(dir).state !== "none") return;
+  const file = join(dir, ...SOURCE_ID_FILE);
+  try {
+    // Default modes, not writeFileAtomic's private ones: a shared folder stays readable.
+    mkdirSync(join(dir, SOURCE_ID_FILE[0]), { recursive: true });
+    writeFileAtomic(file, JSON.stringify({ sourceId: id, about: SOURCE_ID_ABOUT }, null, 2) + "\n", { mode: 0o644 });
+  } catch (e) {
+    onFail(
+      `Could not write ${file} (${(e as Error).message}): if you move this folder, import it with --source-id ${id}.`
+    );
+  }
+}
+
+/**
+ * Id of an import root that keeps none yet: `dir:` + 16 hex of sha256(realpath).
  */
 export function deriveSourceRootId(dir: string): string {
   // `.native` returns the folder's on-disk casing: on a case-insensitive disk
@@ -295,7 +335,8 @@ export function deriveSourceRootId(dir: string): string {
 
 /**
  * The id this run sends: `--source-id` when given; else, for exactly ONE
- * directory input (whose item paths are relative to that root), the derived id.
+ * directory input (whose item paths are relative to that root), the id the
+ * folder keeps, or the derived one.
  * Several inputs or a lone file have no single root whose relative paths are
  * stable, so they send none (the pod then keeps its old per-run behaviour).
  */
@@ -315,6 +356,14 @@ export function resolveSourceRootId(
   if (URL_RE.test(only) || !existsSync(only)) return undefined;
   try {
     if (!statSync(only).isDirectory()) return undefined;
+    const kept = readSourceIdFile(only);
+    if (kept.state === "held") return kept.id;
+    if (kept.state === "unreadable") {
+      onUnreadable?.(
+        `Could not read ${join(only, ...SOURCE_ID_FILE)} (${kept.why}), so this import uses an id made from ` +
+          `the folder's path. The file was left as it is.`
+      );
+    }
     return deriveSourceRootId(only);
   } catch (e) {
     onUnreadable?.(
@@ -2053,7 +2102,8 @@ async function processCorpusImport(
   workspaceId: string | undefined,
   projOverride: string | undefined,
   sessionId: string | undefined,
-  sourceRootId?: string
+  sourceRootId: string | undefined,
+  onAccepted: () => void
 ): Promise<ItemOutcome> {
   const label = `corpus:${source} (${mappedItems.length} files)`;
   const itemCount = mappedItems.length;
@@ -2098,6 +2148,8 @@ async function processCorpusImport(
     cfg,
     60_000
   )) as EnqueueCorpusResult;
+  // Now, not after the wait: the person may close the terminal during it.
+  onAccepted();
 
   const jobId = enqueueRes.jobId ?? null;
   const finalWs = enqueueRes.workspaceId ?? workspaceId ?? null;
@@ -2250,7 +2302,9 @@ async function processBatchImport(
   sessionId: string | undefined,
   rl: readline.Interface | undefined,
   homeMap: ResolvedHomeMapEntry[] = [],
-  sourceRootId?: string
+  sourceRootId?: string,
+  /** Called once the pod has accepted the import (never on a preview). */
+  onAccepted: () => void = () => {}
 ): Promise<ItemOutcome> {
   // --home-map: each matching item carries its own space (`workspaceId`).
   const mappedItems = applyHomeMapToBatchItems(batchItems, homeMap);
@@ -2283,7 +2337,8 @@ async function processBatchImport(
       workspaceId,
       projOverride,
       sessionId,
-      sourceRootId
+      sourceRootId,
+      onAccepted
     );
   }
 
@@ -2352,6 +2407,8 @@ async function processBatchImport(
   }
 
   if (ops.length === 0) {
+    // An unchanged re-import: the pod knows this folder under this id.
+    if (reimport && !opts.dryRun) onAccepted();
     return {
       label,
       status: "empty",
@@ -2406,6 +2463,7 @@ async function processBatchImport(
   // agent refusal is read the same way.
   const filedProposalId = analyzeRes.proposalId ?? null;
   if (filedProposalId && (await callerIsAgent(cfg))) {
+    onAccepted();
     return proposedForReview(label, filedProposalId, cfg, opts, {
       workspaceId: analyzeRes.workspaceId ?? workspaceId ?? null,
       projectId: projOverride ?? null,
@@ -2444,6 +2502,7 @@ async function processBatchImport(
     )) as ImportApplyResult;
   } catch (e) {
     if (filedProposalId && isAgentReviewRejection(e)) {
+      onAccepted();
       return proposedForReview(label, filedProposalId, cfg, opts, {
         workspaceId: analyzeRes.workspaceId ?? workspaceId ?? null,
         projectId: projOverride ?? null,
@@ -2454,6 +2513,7 @@ async function processBatchImport(
     throw e;
   }
 
+  onAccepted();
   const created = applyRes.created ?? 0;
   const linked = applyRes.linked ?? 0;
   const finalWs = applyRes.workspaceId ?? analyzeRes.workspaceId ?? workspaceId ?? null;
@@ -2737,7 +2797,7 @@ function cappedList(rows: string[]): string[] {
  */
 export function importSummaryLines(
   outcomes: ItemOutcome[],
-  ctx: { podUrl: string; sourceRootId?: string; attachmentsDeclined?: number }
+  ctx: { podUrl: string; sourceRootId?: string; idKept?: boolean; attachmentsDeclined?: number }
 ): SummaryLine[] {
   const lines: SummaryLine[] = [];
   const info = (text: string) => lines.push({ level: "info", text });
@@ -2747,8 +2807,10 @@ export function importSummaryLines(
   if (ctx.sourceRootId) {
     info(`source id: ${ctx.sourceRootId}`);
     dim(
-      `A re-run with the same id updates the same entries. If you move or rename the folder, ` +
-        `pass --source-id ${ctx.sourceRootId} to keep them.`
+      `A re-run with the same id updates the same entries. ` +
+        (ctx.idKept
+          ? `The id is kept in ${SOURCE_ID_FILE.join("/")} inside the folder, so moving or copying the folder keeps it.`
+          : `If you move or rename the folder, pass --source-id ${ctx.sourceRootId} to keep them.`)
     );
   }
 
@@ -2916,12 +2978,13 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
     }
 
     let sourceRootId: string | undefined;
+    // A folder or id file that cannot be read or written is said, never swallowed.
+    const sayIdProblem = (message: string) => {
+      if (!opts.json) log.warn(message);
+      else console.error(message);
+    };
     try {
-      sourceRootId = resolveSourceRootId(inputs, opts.sourceId, (message) => {
-        // A folder that exists but cannot be read is said, never swallowed.
-        if (!opts.json) log.warn(message);
-        else console.error(message);
-      });
+      sourceRootId = resolveSourceRootId(inputs, opts.sourceId, sayIdProblem);
     } catch (e) {
       console.error(chalk.red((e as Error).message));
       process.exit(1);
@@ -3040,6 +3103,14 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
 
     // Only the batch doors (analyze / enqueue-corpus) carry the id.
     const sentSourceRootId = batchGroups.length > 0 ? sourceRootId : undefined;
+    // The folder keeps the id once the pod accepts; an explicit --source-id is not written.
+    const idFolder = opts.sourceId === undefined && sentSourceRootId ? inputs[0] : undefined;
+    let idWriteTried = false;
+    const onAccepted = () => {
+      if (!idFolder || !sentSourceRootId || opts.dryRun || idWriteTried) return;
+      idWriteTried = true;
+      keepSourceId(idFolder, sentSourceRootId, sayIdProblem);
+    };
     const outcomes: ItemOutcome[] = [];
     let attachmentsDeclined = 0;
     try {
@@ -3133,7 +3204,8 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
               sessionId,
               rl,
               homeMap,
-              sourceRootId
+              sourceRootId,
+              onAccepted
             )
           );
         } catch (e) {
@@ -3196,6 +3268,7 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
       for (const line of importSummaryLines(outcomes, {
         podUrl: cfg.podUrl,
         sourceRootId: sentSourceRootId,
+        idKept: idFolder ? readSourceIdFile(idFolder).state === "held" : false,
         attachmentsDeclined,
       })) {
         if (line.level === "warn") log.warn(`  ${line.text}`);
