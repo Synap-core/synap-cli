@@ -1161,12 +1161,22 @@ async function acquireHubSlot(): Promise<void> {
   }
 }
 
+/** A Retry-After header as ms: delta-seconds or an HTTP date; null when neither. */
+function parseRetryAfterMs(header: string | null): number | null {
+  if (!header) return null;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1_000);
+  const dateMs = Date.parse(header);
+  if (!Number.isNaN(dateMs)) return Math.max(0, dateMs - Date.now());
+  return null;
+}
+
 /**
  * The wait (ms) a pod 429 asks for, capped at 75s so a bad proxy header never
  * parks the importer. The pod sends the wait in three shapes, and this reads
- * all of them: the `Retry-After` header (seconds), a JSON body's numeric
- * `retryAfter` (hub commands door) or `cause.retryAfterSec`, and the text
- * "Retry after 60s." the key limiter writes into its message.
+ * all of them: the `Retry-After` header (seconds or an HTTP date), a JSON
+ * body's numeric `retryAfter` (hub commands door) or `cause.retryAfterSec`,
+ * and the text "Retry after 60s." the key limiter writes into its message.
  */
 export function retryAfterMs(res: Response, bodyText: string): number {
   const cap = (sec: number) =>
@@ -1175,8 +1185,8 @@ export function retryAfterMs(res: Response, bodyText: string): number {
     typeof n === "number" && Number.isFinite(n) && n > 0;
   const h = res.headers.get("retry-after");
   if (h) {
-    const sec = parseInt(h, 10);
-    if (positive(sec)) return cap(sec);
+    const ms = parseRetryAfterMs(h);
+    if (ms !== null && ms > 0) return cap(ms / 1000);
   }
   try {
     const body = JSON.parse(bodyText) as Record<string, unknown> | null;
@@ -1210,7 +1220,9 @@ async function waitOutRateLimit(
   state: RateLimitState,
   method: string,
   path: string,
-  label: string
+  label: string,
+  // Absolute time (ms) the caller's own budget ends; a wait never runs past it.
+  deadline?: number
 ): Promise<void> {
   state.attempt++;
   const bodyText = await res.text().catch(() => "");
@@ -1226,6 +1238,10 @@ async function waitOutRateLimit(
       bodyText,
       `after waiting ${Math.round(state.waitedMs / 1000)}s (rate-limited; the pod is up, try again in a minute)`
     );
+  }
+  if (deadline !== undefined && wait > deadline - Date.now()) {
+    await sleep(Math.max(0, deadline - Date.now()));
+    throw hubError(method, path, 429, bodyText, "rate-limited past this call's wait budget");
   }
   console.error(
     `[hub] rate-limited; the pod is up; retrying in ${Math.ceil(wait / 1000)}s (${label}, retry ${state.attempt}/${HUB_429_MAX_RETRIES})`
@@ -1292,43 +1308,48 @@ async function followPendingWrite(
   }
   const opPath = `/operations/${operationId}`;
   const until = Date.now() + HUB_PENDING_MAX_WAIT_MS;
-  const asked = parseInt(res.headers.get("retry-after") ?? "", 10);
-  let delay = Math.min(
-    Number.isFinite(asked) && asked > 0 ? asked * 1000 : HUB_PENDING_POLL_START_MS,
-    HUB_PENDING_POLL_MAX_MS
-  );
+  // Synthetic: no HTTP answer carries this error, so no fake HTTP status.
+  const stillPending = (why: string) =>
+    new HubError({
+      message: `Hub ${method} ${path} failed: ${why} (operation ${operationId}); it will not run twice. Check what it made (a list or get command) or run the same command again to get its answer.`,
+      status: 0,
+      code: HUB_WRITE_PENDING_CODE,
+      detail: `${why} (operation ${operationId})`,
+      rawBody: "",
+      path,
+      method,
+      podUrl: originOf(podUrl),
+    });
+  let delay = Math.min(parseRetryAfterMs(res.headers.get("retry-after")) ?? HUB_PENDING_POLL_START_MS, HUB_PENDING_POLL_MAX_MS);
+  if (delay <= 0) delay = HUB_PENDING_POLL_START_MS;
   for (;;) {
     const left = until - Date.now();
-    if (left <= 0) {
-      throw new HubError({
-        message: `Hub ${method} ${path} failed (HTTP 202): still running on the pod (operation ${operationId}); it will not run twice. Run the same command again to get its answer.`,
-        status: 202,
-        code: HUB_WRITE_PENDING_CODE,
-        detail: `still running on the pod (operation ${operationId})`,
-        rawBody: "",
-        path,
-        method,
-        podUrl: originOf(podUrl),
-      });
-    }
+    if (left <= 0) throw stillPending("still running on the pod");
     await sleep(Math.min(delay, left));
-    const opRes = await hubFetchWithRetry(
-      `${podUrl}/api/hub${opPath}`,
-      { headers: readHeaders },
-      `GET ${opPath}`,
-      15_000
-    );
-    if (!opRes.ok) {
-      throw hubError("GET", opPath, opRes.status, await opRes.text().catch((e: unknown) => `(operation reply unreadable: ${e instanceof Error ? e.message : String(e)})`), undefined, { podUrl });
-    }
-    const op = (await opRes.json()) as {
+    const budget = until - Date.now();
+    if (budget <= 0) throw stillPending("still running on the pod");
+    let op: {
       status?: string;
       answer?: { status: number; contentType: string | null; body: unknown };
     };
+    try {
+      const opRes = await hubFetchWithRetry(
+        `${podUrl}/api/hub${opPath}`,
+        { headers: readHeaders },
+        `GET ${opPath}`,
+        Math.min(15_000, budget),
+        until
+      );
+      if (!opRes.ok) throw new Error(`HTTP ${opRes.status}`);
+      op = (await opRes.json()) as typeof op;
+    } catch {
+      // The id is known: whatever went wrong reading it, the write is not lost.
+      throw stillPending("could not read its progress");
+    }
     if (op.status === "lost") {
       throw new HubError({
         message: `Hub ${method} ${path} failed: the pod lost track of this write (operation ${operationId}); it may or may not have landed. Read what it made before sending it again.`,
-        status: 500,
+        status: 0,
         code: HUB_WRITE_LOST_CODE,
         detail: "the write may not have landed",
         rawBody: "",
@@ -1361,7 +1382,8 @@ async function hubFetchWithRetry(
   url: string,
   init: Omit<RequestInit, "signal">,
   label: string,
-  timeoutMs: number
+  timeoutMs: number,
+  deadline?: number
 ): Promise<Response> {
   const [labelMethod, ...labelRest] = label.split(" ");
   const labelPath = labelRest.join(" ");
@@ -1388,7 +1410,7 @@ async function hubFetchWithRetry(
       throw networkError(err, url, labelMethod, labelPath, timeoutMs);
     }
     if (res.status === 429) {
-      await waitOutRateLimit(res, rl, labelMethod, labelPath, label);
+      await waitOutRateLimit(res, rl, labelMethod, labelPath, label, deadline);
       continue;
     }
     if (!isWrite) return res;
