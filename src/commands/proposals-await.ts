@@ -122,6 +122,8 @@ export interface AwaitProposalResult {
   outcome: ProposalOutcome;
   elapsedMs: number;
   proposal?: Record<string, unknown>;
+  /** True when the very first read already held the verdict (nothing was waited for). */
+  decidedOnFirstRead?: boolean;
 }
 
 export interface AwaitProposalOptions {
@@ -163,6 +165,7 @@ export async function awaitProposal(
       outcome: firstOutcome,
       elapsedMs: Date.now() - startedAt,
       proposal: first,
+      decidedOnFirstRead: true,
     };
   }
 
