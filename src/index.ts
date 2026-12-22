@@ -6,7 +6,7 @@
  *   npx @synap-core/cli init              Full setup: detect, harden, connect, install
  *   npx @synap-core/cli connect           Connect an AI surface to a Synap pod
  *   npx @synap-core/cli status            Show pod health and API status
- *   npx @synap-core/cli update            Show how to update the CLI
+ *   synap update                          Install the newest synap, restart the waker
  *
  * Or install globally:
  *   npm i -g @synap-core/cli
@@ -16,7 +16,6 @@
 import { Command, Option } from "commander";
 import { bootstrapPodOverride } from "./lib/pod.js";
 import { INIT_EXIT_HELP } from "./lib/init-exit.js";
-import { WAIT_HELP } from "./lib/wait-help.js";
 import { cliBuild, formatCliBuild } from "./lib/cli-build.js";
 import { CATALOG_KINDS } from "./commands/catalog.js";
 import { DEFAULT_CLAUDE_RUN_TIMEOUT_MS, DEFAULT_RUN_TIMEOUT_MS } from "./commands/worker-timeouts.js";
@@ -52,6 +51,7 @@ program
   .option("--as <duty>", "Give the agent this computer adds a duty of the pod's catalog, by slug or name (e.g. --as reviewer); one engine. List them: synap agents duties")
   .option("--duty <duty>", "The same as --as")
   .option("--json", "Print a JSON summary on stdout: {podUrl, connected, notApproved, failed, pairLink, exitCode}")
+  .option("--no-waker", "Do not install the waker service (it wakes this computer's agents and adds the agents you add in pod admin)")
   .addHelpText("after", INIT_EXIT_HELP)
   .action(async (opts) => {
     const { init } = await import("./commands/init.js");
@@ -256,25 +256,6 @@ program
   });
 
 program
-  .command("wait")
-  .description("Wait for a devbox job, a PR's checks or merge, or an Actions run; the status line shows the wait")
-  .argument("<kind>", "devbox | pr | run")
-  .argument("<target>", "devbox: <job>   pr: <owner/repo|repo>#<n>   run: <run-url|run-id>")
-  .option("--interval <duration>", "Time between probes (default devbox 30s, pr/run 60s)")
-  .option("--timeout <duration>", "Give up after this long: exit 2 (default 4h)")
-  .option("--label <text>", "What the status line calls this wait")
-  .option("--for <what>", "pr: checks (default) or merged")
-  .option("--checks <names>", "pr --for checks: only these checks, comma-separated (default: all)")
-  .option("-R, --repo <owner/repo>", "run: the repository of a bare run id")
-  .option("--host <host>", "devbox: the ssh host (default devbox)")
-  .option("--since <duration>", "devbox: also accept a run that finished this long before the wait started (default 2m)")
-  .addHelpText("after", WAIT_HELP)
-  .action(async (kind: string, target: string, opts) => {
-    const { waitCommand } = await import("./commands/wait.js");
-    await waitCommand(kind, target, opts);
-  });
-
-program
   .command("ship")
   .description("Ship this branch: refuse a wrong tree, follow a merged base, run pnpm preflight, push once, gate the sha on the devbox, open the PR, mark it ready on green, record it and hold the session")
   .option("--session <id>", "The pod session (default: HEAD's Pod-Session trailer, else the bound session)")
@@ -311,10 +292,12 @@ Never: a merge, an enqueue, --force, a push to main, HUSKY=0. A private repo (no
 
 program
   .command("update")
-  .description("Show how to update the CLI")
-  .action(async () => {
+  .description("Install the newest synap (npm install -g) and restart this computer's waker on it; never an older version than the one installed")
+  .option("--channel <channel>", "Install npm's latest (stable) or next (prerelease) version of synap. Default: latest, or the newer of latest and next when this synap is a prerelease")
+  .option("--allow-downgrade", "With --channel: install that version even when it is older than the one installed")
+  .action(async (opts: { channel?: string; allowDowngrade?: boolean }) => {
     const { update } = await import("./commands/update.js");
-    await update();
+    await update(opts);
   });
 
 program
@@ -396,6 +379,10 @@ mcp
   .action(async (opts: { url?: string }) => {
     const { mcpBridge } = await import("./commands/mcp.js");
     await mcpBridge(opts);
+    // The bridge has stopped (stdin closed, or its parent is gone): nothing else (an open stdin handle,
+    // a keep-alive socket) may hold an orphaned bridge alive.
+    process.stdout.write("", () => process.exit(0));
+    setTimeout(() => process.exit(0), 1_000).unref();
   });
 
 mcp
@@ -790,17 +777,25 @@ program
   .description(
     "Import files, folders, or URLs into the pod (AI capture pipeline, or Superwhisper store-first)"
   )
-  .option("--workspace <id|name>", "Override AI workspace routing")
+  .option(
+    "--workspace <id|name>",
+    "Import into this space (a folder or batch import never falls back to the saved default space; a single file or URL still does)"
+  )
   .option("--project <id|name>", "Override AI project routing")
   .option(
     "--home-map <pairs>",
-    "Multi-home path map: pathSubstring=workspaceNameOrId pairs " +
-      '(e.g. "Projects=Builder,Posts=Content OS"). Matched batch paths are ' +
-      "rewritten with the workspace name as the first segment so placement " +
-      "heuristics pin the right home. No product defaults."
+    "Multi-home map: folder=workspaceNameOrId pairs " +
+      '(e.g. "Projects=Builder,Posts=Content OS"). A file under that folder (whole folder names, ' +
+      'case-insensitive; "5. Projects" matches "Projects", "Reposts" does not match "Posts") ' +
+      "is sent with that space as its own workspace (checked against your key's grant). No product defaults."
+  )
+  .option(
+    "--source-id <id>",
+    "Stable identity of the imported folder (1-200 of A-Za-z0-9._:-). Default: derived from the folder's absolute path, " +
+      "so re-importing the same folder updates the same entities. Pass the same id if you move or rename the folder."
   )
   .option("--dry-run", "Preview only — do not write")
-  .option("--yes", "Skip confirmation / auto-confirm store-first")
+  .option("--yes", "Skip confirmation (also imports a folder's attachments without asking)")
   .option("--session", "Link created entities to the active session")
   .option("--json", "Output as JSON")
   .option("--pod-url <url>", "Pod URL override")
@@ -823,18 +818,17 @@ program
   .option("--concurrency <n>", "Parallel unit uploads (1–4)", (v) => parseInt(v, 10))
   .option("--no-resume", "Ignore local import ledger (re-import all)")
   .option(
+    "--no-ai",
+    "Read each file as one note, nothing drawn out of it (default: the AI structures the notes into records, documents and links)"
+  )
+  .option(
     "--job-status <jobId>",
-    "Re-poll a background import started by an earlier run (no waiting); with --source superwhisper, a bulk store-first job"
+    "Re-poll a background import started by an earlier run (no waiting). Works for a Superwhisper job too: the job id is looked up on this computer"
   )
   .action(async (inputs: string[], opts) => {
-    if (opts.jobStatus && opts.source === "superwhisper") {
-      const { importSuperwhisperJobStatus } = await import("./lib/superwhisper-import.js");
-      await importSuperwhisperJobStatus(opts.jobStatus, opts);
-      return;
-    }
     const mod = await import("./commands/import.js");
     if (opts.jobStatus) {
-      await mod.importJobStatus(opts.jobStatus, opts);
+      await mod.importJobStatusAnySource(opts.jobStatus, opts);
       return;
     }
     await mod.importData(inputs ?? [], opts);
@@ -892,7 +886,7 @@ record
   .option("--storage <folder>", "Where clips wait on this Mac (an external disk works; default ~/Synap/Recordings)")
   .option("--library <id>", "The library the clips are sent to (e.g. your Screen library's id)")
   .option("--mode <all|buffer>", "all: send every clip; buffer: keep the last minutes, send what `keep` saves")
-  .option("--default-apps", "Record the suggested apps: Claude, the Synap browser, Mail, and Gmail windows of the default browser")
+  .option("--default-apps", "Kept for scripts: the suggested apps (Claude, the Synap browser, Mail, Gmail windows of the default browser) are already the recorder's default")
   .action(async (opts) => {
     const { recordInstall } = await import("./commands/record.js");
     await recordInstall(opts);
@@ -1407,10 +1401,7 @@ const worker = program
     "--accounts <file>",
     "Claude accounts to rotate across ({version:1, reserve, accounts:[{id,label,token,design?}]}, mode 600); default ~/.config/synap-worker/accounts.json when it exists, else the environment's login"
   )
-  .option(
-    "--github-app <file>",
-    "GitHub App env file ({GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY_FILE, GITHUB_APP_INSTALLATION_ID?}, mode 600): runs' gh and git push act as that App; default ~/.config/synap-agent-app.env when it exists, else the environment's login (warned loudly)"
-  )
+  .addOption(new Option("--github-app <file>", "deprecated, ignored: each code run's GitHub pass comes from the pod").hideHelp())
   .option("--allowed-tools <list>", "Comma-separated Claude tools allowed without asking (the pod MCP server is always added)")
   .option("--skip-permissions", "Launch with --dangerously-skip-permissions instead of an allow-list")
   .option("--dry-run", "Claim and log what would launch, without launching Claude")
@@ -1458,6 +1449,16 @@ worker
   });
 
 worker
+  .command("accept")
+  .description("Accept the command a refused start left waiting for this agent: this computer runs it from now on")
+  .option("--expect <hash>", "Accept only the command with this fingerprint (the one the refusal line named)")
+  .option("-y, --yes", "Accept without asking (for a script; needs --expect)")
+  .action(async (opts: { expect?: string; yes?: boolean }, cmd: Command) => {
+    const { workerAcceptCommand } = await import("./commands/worker.js");
+    await workerAcceptCommand({ agent: cmd.optsWithGlobals().agent, expect: opts.expect, yes: opts.yes });
+  });
+
+worker
   .command("start")
   .description("Start the agent's login service (every agent's when no --agent)")
   .action(async (_opts: unknown, cmd: Command) => {
@@ -1497,7 +1498,7 @@ worker
 const waker = program
   .command("waker")
   .description("Start this computer's agents when work is handed to them (the pod's \"Wakes agents\")")
-  .option("--interval <dur>", "How often to ask the pod, 5s to 60s (e.g. 30s, 1m)", "30s")
+  .option("--interval <dur>", "How often to ask a pod without the long-poll, 5s to 60s (e.g. 30s, 1m)", "30s")
   .option("--once", "Ask once, start what is due, wait for those workers, exit")
   .option("--protocols <list>", "Passed to every worker it starts: code, work-folder (comma-separated)")
   .action(async (opts: { interval?: string; once?: boolean; protocols?: string }) => {
@@ -1520,6 +1521,15 @@ waker
   .action(async (opts: { json?: boolean }) => {
     const { wakerStatusCommand } = await import("./commands/waker.js");
     await wakerStatusCommand(opts);
+  });
+
+waker
+  .command("restart")
+  .description("Restart the waker's service on the synap installed now (waits for work it started; --now restarts anyway)")
+  .option("--now", "Restart even while work the waker started is running")
+  .action(async (opts: { now?: boolean }) => {
+    const { wakerRestartCommand } = await import("./commands/waker.js");
+    await wakerRestartCommand(opts);
   });
 
 waker
@@ -1728,7 +1738,7 @@ session
 session
   .command("wait [sessionId]")
   .description(
-    "Block until the human replies in the session room (or, with --events, until the session changes), then print it. Session: the argument, else the one attached to this terminal. Exit 0 replied · 1 timeout · 2 failure (auth/network/broken read); with --hook: 2 wake · 0 anything else"
+    "Block until the human replies in the session room (or, with --events, until the session changes), then print it. Session: the argument, else the one attached to this terminal. Exit 0 replied · 1 timeout · 2 failure (auth/network/broken read); with --hook: 2 nudge · 0 anything else"
   )
   .option(
     "--since <iso>",
@@ -1741,7 +1751,7 @@ session
   .option("--wake-only", "Stop only on what the pod marks `wake` (answers, owner messages, agent messages sent to wake you, decided proposals, merged or closed PRs, finished checks, ended blockers, signals, a pause it resumed); the rest is read and skipped. The default when --events is not given")
   .option("--once", "One read, no waiting loop")
   .option("--peek", "Mark nothing picked up or read (a watcher that is not the agent doing the work)")
-  .option("--hook", "Run as a Claude Code asyncRewake Stop hook: wait for a wake-worthy event, print it on stderr, exit 2 (see: synap hooks install-wake)")
+  .option("--hook", "Run as the nudge, a Claude Code asyncRewake Stop hook: wait for an event worth a nudge, print it on stderr, exit 2 (see: synap hooks install-wake)")
   .option("--timeout <duration>", "Give up after this long (e.g. 30m, 2h)", "30m")
   .option("--interval <duration>", "Delay between checks of the answer-only wait (e.g. 10s)", "10s")
   .option("--limit <n>", "Max answers / events per page, 1-100", "20")
@@ -1754,11 +1764,26 @@ session
   });
 
 session
+  .command("wait-on <ref> [sessionId]")
+  .description(
+    "Pause a session until a PR, a repo's main or a devbox job moves, and have the pod wake it then (ref: pr:<owner/name>#<n> | main:<owner/name> | job:<devbox job name>). Session: the argument, else the one attached to this terminal. End your turn after it: the pod wakes the session, nothing waits in a process"
+  )
+  .option("--to <state>", "Only this move: pr merged | closed | checks_failed | checks_green | settles; job passed | failed")
+  .option("--reason <text>", "Why it waits (default: \"waits for <ref>\")")
+  .option("--json", "Output the pod's reply as JSON")
+  .option("--pod-url <url>", "Pod URL override")
+  .option("--api-key <key>", "API key override")
+  .action(async (ref: string, sessionId: string | undefined, opts) => {
+    const { sessionWaitOn } = await import("./commands/sessions.js");
+    await sessionWaitOn(ref, sessionId, opts);
+  });
+
+session
   .command("post <toSessionId> <text...>")
   .description(
-    "Message ANOTHER of your sessions' agent: blocked_on_you / handoff may wake it, done / fyi never do. Replying to a message that woke you? Pass its id as --cause. Exit 0 delivered · 1 pod does not deliver agent messages · 2 failure"
+    "Message ANOTHER of your sessions' agent: blocked_on_you / handoff may wake it, done / fyi never do. Replying to a message that woke you? Pass its id as --cause: a reply wakes the session that asked. Exit 0 delivered · 1 pod does not deliver agent messages · 2 failure"
   )
-  .option("--intent <intent>", "blocked_on_you | handoff | done | fyi", "fyi")
+  .option("--intent <intent>", "blocked_on_you | handoff | done | fyi | reply (default: none with --cause, the pod makes it a reply; else fyi)")
   .option("--cause <messageId>", "The message that woke you (the id `synap session wait` printed), when this replies to it")
   .option("--from <sessionId>", "Your session, when this terminal is not bound to it")
   .option("--ref <kind:id[:label]>", "The state behind the message: session:<id>, blocked_by:<id>, proposal:<id>, slot:<sessionId>:<label> (repeatable)", collect, [])
@@ -1780,8 +1805,8 @@ const hooksCmd = program
 
 hooksCmd
   .command("install-wake")
-  .description("Add the wake hook (a Stop hook running `synap session wait --hook`) to this project's .claude/settings.json — idempotent, other hooks kept")
-  .option("--uninstall", "Remove the wake hook instead")
+  .description("Add the nudge hook (a Stop hook running `synap session wait --hook`) to this project's .claude/settings.json — idempotent, other hooks kept")
+  .option("--uninstall", "Remove the nudge hook instead")
   .option("--user", "Use ~/.claude/settings.json (every project) instead of the project's")
   .option("--dir <path>", "The project directory (default: the current one)")
   .option("--json", "Output the result as JSON")
@@ -2569,6 +2594,21 @@ automation
   .action(async (opts) => {
     const { automationCreate } = await import("./commands/automation.js");
     await automationCreate(opts);
+  });
+
+automation
+  .command("update <id>")
+  .description("Edit an automation: its steps, trigger, name, description or status (an agent key's edit is proposed)")
+  .option("--from <file>", "YAML/JSON with what changes (create --from's shape; flowDefinition replaces the steps whole)")
+  .option("--name <name>", "New name")
+  .option("--description <text>", "New description")
+  .option("--status <status>", "draft | paused | active (active asks to turn it on)")
+  .option("--reason <text>", "Why: shown to the person who reviews the change")
+  .option("--workspace <id>", "The automation's workspace")
+  .option("--json", "Output raw JSON")
+  .action(async (id: string, opts) => {
+    const { automationUpdate } = await import("./commands/automation.js");
+    await automationUpdate(id, opts);
   });
 
 automation

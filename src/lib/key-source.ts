@@ -126,7 +126,12 @@ export function resolveKeySource(opts?: { podUrl?: string; apiKey?: string }): K
         surface,
       }).usedSurface
   );
-  const activeName = listPodProfiles().find((p) => p.active)?.name ?? null;
+  // SYNAP_POD_URL alone (no key) names the profile saved for that pod, as resolveHubConfig does.
+  const norm = (u: string) => u.trim().replace(/\/+$/, "").toLowerCase();
+  const named = envPod?.trim() && !envKey
+    ? listPodProfiles().find((p) => p.config.hubApiKey && norm(p.config.podUrl) === norm(envPod))?.name
+    : undefined;
+  const activeName = named ?? listPodProfiles().find((p) => p.active)?.name ?? null;
 
   return classifyKeySource({
     podOverride: Boolean(getPodOverride()),

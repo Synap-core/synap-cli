@@ -44,6 +44,15 @@ import { askControlPlaneWherePodIs, POD_MOVED_HINT } from "../lib/pod-moved.js";
 import os from "node:os";
 import path from "node:path";
 import { unwrapList } from "../lib/unwrapList.js";
+import {
+  describeInstall,
+  findSynapInstalls,
+  installName,
+  removeInstallCommand,
+  sameInstall,
+  synapOnPath,
+  type SynapInstall,
+} from "../lib/synap-installs.js";
 
 /**
  * Each agent with a live connection, and the computers it is connected from —
@@ -606,6 +615,10 @@ export async function doctor(opts: DoctorOpts = {}): Promise<void> {
     });
   }
 
+  // ── (g) This computer's services: no per-agent worker service beside the waker ──
+  checks.push(await workerServicesCheckHere());
+  checks.push(await synapInstallCheckHere());
+
   await finish(checks, opts, {
     // Prefer the pod resolveHubConfig actually hit — health-check URL can lag
     // the active profile when the shell is env-pinned to another pod.
@@ -614,6 +627,99 @@ export async function doctor(opts: DoctorOpts = {}): Promise<void> {
     projectId: cfgResolved?.projectId,
     ...names,
   }, keyHealth, cfgResolved, podMove);
+}
+
+const WORKER_SERVICES_CHECK_NAME = "No old worker services";
+
+/**
+ * The per-agent worker services still on this computer (decision 99fec634:
+ * the waker is the only path). One left beside the waker keeps its agent
+ * "live" on the pod while it takes only what its own flags allow, so work
+ * handed to the agent can wait with nobody told (finding ac021115).
+ */
+export function workerServicesCheck(found: Array<{ label: string; agent?: string }> | { error: string }): CheckResult {
+  if ("error" in found) {
+    return { name: WORKER_SERVICES_CHECK_NAME, ok: false, unknown: true, detail: `could not read this computer's services (${found.error})` };
+  }
+  if (!found.length) return { name: WORKER_SERVICES_CHECK_NAME, ok: true, detail: "only the waker starts this computer's agents" };
+  return {
+    name: WORKER_SERVICES_CHECK_NAME,
+    ok: false,
+    detail: `${found.map((s) => `${s.label}${s.agent ? ` (agent ${s.agent})` : ""}`).join(", ")} still run${found.length === 1 ? "s" : ""} beside the waker: work handed to ${found.length === 1 ? "its agent" : "their agents"} that ${found.length === 1 ? "it does" : "they do"} not take is never started`,
+    // The switch is not read here: the wake list's read is the waker's poll and would stamp its lease.
+    fix: 'If "Wakes agents" is off for this computer in pod admin, turn it on first (the waker retires nothing while it is off); then run: synap waker install   (it retires them, keeping a copy under ~/.synap/retired/)',
+  };
+}
+
+async function workerServicesCheckHere(): Promise<CheckResult> {
+  try {
+    const { findWorkerServices } = await import("./worker-service.js");
+    return workerServicesCheck(await findWorkerServices(os.homedir(), process.platform));
+  } catch (err) {
+    return workerServicesCheck({ error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
+const INSTALL_CHECK_NAME = "One synap install";
+
+/**
+ * The waker's service runs the same synap the person runs (dogfood 13 Dec
+ * 2026: `command -v synap` was an older nvm install than the Homebrew one the
+ * service ran). `serviceSynap`: the entry the service runs (null: no service
+ * here); `service`: that entry as an install (null: it is not there).
+ */
+export function synapInstallCheck(o: {
+  serviceSynap: string | null;
+  service: SynapInstall | null;
+  terminal: SynapInstall | null;
+  installs: SynapInstall[];
+}): CheckResult {
+  if (o.serviceSynap && !o.service) {
+    return {
+      name: INSTALL_CHECK_NAME,
+      ok: false,
+      detail: `the waker's service runs ${o.serviceSynap}, which is not there any more: it cannot start`,
+      fix: "Run: synap waker install   (from the synap in your terminal)",
+    };
+  }
+  if (o.service && o.terminal && !sameInstall(o.service, o.terminal)) {
+    return {
+      name: INSTALL_CHECK_NAME,
+      ok: false,
+      detail: `\`synap\` in your terminal runs ${installName(o.terminal)}, but the waker's service runs ${installName(o.service)}`,
+      fix: `Keep the one the waker's service runs; remove the other: ${removeInstallCommand(o.terminal)}`,
+    };
+  }
+  const keep = o.service ?? o.terminal;
+  const others = keep ? o.installs.filter((i) => !sameInstall(i, keep)) : [];
+  if (keep && others.length) {
+    return {
+      name: INSTALL_CHECK_NAME,
+      ok: false,
+      detail: `${others.length + 1} synap installs: ${[keep, ...others].map(installName).join(", ")}`,
+      fix: `Keep ${o.service ? "the one the waker's service runs" : keep.path}; remove ${others.length === 1 ? "the other" : "the others"}: ${others.map(removeInstallCommand).join("; ")}`,
+    };
+  }
+  return {
+    name: INSTALL_CHECK_NAME,
+    ok: true,
+    detail: keep ? `${installName(keep)}${o.service ? ", the one the waker's service runs" : ""}` : "no synap on PATH and no waker service",
+  };
+}
+
+async function synapInstallCheckHere(): Promise<CheckResult> {
+  try {
+    const { wakerServiceSynap } = await import("./waker.js");
+    const serviceSynap = await wakerServiceSynap(os.homedir(), process.platform);
+    return synapInstallCheck({
+      serviceSynap,
+      service: serviceSynap ? describeInstall(serviceSynap) : null,
+      terminal: synapOnPath(process.env.PATH),
+      installs: findSynapInstalls(process.env.PATH, serviceSynap ? [serviceSynap] : []),
+    });
+  } catch (err) {
+    return { name: INSTALL_CHECK_NAME, ok: false, unknown: true, detail: `could not be read (${err instanceof Error ? err.message : String(err)})` };
+  }
 }
 
 /**

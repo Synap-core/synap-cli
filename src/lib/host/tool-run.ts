@@ -23,6 +23,7 @@ import os from "node:os";
 import path from "node:path";
 import chalk from "chalk";
 import { writeSecretFileNoFollow } from "../atomic-file.js";
+import { OWN_GROUP, signalChild, signalGroup } from "../process-group.js";
 import {
   buildToolCheck,
   elevationRefusal,
@@ -141,7 +142,19 @@ const OUTPUT_CAP = 256 * 1024;
 /** Run one argv (never a shell line), capture its output, optionally echo it. */
 export function runProcess(
   argv: string[],
-  opts: { env?: NodeJS.ProcessEnv; timeoutMs?: number; echo?: (chunk: string) => void; cwd?: string; signal?: AbortSignal } = {}
+  opts: {
+    env?: NodeJS.ProcessEnv;
+    timeoutMs?: number;
+    echo?: (chunk: string) => void;
+    cwd?: string;
+    signal?: AbortSignal;
+    /**
+     * Start it in its own process group (POSIX), and end the whole group with
+     * it: on a timeout, a stop, and when it exits (a confined read's step
+     * leaves nothing running behind it).
+     */
+    ownGroup?: boolean;
+  } = {}
 ): Promise<ProcessResult> {
   return new Promise((resolve) => {
     let stdout = "";
@@ -153,22 +166,30 @@ export function runProcess(
         resolve(r);
       }
     };
-    let child;
+    let child: ReturnType<typeof spawn>;
+    const group = !!opts.ownGroup && OWN_GROUP;
     try {
-      child = spawn(argv[0]!, argv.slice(1), { env: opts.env ?? toolEnv(), shell: false, windowsHide: true, ...(opts.cwd ? { cwd: opts.cwd } : {}) });
+      child = spawn(argv[0]!, argv.slice(1), {
+        env: opts.env ?? toolEnv(),
+        shell: false,
+        windowsHide: true,
+        ...(group ? { detached: true } : {}),
+        ...(opts.cwd ? { cwd: opts.cwd } : {}),
+      });
     } catch (err) {
       done({ exitCode: null, stdout, stderr, error: `${argv[0]} could not start: ${(err as Error).message}` });
       return;
     }
+    const end = (signal: NodeJS.Signals) => signalChild(child, signal, group);
     const timer = opts.timeoutMs
       ? setTimeout(() => {
-          child.kill("SIGTERM");
+          end(group ? "SIGKILL" : "SIGTERM");
           done({ exitCode: null, stdout, stderr, error: `${argv[0]} took longer than ${Math.round(opts.timeoutMs! / 1000)} s and was stopped`, timedOut: true });
         }, opts.timeoutMs)
       : undefined;
     // A stop (a person's Stop, the runner shutting down) ends the program, as a timeout does.
     const onAbort = () => {
-      child.kill("SIGTERM");
+      end(group ? "SIGKILL" : "SIGTERM");
       done({ exitCode: null, stdout, stderr, error: `${argv[0]} was stopped` });
     };
     if (opts.signal?.aborted) onAbort();
@@ -188,6 +209,8 @@ export function runProcess(
       const why = err.code === "ENOENT" ? `${argv[0]} is not installed on this computer` : err.message;
       done({ exitCode: null, stdout, stderr, error: why });
     });
+    // What it left running in its group ends with it (and lets go of its output pipes, so `close` comes).
+    if (group) child.on("exit", () => void signalGroup(child.pid, "SIGKILL"));
     child.on("close", (code) => {
       if (timer) clearTimeout(timer);
       opts.signal?.removeEventListener("abort", onAbort);

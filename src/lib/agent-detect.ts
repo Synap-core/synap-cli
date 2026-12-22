@@ -54,7 +54,8 @@ const SIGNALS: AgentSignals[] = [
   },
 ];
 
-function onPath(bin: string, pathEnv: string, platform: NodeJS.Platform): string | null {
+/** The program `bin` on this PATH (with Windows' extensions), or null. */
+export function onPath(bin: string, pathEnv: string, platform: NodeJS.Platform): string | null {
   const exts = platform === "win32" ? [".exe", ".cmd", ".bat", ""] : [""];
   for (const dir of pathEnv.split(path.delimiter)) {
     if (!dir) continue;

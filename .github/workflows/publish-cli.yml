@@ -141,7 +141,7 @@ jobs:
         id: app-token
         if: ${{ vars.SYNAP_READER_APP_ID != '' }}
         continue-on-error: true
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           app-id: ${{ vars.SYNAP_READER_APP_ID }}
           private-key: ${{ secrets.SYNAP_READER_APP_KEY }}
@@ -167,7 +167,7 @@ jobs:
       # The package's own floor is unchanged (`engines.node >=20`): this is only
       # the toolchain that builds and publishes it, and the typecheck, the tests
       # and the build all run on this same Node.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22.18.0"
           registry-url: "https://registry.npmjs.org"
@@ -310,16 +310,19 @@ jobs:
       - name: Verify the PUBLISHED artifact
         working-directory: cli
         # 1.12.2 (run 39163073354) was on npm within minutes but 5 x 10 s was
-        # not enough, and npm caches the "no such version" answer: retry for
-        # up to ~4 min and always ask the registry, never the local cache.
+        # not enough, and npm caches the "no such version" answer: always ask
+        # the registry, never the local cache. 2026-12-18: four `next` publishes
+        # in a row (5ecbaee, fc42904, cc9a535, 6621e02) became visible 4-6 min
+        # after `npm publish` returned, past the old ~4 min window, so each run
+        # went red although the version was live. Retry for up to 15 min.
         env:
           npm_config_prefer_online: "true"
         run: |
           VERSION=$(node -p "require('./package.json').version")
-          for i in $(seq 1 16); do
+          for i in $(seq 1 45); do
             node scripts/verify-artifact.mjs --registry "@synap-core/cli@$VERSION" && exit 0
-            echo "registry not propagated yet (attempt $i/16) — retrying in 15s"
-            sleep 15
+            echo "registry not propagated yet (attempt $i/45) — retrying in 20s"
+            sleep 20
           done
           exit 1
 

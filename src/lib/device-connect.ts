@@ -74,8 +74,29 @@ export interface DeviceGrant {
       seat?: string | null;
       /** What approving did to it (0395). */
       action?: "added" | "reconnected";
+      /**
+       * Further jobs asked of this SAME engine that were not given (0530: one
+       * agent per program per computer; the person gives one on the agent's
+       * page). Absent from an older pod.
+       */
+      notWorn?: Array<{ role: string; roleLabel: string | null }>;
     }
   >;
+}
+
+/** One warning per job a device approval did not give (0530 `notWorn`). Pure. */
+export function deviceNotWornLines(grant: Pick<DeviceGrant, "agents">): string[] {
+  return grant.agents.flatMap((a) =>
+    (a.notWorn ?? []).map(
+      (n) =>
+        `${a.agentType} was not also given ${n.roleLabel ?? n.role}: one agent per program on a computer — give it on its page.`
+    )
+  );
+}
+
+/** Print what a device approval did not give, after the agents it connected. */
+export function printDeviceNotWorn(grant: Pick<DeviceGrant, "agents">): void {
+  for (const line of deviceNotWornLines(grant)) log.warn(line);
 }
 
 /** What the device request says about this OS user (plan 31470fd5 §3, flow 3). */
@@ -459,6 +480,7 @@ export async function connectThisComputer(
   }
   const config = await saveDeviceGrant(podUrl, outcome.grant, profile);
   log.success(`${outcome.grant.computer.name} connected to ${podHost(podUrl)}`);
+  printDeviceNotWorn(outcome.grant);
   if (opts.wireAgents !== false) await wireApprovedAgents(podUrl, config.hubApiKey, outcome.grant);
   return config;
 }

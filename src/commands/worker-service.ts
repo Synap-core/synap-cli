@@ -30,9 +30,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { writeFileAtomic } from "../lib/atomic-file.js";
-import { unknownAgentMessage } from "../lib/agents-config.js";
+import { AGENT_NAME, savedAgentsById, unknownAgentMessage } from "../lib/agents-config.js";
 import { findOnPath } from "./worker-github-broker.js";
-import { parseProtocols, engineForSavedAgent } from "./worker.js";
+import { engineForSavedAgent } from "./worker.js";
+import { liveRunsHere, parseProtocols } from "./worker-state.js";
 import { engineLine, writeEnginePin, type WorkerEngine } from "./worker-engine.js";
 
 export const LABEL_PREFIX = "live.synap.worker-";
@@ -40,8 +41,6 @@ export const LABEL_PREFIX = "live.synap.worker-";
 const SERVICE_FILE = /^live\.synap\.worker[-.].*\.plist$/;
 
 // ─── names and paths ──────────────────────────────────────────────────────────
-
-const AGENT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 export function serviceLabel(agent: string): string {
   if (!AGENT_NAME.test(agent)) {
@@ -80,7 +79,6 @@ export interface ServiceOptions {
   claudeBin?: string;
   claudeConfigDir?: string;
   accounts?: string;
-  githubApp?: string;
   allowedTools?: string;
   skipPermissions?: boolean;
   /** Which runs this computer takes (`code`, `work-folder`); absent = the worker's default, every protocol. */
@@ -122,15 +120,18 @@ const SECRET_NAME = /(TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE|CREDENTIAL|A
 const SYSTEM_PATH = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 
 /** A synap entry a service can keep running from, or why not. */
-export function checkSynapEntry(synapPath: string): string | null {
+export function checkSynapEntry(synapPath: string, then = "synap worker install"): string | null {
   if (/\.[cm]?tsx?$/.test(synapPath)) {
-    return `This synap runs from source (${synapPath}). Install it first (npm install -g @synap-core/cli), then run \`synap worker install\` from that one.`;
+    return `This synap runs from source (${synapPath}). Install it first (${CLI_INSTALL_COMMAND}), then run \`${then}\` from that one.`;
   }
   if (/[/\\]_npx[/\\]/.test(synapPath)) {
-    return `This synap runs from npx's cache (${synapPath}), which can be emptied at any time. Install it first (npm install -g @synap-core/cli), then run \`synap worker install\` again.`;
+    return `This synap runs from npx's cache (${synapPath}), which can be emptied at any time. Install it first (${CLI_INSTALL_COMMAND}), then run \`${then}\` again.`;
   }
   return null;
 }
+
+/** The one command that installs this CLI for good (a service runs that copy, never npx's cache). */
+export const CLI_INSTALL_COMMAND = "npm install -g @synap-core/cli";
 
 export function buildServiceSpec(opts: ServiceOptions, ctx: ServiceContext): ServiceSpec {
   const label = serviceLabel(opts.agent);
@@ -156,7 +157,6 @@ export function buildServiceSpec(opts: ServiceOptions, ctx: ServiceContext): Ser
   if (claudeBin) args.push("--claude-bin", claudeBin);
   if (opts.claudeConfigDir) args.push("--claude-config-dir", abs(opts.claudeConfigDir));
   if (opts.accounts) args.push("--accounts", abs(opts.accounts));
-  if (opts.githubApp) args.push("--github-app", abs(opts.githubApp));
   if (opts.allowedTools) args.push("--allowed-tools", opts.allowedTools);
   if (opts.skipPermissions) args.push("--skip-permissions");
   // Checked here, not at the first restart: a typo must never become a service that dies every 30 s.
@@ -328,6 +328,11 @@ const target = (deps: ServiceDeps, label: string) => `gui/${deps.uid}/${label}`;
 export async function printService(deps: ServiceDeps, label: string): Promise<LaunchdState | null> {
   const r = await deps.launchctl(["print", target(deps, label)]);
   return r.code === 0 ? parseLaunchctlPrint(r.stdout) : null;
+}
+
+/** `launchctl kickstart -k`: the running service is killed and started again now (on the version installed). */
+export function restartService(deps: ServiceDeps, label: string): Promise<LaunchctlResult> {
+  return deps.launchctl(["kickstart", "-k", target(deps, label)]);
 }
 
 async function must(deps: ServiceDeps, args: string[], what: string): Promise<void> {
@@ -684,4 +689,227 @@ export async function workerStatusCommand(opts: { agent?: string; json?: boolean
   if (opts.json) return void console.log(JSON.stringify(all, null, 2));
   if (!all.length) return void console.log("No agent runs as a service on this Mac. Set one up with `synap worker install --agent <name>`.");
   for (const s of all) console.log(statusLine(s, deps.home));
+}
+
+// ─── retiring the per-agent services (founder decision 99fec634, choice 4) ────
+
+/**
+ * The per-agent worker services are retired: the waker is the only path that
+ * starts this computer's agents. A `live.synap.worker-<agent>` service left
+ * beside the waker keeps the agent "live" on the pod while it takes only the
+ * runs its own flags allow, so work handed to the agent that it does not take
+ * is never started and nobody hears why (finding ac021115). `synap waker
+ * install` (and `synap init`, which runs it) retires them; `synap doctor`
+ * reports any still here.
+ */
+
+/** Where a retired service's file is kept: `~/.synap/retired/`. */
+export function retiredDir(home: string): string {
+  return path.join(home, ".synap", "retired");
+}
+
+/**
+ * The program of a service file runs `synap worker --agent <name>` (`<node>
+ * <synap> worker …`), not another program under a synap-like name.
+ */
+export function runsSynapWorker(args: string[]): boolean {
+  const i = args.indexOf("worker");
+  if (i <= 0 || !args.slice(0, i).some((a) => path.basename(a) === "synap" || /[/\\]@synap-core[/\\]cli[/\\]/.test(a))) return false;
+  const rest = args.slice(i + 1);
+  return rest.some((a, j) => (a === "--agent" && !!rest[j + 1]) || (a.startsWith("--agent=") && a.length > "--agent=".length));
+}
+
+/** A per-agent worker service on this computer: a launchd plist (Mac) or a systemd user unit (Linux). */
+export interface WorkerServiceFile {
+  kind: "launchd" | "systemd";
+  /** The launchd label, or the unit's name. */
+  label: string;
+  file: string;
+  agent?: string;
+  /** What it ran with beyond `--agent <name>`: flags the waker does not pass to the workers it starts. */
+  flags: string[];
+}
+
+/** systemd user units named for a worker (`synap-worker-<agent>.service`). */
+const WORKER_UNIT_FILE = /^synap-worker[-.].*\.service$/;
+
+/** The flags a worker service ran with that the waker does not pass: all but `--agent` and `--protocols` (the waker passes its own). */
+function flagsBeyondAgent(args: string[]): string[] {
+  const rest = args.slice(args.indexOf("worker") + 1);
+  const out: string[] = [];
+  for (let i = 0; i < rest.length; i++) {
+    if (rest[i] === "--agent" || rest[i] === "--protocols") {
+      i++;
+      continue;
+    }
+    if (rest[i].startsWith("--agent=") || rest[i].startsWith("--protocols=")) continue;
+    out.push(rest[i]);
+  }
+  return out;
+}
+
+/** Every per-agent service here whose program runs `synap worker`; nothing else (the waker, claude-switch, a recorder) is ever listed. */
+export async function findWorkerServices(home: string, platform: NodeJS.Platform): Promise<WorkerServiceFile[]> {
+  if (platform === "darwin") {
+    return findServices(home).flatMap((s) => {
+      const args = parsePlist(s.content).programArguments;
+      return runsSynapWorker(args) ? [{ kind: "launchd" as const, label: s.label, file: s.plistPath, agent: s.agent, flags: flagsBeyondAgent(args) }] : [];
+    });
+  }
+  if (platform !== "linux") return [];
+  const dir = path.join(home, ".config", "systemd", "user");
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw err;
+  }
+  const { unitExecStart } = await import("./waker.js");
+  const out: WorkerServiceFile[] = [];
+  for (const name of names.filter((n) => WORKER_UNIT_FILE.test(n)).sort()) {
+    const file = path.join(dir, name);
+    const args = unitExecStart(fs.readFileSync(file, "utf8"));
+    if (!runsSynapWorker(args)) continue;
+    const i = args.indexOf("--agent");
+    const inline = args.find((a) => a.startsWith("--agent="));
+    const agent = i >= 0 ? args[i + 1] : inline?.slice("--agent=".length);
+    out.push({ kind: "systemd", label: name, file, agent, flags: flagsBeyondAgent(args) });
+  }
+  return out;
+}
+
+export interface RetireOutcome {
+  /** The service, or none when the services could not be listed at all. */
+  service?: WorkerServiceFile;
+  result: "retired" | "kept" | "failed";
+  /** Where its file was kept (`retired`). */
+  keptAt?: string;
+  /** Why it was kept or why retiring it failed. */
+  why?: string;
+  /** One line for the person. */
+  line: string;
+}
+
+/** Where a retired service's file is copied: `~/.synap/retired/<time>-<file>`, never over an earlier copy. */
+function retiredPath(home: string, file: string, now: number): string {
+  return path.join(retiredDir(home), `${new Date(now).toISOString().replace(/[:.]/g, "-")}-${path.basename(file)}`);
+}
+
+/**
+ * Stops and removes every per-agent worker service here, in this order: its
+ * file copied under `~/.synap/retired/` (never over another copy), the service
+ * stopped, the file removed. KEPT, and said, are:
+ *  - every service while `hold` names why (the waker starts nothing yet:
+ *    "Wakes agents" is off), so no agent is left with nothing to start it;
+ *  - a service whose agent the waker cannot start here (not saved on this
+ *    computer under an agent id: `startable`);
+ *  - a service whose agent has a run working now (stopping the service would
+ *    stop the run), or whose agent's state cannot be read.
+ * A launchd service whose state cannot be asked (any answer but loaded or "not
+ * found") is left as it is. Never throws: what it could not do is a `failed`
+ * outcome, said, so a retirement never fails the waker's install.
+ *
+ * Known race: a run that starts between the busy check and the stop (at most
+ * the ~5 s of a bootout) is stopped with its service.
+ */
+export async function retireWorkerServices(d: {
+  service: ServiceDeps;
+  /** systemd's runner on Linux. */
+  run?: import("./waker.js").RunCommand;
+  /** What runs for this agent now, as one line, or null when nothing does (default: its worker state). THROWS when unreadable. */
+  busy?: (agent: string) => string | null;
+  /** The waker can start this agent here: it is saved on this computer with an agent id (default: `savedAgentsById`). */
+  startable?: (agent: string) => boolean;
+  /** Keep every service, for this reason (the waker starts nothing yet). */
+  hold?: string;
+  now?: () => number;
+}): Promise<RetireOutcome[]> {
+  const home = d.service.home;
+  const out: RetireOutcome[] = [];
+  let services: WorkerServiceFile[];
+  let waker: typeof import("./waker.js");
+  try {
+    waker = await import("./waker.js");
+    services = await findWorkerServices(home, d.service.platform);
+  } catch (err) {
+    const msg = (err as Error).message;
+    return [{ result: "failed", why: msg, line: `This computer's old worker services could not be listed (${msg}); none was retired.` }];
+  }
+  const busy = d.busy ?? ((agent: string) => waker.liveRunsLine(liveRunsHere([agent], home)));
+  const startable = d.startable ?? ((agent: string) => [...savedAgentsById().values()].includes(agent));
+  const now = d.now ?? Date.now;
+  const run = d.run ?? waker.defaultRunCommand;
+  let reload = false;
+  for (const svc of services) {
+    const who = `${svc.label}${svc.agent ? ` (agent ${svc.agent})` : ""}`;
+    const kept = (why: string, then: string) => out.push({ service: svc, result: "kept", why, line: `Kept the old worker service ${who} for now: ${why}. ${then}` });
+    if (d.hold) {
+      kept(d.hold, "It is retired by `synap waker install` once the waker starts this computer's agents.");
+      continue;
+    }
+    const agent = svc.agent!;
+    let canStart: boolean;
+    try {
+      canStart = startable(agent);
+    } catch (err) {
+      // The saved agents cannot be read (~/.synap config): whether the waker can start it cannot be told.
+      kept(`whether the waker can start ${agent} cannot be read (${(err as Error).message})`, "Run `synap doctor`, then `synap waker install` again.");
+      continue;
+    }
+    if (!canStart) {
+      kept(`the waker cannot start ${agent}: it is not saved on this computer`, `Run \`synap agents add ${agent}\` on this computer, then \`synap waker install\`.`);
+      continue;
+    }
+    let why: string | null;
+    try {
+      why = busy(agent);
+    } catch (err) {
+      why = `whether ${agent} works now cannot be read (${(err as Error).message})`;
+    }
+    if (why) {
+      kept(why, "Run `synap waker install` again once it has finished.");
+      continue;
+    }
+    try {
+      let loaded = false;
+      if (svc.kind === "launchd") {
+        const r = await d.service.launchctl(["print", `gui/${d.service.uid}/${svc.label}`]);
+        // 113: launchd does not know it (not loaded). Any other refusal: its state cannot be told, so nothing is touched.
+        if (r.code !== 0 && r.code !== 113) {
+          out.push({
+            service: svc,
+            result: "failed",
+            why: `launchctl print exit ${r.code}`,
+            line: `The old worker service ${who} was left as it is: launchd could not be asked about it (launchctl print exit ${r.code}: ${(r.stderr || r.stdout).trim().slice(0, 120)}).`,
+          });
+          continue;
+        }
+        loaded = r.code === 0;
+      }
+      const keptAt = retiredPath(home, svc.file, now());
+      fs.mkdirSync(path.dirname(keptAt), { recursive: true, mode: 0o700 });
+      fs.copyFileSync(svc.file, keptAt, fs.constants.COPYFILE_EXCL);
+      if (svc.kind === "launchd") {
+        if (loaded) await bootoutAndWait(d.service, svc.label);
+      } else {
+        const r = await run("systemctl", ["--user", "disable", "--now", svc.label]);
+        if (r.code !== 0) throw new Error(`systemctl --user disable --now ${svc.label}: ${(r.stderr || r.stdout).trim() || `exit ${r.code}`}`);
+        reload = true;
+      }
+      fs.rmSync(svc.file, { force: true });
+      const flags = svc.flags.length ? ` It ran with ${svc.flags.join(" ")}, which the waker does not pass to the workers it starts.` : "";
+      out.push({
+        service: svc,
+        result: "retired",
+        keptAt,
+        line: `Retired the old worker service ${who}: the waker starts this computer's agents now. Its file is kept at ${tildify(keptAt, home)}.${flags}`,
+      });
+    } catch (err) {
+      const msg = (err as Error).message;
+      out.push({ service: svc, result: "failed", why: msg, line: `The old worker service ${who} could not be retired: ${msg}` });
+    }
+  }
+  if (reload) await run("systemctl", ["--user", "daemon-reload"]);
+  return out;
 }

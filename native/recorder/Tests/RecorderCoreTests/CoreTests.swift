@@ -291,14 +291,128 @@ final class ToolStateTests: XCTestCase {
     }
 }
 
+// Dec 2026: a hand-installed 0.1.0 held the one-recorder lock and Synap's 0.4.0 exited 75 for four days,
+// silently. The copy Synap started asks an older hand-installed one to quit, and says it when it cannot start.
+final class OtherCopyTests: XCTestCase {
+    let tools = "/Users/someone/.synap/tools/opt"
+    var pods: RecorderCopy { RecorderCopy(pid: 100, path: "/Users/someone/.synap/tools/opt/screen-recorder/SynapRecorder.app", version: "0.4.1") }
+    func handInstalled(_ version: String?, pid: Int32 = 200) -> RecorderCopy {
+        RecorderCopy(pid: pid, path: "/Users/someone/Applications/SynapRecorder.app", version: version)
+    }
+
+    func testVersionsAreComparedAsNumbers() {
+        XCTAssertTrue(isOlderVersion("0.9.0", than: "0.10.0"))
+        XCTAssertFalse(isOlderVersion("0.10.0", than: "0.9.0"))
+        XCTAssertTrue(isOlderVersion("0.1.0", than: "0.4.1"))
+        XCTAssertTrue(isOlderVersion("0.4", than: "0.4.1"))
+        XCTAssertFalse(isOlderVersion("0.4.0", than: "0.4"))
+        XCTAssertFalse(isOlderVersion("0.4.1", than: "0.4.1"))
+        XCTAssertFalse(isOlderVersion("dev", than: "0.4.1"))
+        XCTAssertFalse(isOlderVersion("0.1.0", than: "dev"))
+        XCTAssertFalse(isOlderVersion("0.1-beta", than: "0.4.1"))
+        XCTAssertEqual(dottedVersion("0.10.0"), [0, 10, 0])
+        XCTAssertNil(dottedVersion(""))
+        XCTAssertNil(dottedVersion("1..2"))
+    }
+
+    func testAnOlderCopyOutsideTheToolsFolderIsAskedToQuit() {
+        XCTAssertEqual(copiesToAskToQuit(own: pods, ownManagedByPod: true, toolsFolder: tools, others: [handInstalled("0.1.0")]),
+                       [handInstalled("0.1.0")])
+        var own = pods
+        own.version = "0.10.0"
+        XCTAssertEqual(copiesToAskToQuit(own: own, ownManagedByPod: true, toolsFolder: tools, others: [handInstalled("0.9.0")]).count, 1)
+    }
+
+    func testASameOrNewerOrUnknownCopyIsNeverAsked() {
+        for v in ["0.4.1", "0.4.2", "0.10.0", "1.0", "dev", nil] as [String?] {
+            XCTAssertEqual(copiesToAskToQuit(own: pods, ownManagedByPod: true, toolsFolder: tools, others: [handInstalled(v)]), [], "\(v ?? "nil")")
+        }
+    }
+
+    func testACopyInsideTheToolsFolderIsNeverAsked() {
+        let retiring = RecorderCopy(pid: 300, path: tools + "/screen-recorder/SynapRecorder.app", version: "0.4.0")
+        XCTAssertEqual(copiesToAskToQuit(own: pods, ownManagedByPod: true, toolsFolder: tools, others: [retiring]), [])
+        XCTAssertEqual(copiesToAskToQuit(own: pods, ownManagedByPod: true, toolsFolder: tools + "/", others: [retiring]), [])
+        // A sibling folder whose name only starts like the tools folder is outside it.
+        let sibling = RecorderCopy(pid: 301, path: tools + "-old/SynapRecorder.app", version: "0.1.0")
+        XCTAssertEqual(copiesToAskToQuit(own: pods, ownManagedByPod: true, toolsFolder: tools, others: [sibling]), [sibling])
+    }
+
+    func testTheHandInstalledCopyNeverAsks() {
+        XCTAssertEqual(copiesToAskToQuit(own: pods, ownManagedByPod: false, toolsFolder: tools, others: [handInstalled("0.1.0")]), [])
+        let ownOutside = RecorderCopy(pid: 100, path: "/Applications/SynapRecorder.app", version: "0.4.1")
+        XCTAssertEqual(copiesToAskToQuit(own: ownOutside, ownManagedByPod: true, toolsFolder: tools, others: [handInstalled("0.1.0")]), [])
+        var noVersion = pods
+        noVersion.version = nil
+        XCTAssertEqual(copiesToAskToQuit(own: noVersion, ownManagedByPod: true, toolsFolder: tools, others: [handInstalled("0.1.0")]), [])
+    }
+
+    func testThisProcessIsNeverAskedToQuit() {
+        XCTAssertEqual(copiesToAskToQuit(own: pods, ownManagedByPod: true, toolsFolder: tools, others: [handInstalled("0.1.0", pid: 100)]), [])
+    }
+
+    func testAVersionThatIsNotShortAndDottedIsLeftOut() {
+        // Another bundle's Info.plist: a long or odd value never pushes the instruction past the 300 cap.
+        let long = String(repeating: "9", count: 400)
+        for odd in [long, "0.4.1-beta", "dev"] {
+            let reason = otherRecorderRunningReason(handInstalled(odd))
+            XCTAssertFalse(reason.contains("version"), odd)
+            XCTAssertTrue(reason.hasSuffix("quit it from its menu-bar dot; this one starts within a minute."), odd)
+            XCTAssertLessThanOrEqual(reason.utf16.count, toolStateReasonMax, odd)
+        }
+    }
+
+    func testTheReasonNamesTheHolderAndWhatToDo() {
+        XCTAssertEqual(otherRecorderRunningReason(handInstalled("0.1.0")),
+                       "Another Synap Recorder is running (/Users/someone/Applications/SynapRecorder.app, version 0.1.0): quit it from its menu-bar dot; this one starts within a minute.")
+        XCTAssertEqual(otherRecorderRunningReason(nil),
+                       "Another Synap Recorder is running: quit it from its menu-bar dot; this one starts within a minute.")
+        XCTAssertEqual(otherRecorderRunningReason(handInstalled(nil)),
+                       "Another Synap Recorder is running (/Users/someone/Applications/SynapRecorder.app): quit it from its menu-bar dot; this one starts within a minute.")
+    }
+
+    func testALongPathIsCutAtItsStartNeverTheInstruction() {
+        let deep = "/Users/someone/" + String(repeating: "folder/", count: 60) + "SynapRecorder.app"
+        let reason = otherRecorderRunningReason(RecorderCopy(pid: 2, path: deep, version: "0.1.0"))
+        XCTAssertLessThanOrEqual(reason.utf16.count, toolStateReasonMax)
+        XCTAssertTrue(reason.hasPrefix("Another Synap Recorder is running (…"))
+        XCTAssertTrue(reason.hasSuffix("SynapRecorder.app, version 0.1.0): quit it from its menu-bar dot; this one starts within a minute."))
+        XCTAssertEqual(oneLineReason(reason), reason)
+    }
+
+    func testABlockedRetryKeepsWhenItFirstStopped() {
+        let since = Date(timeIntervalSince1970: 1_796_322_011)
+        let reason = otherRecorderRunningReason(handInstalled("0.1.0"))
+        let file = toolStateJSON(state: .stopped, reason: reason, since: since)
+        XCTAssertEqual(previousToolStateSince(file, state: .stopped, reason: reason), since)
+        XCTAssertNil(previousToolStateSince(file, state: .stopped, reason: otherRecorderRunningReason(nil)))
+        XCTAssertNil(previousToolStateSince(file, state: .running, reason: reason))
+        XCTAssertNil(previousToolStateSince(nil, state: .stopped, reason: reason))
+        XCTAssertNil(previousToolStateSince(Data("not json".utf8), state: .stopped, reason: reason))
+    }
+}
+
 final class AppChoiceTests: XCTestCase {
     func testTheDefaultBrowserFirstThenEachAppOnceByName() throws {
         let found = [("com.apple.mail", "Mail"), ("live.synap.browser", "Synap"), ("com.apple.mail", "Mail"),
                      ("", "Nameless"), ("com.bad\nid", "Bad"), ("com.anthropic.claudefordesktop", "Claude")]
         let choices = appChoices(found.map { (bundleId: $0.0, name: $0.1) })
         XCTAssertEqual(choices.map(\.value), ["default-browser", "com.anthropic.claudefordesktop", "com.apple.mail", "live.synap.browser"])
-        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: appChoicesJSON(choices)) as? [[String: String]])
-        XCTAssertEqual(json.first, ["value": "default-browser", "label": "Your default browser"])
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: appChoicesJSON(choices)) as? [[String: Any]])
+        XCTAssertEqual(json.first?["value"] as? String, "default-browser")
+        XCTAssertEqual(json.first?["label"] as? String, "Your default browser")
+        XCTAssertEqual(json.first?["tags"] as? [String], ["browser"])
+    }
+
+    func testEachBrowserAndTheDefaultBrowserAreTaggedBrowserNothingElse() throws {
+        let found = [("com.apple.mail", "Mail"), ("com.google.Chrome", "Google Chrome"), ("com.apple.Safari", "Safari")]
+        let choices = appChoices(found.map { (bundleId: $0.0, name: $0.1) }, browsers: ["com.google.Chrome", "com.apple.Safari", "not.installed"])
+        XCTAssertEqual(choices.map(\.value), ["default-browser", "com.google.Chrome", "com.apple.mail", "com.apple.Safari"])
+        XCTAssertEqual(choices.map(\.tags), [["browser"], ["browser"], [], ["browser"]])
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: appChoicesJSON(choices)) as? [[String: Any]])
+        XCTAssertEqual(json.map { $0["tags"] as? [String] }, [["browser"], ["browser"], nil, ["browser"]])
+        // Without the list of browsers, only the default browser is tagged.
+        XCTAssertEqual(appChoices(found.map { (bundleId: $0.0, name: $0.1) }).map(\.tags), [["browser"], [], [], []])
     }
 
     /// A 32 px PNG of an app icon is 1 to 3 KB as a data URI; a Mac holds 50 to 150 apps.
@@ -348,11 +462,8 @@ final class AppChoiceTests: XCTestCase {
 // app-rules.cases.json. Each case: the runner's values → the rules (both suites), then which rule records the front
 // window (here).
 final class SharedAppRuleCases: XCTestCase {
+    // `values` is read raw (JSONSerialization): from settings version 3 `apps` mixes ids and {app, titleEndsWith}.
     struct Case: Decodable {
-        struct Values: Decodable {
-            var apps: [String]?
-            var windowTitles: [[String: String]]?
-        }
         struct Rule: Decodable, Equatable {
             var bundleId: String
             var windowTitle: String?
@@ -363,30 +474,40 @@ final class SharedAppRuleCases: XCTestCase {
             var conflict: Bool?
         }
         var name: String
-        var values: Values
-        var rules: [Rule]
+        var version: Int
+        var rules: [Rule]?
+        var refused: Bool?
         var defaultBrowser: String?
-        var front: String
-        var title: String
-        var expect: Expect
+        var front: String?
+        var title: String?
+        var expect: Expect?
     }
 
     func testEveryCase() throws {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("app-rules.cases.json")
-        let cases = try JSONDecoder().decode([String: [Case]].self, from: Data(contentsOf: file))["cases"] ?? []
+        let data = try Data(contentsOf: file)
+        let cases = try JSONDecoder().decode([String: [Case]].self, from: data)["cases"] ?? []
+        let raw = try XCTUnwrap((JSONSerialization.jsonObject(with: data) as? [String: Any])?["cases"] as? [[String: Any]])
         XCTAssertGreaterThanOrEqual(cases.count, 6, "the shared cases were read")
-        for c in cases {
-            var values: [String: Any] = ["storage": "/x/rec"]
-            if let apps = c.values.apps { values["apps"] = apps }
-            if let titles = c.values.windowTitles { values["windowTitles"] = titles }
-            let data = try JSONSerialization.data(withJSONObject: ["version": 1, "values": values])
-            let config = try RecorderSettings.parseTool(data, home: "/Users/someone").get()
-            XCTAssertEqual(config.settings.apps.map { Case.Rule(bundleId: $0.bundleId, windowTitle: $0.windowTitle) }, c.rules, c.name)
+        XCTAssertTrue(cases.contains { $0.version >= appsListFromVersion }, "version 3 cases")
+        XCTAssertTrue(cases.contains { $0.version < appsListFromVersion }, "version 2 cases")
+        for (i, c) in cases.enumerated() {
+            var values = try XCTUnwrap(raw[i]["values"] as? [String: Any], c.name)
+            values["storage"] = "/x/rec"
+            let file = try JSONSerialization.data(withJSONObject: ["version": c.version, "values": values])
+            let parsed = RecorderSettings.parseTool(file, home: "/Users/someone")
+            if c.refused == true {
+                if case .success = parsed { XCTFail("\(c.name): read, should be refused") }
+                continue
+            }
+            let config = try parsed.get()
+            XCTAssertEqual(config.settings.apps.map { Case.Rule(bundleId: $0.bundleId, windowTitle: $0.windowTitle) }, c.rules ?? [], c.name)
+            let expect = try XCTUnwrap(c.expect, c.name)
             let choice = resolveRule(bundleId: c.front, rules: config.settings.apps, defaultBrowser: c.defaultBrowser, title: c.title, appName: "Browser")
             let records = choice.rule.map { titleMatches($0, title: c.title, appName: "Browser") } ?? false
-            XCTAssertEqual(records, c.expect.record, c.name)
-            if c.expect.record { XCTAssertEqual(choice.rule?.windowTitle, c.expect.windowTitle, c.name) }
-            XCTAssertEqual(choice.conflict != nil, c.expect.conflict ?? false, c.name)
+            XCTAssertEqual(records, expect.record, c.name)
+            if expect.record { XCTAssertEqual(choice.rule?.windowTitle, expect.windowTitle, c.name) }
+            XCTAssertEqual(choice.conflict != nil, expect.conflict ?? false, c.name)
         }
     }
 }

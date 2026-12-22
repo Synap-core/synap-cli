@@ -40,10 +40,10 @@
  * an agent credential and must NOT be guarded here.
  */
 
-import chalk from "chalk";
 import { openAppUrl, openUrl } from "@synap-core/hub-rest-client";
 import { log } from "../utils/logger.js";
 import { hubGet, HubError, type HubConfig } from "./hub-client.js";
+import { offerHumanApproval } from "./human-approval.js";
 
 /**
  * Shape of `GET /api/hub/auth/status`. Mirrors the fields the route returns
@@ -245,20 +245,17 @@ export function proposalWebLink(podUrl: string, id: string): string {
 }
 
 /**
- * Explain why this credential cannot approve, and point at the door that works.
- * Used both by the pre-flight guard and by the post-hoc 403 translation, so the
- * operator sees ONE message regardless of which path caught it.
+ * This credential is an agent's, and approve/revert is human review: hand over
+ * to the person (say why, offer to open the page) instead of printing an error.
+ * Used by both the pre-flight guard and the post-hoc 403 translation, so the
+ * person sees ONE message whichever path caught it. Sets a non-zero exit status
+ * unless the page was opened; the caller just returns.
  */
-export function renderCannotReview(id: string, cfg: HubConfig, action: "approve" | "revert" = "approve"): void {
-  log.error(`This credential cannot ${action} proposals — ${action} is human review.`);
-  log.dim(
-    "  The active key is an agent credential. The pod blocks agent self-review so an\n" +
-    "  agent cannot create-then-approve its own writes (including destructive ones)."
-  );
-  log.blank();
-  log.info("  Review it as a human instead:");
-  log.dim(`    synap open proposal ${id}        ${chalk.dim(`(${proposalDeepLink(id)})`)}`);
-  log.dim(`    ${proposalWebLink(cfg.podUrl, id)}`);
-  log.blank();
-  log.dim("  Run `synap whoami` to see which key is active.");
+export async function renderCannotReview(
+  id: string,
+  cfg: HubConfig,
+  action: "approve" | "revert" = "approve",
+  because?: string
+): Promise<void> {
+  await offerHumanApproval({ subject: "proposal", id, verb: action, cfg, because });
 }

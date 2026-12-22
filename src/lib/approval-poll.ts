@@ -2,8 +2,10 @@
  * Shared browser-approval poll loop.
  *
  * The create→approve→poll shape used by both:
- *   - CP login (`login()` in auth.ts) — poll the CP for a session token + pod,
- *     gated by a pollSecret Bearer header.
+ *   - CP login (`login()` in auth.ts) — the CP's RFC 8628 token endpoint,
+ *     as the public client `synap-cli` (the old poll, gated by a pollSecret
+ *     Bearer header, remains for a control plane from before the merge);
+ *   - the pod's device door (`deviceConnect` in device-connect.ts).
  *   - (Pod agent-key approval no longer polls here: it waits on the pending
  *     key's own `/auth/key-state` — `waitForKeyLive` in key-approval.ts.)
  *
@@ -30,6 +32,11 @@ export interface PollForApprovalOptions<T> {
    * 5xx and unparsable bodies stay transient. Default false.
    */
   readErrorBodies?: boolean;
+  /**
+   * With `readErrorBodies`: the 4xx statuses that are still transient (e.g.
+   * 429, a throttle), retried like a 5xx instead of read as an answer.
+   */
+  transientStatuses?: readonly number[];
   /**
    * The delay before the next poll, given the parsed response and the current
    * delay — RFC 8628 §3.5 `slow_down` widens it for the rest of the wait.
@@ -96,7 +103,12 @@ export async function pollForApproval<T>(
       tick(null);
       continue; // network blip — retry
     }
-    const readable = res.ok || (opts.readErrorBodies === true && res.status >= 400 && res.status < 500);
+    const readable =
+      res.ok ||
+      (opts.readErrorBodies === true &&
+        res.status >= 400 &&
+        res.status < 500 &&
+        !(opts.transientStatuses ?? []).includes(res.status));
     if (!readable) {
       tick(null);
       continue; // transient (throttle/5xx) — retry

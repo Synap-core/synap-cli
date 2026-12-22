@@ -4,7 +4,7 @@
 
 Synap CLI — connect AI agents to your data pod
 
-265 commands. Hidden commands and hidden options are omitted here (5 hidden commands); `cli.json` lists them with `"hidden": true`.
+268 commands. Hidden commands and hidden options are omitted here (5 hidden commands); `cli.json` lists them with `"hidden": true`.
 
 Every command also accepts `-h, --help`.
 
@@ -24,9 +24,8 @@ Every command also accepts `-h, --help`.
 - [`synap doctor`](#synap-doctor) — Coherence preflight: pod host resolves, key authenticates, workspace/project exist on THIS pod, and why each configured key does or does not work — catches config drift in one call
 - [`synap versions`](#synap-versions) — Show LOCAL vs NPM vs CONTROL-PLANE vs POD version drift for workspace-templates, api-types, and capabilities
 - [`synap whoami`](#synap-whoami) — Show key owner vs EFFECTIVE user (+ isAgent), scopes/workspace, and flag env-vs-surface key divergence
-- [`synap wait`](#synap-wait) — Wait for a devbox job, a PR's checks or merge, or an Actions run; the status line shows the wait
 - [`synap ship`](#synap-ship) — Ship this branch: refuse a wrong tree, follow a merged base, run pnpm preflight, push once, gate the sha on the devbox, open the PR, mark it ready on green, record it and hold the session
-- [`synap update`](#synap-update) — Show how to update the CLI
+- [`synap update`](#synap-update) — Install the newest synap (npm install -g) and restart this computer's waker on it; never an older version than the one installed
 - [`synap switch`](#synap-switch) — Switch active pod (interactive picker if no name given)
 - [`synap connections`](#synap-connections) — Show everything connected: which pod each agent points at, and which tools the pod has connected
 - [`synap app`](#synap-app) — Connect an app in this repo to your pod (synap.app.json)
@@ -105,6 +104,7 @@ Every command also accepts `-h, --help`.
   - [`synap proposals await`](#synap-proposals-await) — Block until a proposal is decided. Exit 0 approved · 1 rejected/expired/withdrawn · 2 timeout
 - [`synap worker`](#synap-worker) — Run this computer's work: the sessions handed to an agent, and the installs the person approved on the pod (host jobs)
   - [`synap worker install`](#synap-worker-install) — Run this agent as a login service on this Mac: starts at login, restarts if it stops (takes the worker flags)
+  - [`synap worker accept`](#synap-worker-accept) — Accept the command a refused start left waiting for this agent: this computer runs it from now on
   - [`synap worker start`](#synap-worker-start) — Start the agent's login service (every agent's when no --agent)
   - [`synap worker stop`](#synap-worker-stop) — Stop the agent's login service; it stays stopped after a restart until `synap worker start`
   - [`synap worker status`](#synap-worker-status) — Show each agent login service on this Mac: running, pid, last exit, log
@@ -112,6 +112,7 @@ Every command also accepts `-h, --help`.
 - [`synap waker`](#synap-waker) — Start this computer's agents when work is handed to them (the pod's "Wakes agents")
   - [`synap waker install`](#synap-waker-install) — Run the waker as a service (launchd on a Mac, systemd on Linux); opens pod admin when "Wakes agents" is off
   - [`synap waker status`](#synap-waker-status) — Show the waker service and what the pod says for this computer
+  - [`synap waker restart`](#synap-waker-restart) — Restart the waker's service on the synap installed now (waits for work it started; --now restarts anyway)
   - [`synap waker uninstall`](#synap-waker-uninstall) — Remove the waker's service from this computer
 - [`synap box`](#synap-box) — Run scripts in fresh isolated boxes on this computer (run box provisioner)
   - [`synap box serve`](#synap-box-serve) — Lease queued box runs from the pod and run each in a fresh box
@@ -127,10 +128,11 @@ Every command also accepts `-h, --help`.
   - [`synap session current`](#synap-session-current) — Show the active session for this terminal (SYNAP_SESSION_ID, Claude-session lens, or .synap/lens.json)
   - [`synap session evidence`](#synap-session-evidence) — Post your own pass/fail report for one evidence-checked acceptance criterion
   - [`synap session evaluate`](#synap-session-evaluate) — Run every pending acceptance-criterion check (evidence, capability, judge) and print the verdicts
-  - [`synap session wait`](#synap-session-wait) — Block until the human replies in the session room (or, with --events, until the session changes), then print it. Session: the argument, else the one attached to this terminal. Exit 0 replied · 1 timeout · 2 failure (auth/network/broken read); with --hook: 2 wake · 0 anything else
-  - [`synap session post`](#synap-session-post) — Message ANOTHER of your sessions' agent: blocked_on_you / handoff may wake it, done / fyi never do. Replying to a message that woke you? Pass its id as --cause. Exit 0 delivered · 1 pod does not deliver agent messages · 2 failure
+  - [`synap session wait`](#synap-session-wait) — Block until the human replies in the session room (or, with --events, until the session changes), then print it. Session: the argument, else the one attached to this terminal. Exit 0 replied · 1 timeout · 2 failure (auth/network/broken read); with --hook: 2 nudge · 0 anything else
+  - [`synap session wait-on`](#synap-session-wait-on) — Pause a session until a PR, a repo's main or a devbox job moves, and have the pod wake it then (ref: pr:<owner/name>#<n> \| main:<owner/name> \| job:<devbox job name>). Session: the argument, else the one attached to this terminal. End your turn after it: the pod wakes the session, nothing waits in a process
+  - [`synap session post`](#synap-session-post) — Message ANOTHER of your sessions' agent: blocked_on_you / handoff may wake it, done / fyi never do. Replying to a message that woke you? Pass its id as --cause: a reply wakes the session that asked. Exit 0 delivered · 1 pod does not deliver agent messages · 2 failure
 - [`synap hooks`](#synap-hooks) — Claude Code hooks that connect a terminal to its Synap session
-  - [`synap hooks install-wake`](#synap-hooks-install-wake) — Add the wake hook (a Stop hook running `synap session wait --hook`) to this project's .claude/settings.json — idempotent, other hooks kept
+  - [`synap hooks install-wake`](#synap-hooks-install-wake) — Add the nudge hook (a Stop hook running `synap session wait --hook`) to this project's .claude/settings.json — idempotent, other hooks kept
 - [`synap playbook`](#synap-playbook) — Run playbooks — governed, reusable processes
   - [`synap playbook run`](#synap-playbook-run) — Run a playbook by name or id, optionally on a subject entity
 - [`synap track`](#synap-track) — Manage tracks — the goals a project pursues
@@ -190,6 +192,7 @@ Every command also accepts `-h, --help`.
   - [`synap automation list`](#synap-automation-list) — List automations on the pod
   - [`synap automation describe`](#synap-automation-describe) — Show full details of an automation
   - [`synap automation create`](#synap-automation-create) — Create an automation (quick flags or --from file.yaml)
+  - [`synap automation update`](#synap-automation-update) — Edit an automation: its steps, trigger, name, description or status (an agent key's edit is proposed)
   - [`synap automation enable`](#synap-automation-enable) — Activate an automation
   - [`synap automation disable`](#synap-automation-disable) — Pause an automation
   - [`synap automation delete`](#synap-automation-delete) — Delete an automation
@@ -306,6 +309,7 @@ Full setup: connect to a Synap pod and install the skill
 | `--as <duty>` | Give the agent this computer adds a duty of the pod's catalog, by slug or name (e.g. --as reviewer); one engine. List them: synap agents duties |  |
 | `--duty <duty>` | The same as --as |  |
 | `--json` | Print a JSON summary on stdout: {podUrl, connected, notApproved, failed, pairLink, exitCode} |  |
+| `--no-waker` | Do not install the waker service (it wakes this computer's agents and adds the agents you add in pod admin) |  |
 
 ```text
 Exit codes:
@@ -502,50 +506,6 @@ Show key owner vs EFFECTIVE user (+ isAgent), scopes/workspace, and flag env-vs-
 |---|---|---|
 | `--json` | Output as JSON |  |
 
-## `synap wait`
-
-```
-synap wait [options] <kind> <target>
-```
-
-Wait for a devbox job, a PR's checks or merge, or an Actions run; the status line shows the wait
-
-| Argument | Required | Description |
-|---|---|---|
-| `kind` | yes | devbox \| pr \| run |
-| `target` | yes | devbox: <job>   pr: <owner/repo\|repo>#<n>   run: <run-url\|run-id> |
-
-| Option | Description | Default |
-|---|---|---|
-| `--interval <duration>` | Time between probes (default devbox 30s, pr/run 60s) |  |
-| `--timeout <duration>` | Give up after this long: exit 2 (default 4h) |  |
-| `--label <text>` | What the status line calls this wait |  |
-| `--for <what>` | pr: checks (default) or merged |  |
-| `--checks <names>` | pr --for checks: only these checks, comma-separated (default: all) |  |
-| `-R, --repo <owner/repo>` | run: the repository of a bare run id |  |
-| `--host <host>` | devbox: the ssh host (default devbox) |  |
-| `--since <duration>` | devbox: also accept a run that finished this long before the wait started (default 2m) |  |
-
-```text
-What each kind waits for:
-  devbox <job>      the devbox job of that name (gate.sh, q.sh, runlocked.sh) to finish a
-                    run that ended after the wait started (see --since). Reads
-                    `ssh devbox python3 ~/wt/devbox-status.py --name <job>` every 30 s.
-  pr <repo>#<n>     --for checks (default): every check on the PR (or the --checks list) to
-                    complete. --for merged: the PR to be merged or closed. A bare repo name
-                    means Synap-core/<repo>. Reads `gh pr view` every 60 s.
-  run <url|id>      a GitHub Actions run to complete. Reads `gh run view` every 60 s.
-
-It prints one line per state change and a final summary, and keeps its state in
-~/.synap/waits/<conversation>/<id>.json, which the Claude Code status line shows.
-
-Exit codes:
-  0  passed (devbox green; every check success/skipped/neutral; merged; run success)
-  1  failed (a red gate; a failed or cancelled check; closed unmerged; run failed)
-  2  timeout (--timeout, default 4h)
-  3  infra (devbox infra / died / refused / NOT-RUN), or the probe kept failing until the timeout
-```
-
 ## `synap ship`
 
 ```
@@ -584,7 +544,12 @@ Never: a merge, an enqueue, --force, a push to main, HUSKY=0. A private repo (no
 synap update [options]
 ```
 
-Show how to update the CLI
+Install the newest synap (npm install -g) and restart this computer's waker on it; never an older version than the one installed
+
+| Option | Description | Default |
+|---|---|---|
+| `--channel <channel>` | Install npm's latest (stable) or next (prerelease) version of synap. Default: latest, or the newer of latest and next when this synap is a prerelease |  |
+| `--allow-downgrade` | With --channel: install that version even when it is older than the one installed |  |
 
 ## `synap switch`
 
@@ -1037,11 +1002,12 @@ Import files, folders, or URLs into the pod (AI capture pipeline, or Superwhispe
 
 | Option | Description | Default |
 |---|---|---|
-| `--workspace <id\|name>` | Override AI workspace routing |  |
+| `--workspace <id\|name>` | Import into this space (a folder or batch import never falls back to the saved default space; a single file or URL still does) |  |
 | `--project <id\|name>` | Override AI project routing |  |
-| `--home-map <pairs>` | Multi-home path map: pathSubstring=workspaceNameOrId pairs (e.g. "Projects=Builder,Posts=Content OS"). Matched batch paths are rewritten with the workspace name as the first segment so placement heuristics pin the right home. No product defaults. |  |
+| `--home-map <pairs>` | Multi-home map: folder=workspaceNameOrId pairs (e.g. "Projects=Builder,Posts=Content OS"). A file under that folder (whole folder names, case-insensitive; "5. Projects" matches "Projects", "Reposts" does not match "Posts") is sent with that space as its own workspace (checked against your key's grant). No product defaults. |  |
+| `--source-id <id>` | Stable identity of the imported folder (1-200 of A-Za-z0-9._:-). Default: derived from the folder's absolute path, so re-importing the same folder updates the same entities. Pass the same id if you move or rename the folder. |  |
 | `--dry-run` | Preview only — do not write |  |
-| `--yes` | Skip confirmation / auto-confirm store-first |  |
+| `--yes` | Skip confirmation (also imports a folder's attachments without asking) |  |
 | `--session` | Link created entities to the active session |  |
 | `--json` | Output as JSON |  |
 | `--pod-url <url>` | Pod URL override |  |
@@ -1054,7 +1020,8 @@ Import files, folders, or URLs into the pod (AI capture pipeline, or Superwhispe
 | `--limit <n>` | Max Superwhisper units to process |  |
 | `--concurrency <n>` | Parallel unit uploads (1–4) |  |
 | `--no-resume` | Ignore local import ledger (re-import all) |  |
-| `--job-status <jobId>` | Re-poll a background import started by an earlier run (no waiting); with --source superwhisper, a bulk store-first job |  |
+| `--no-ai` | Read each file as one note, nothing drawn out of it (default: the AI structures the notes into records, documents and links) |  |
+| `--job-status <jobId>` | Re-poll a background import started by an earlier run (no waiting). Works for a Superwhisper job too: the job id is looked up on this computer |  |
 
 ## `synap upload`
 
@@ -1124,7 +1091,7 @@ Ask the pod to install Synap Recorder on this Mac (capability screen-recorder) w
 | `--storage <folder>` | Where clips wait on this Mac (an external disk works; default ~/Synap/Recordings) |  |
 | `--library <id>` | The library the clips are sent to (e.g. your Screen library's id) |  |
 | `--mode <all\|buffer>` | all: send every clip; buffer: keep the last minutes, send what `keep` saves |  |
-| `--default-apps` | Record the suggested apps: Claude, the Synap browser, Mail, and Gmail windows of the default browser |  |
+| `--default-apps` | Kept for scripts: the suggested apps (Claude, the Synap browser, Mail, Gmail windows of the default browser) are already the recorder's default |  |
 
 ## `synap record start`
 
@@ -1810,7 +1777,6 @@ Run this computer's work: the sessions handed to an agent, and the installs the 
 | `--claude-bin <path>` | The claude binary | `"claude"` |
 | `--claude-config-dir <dir>` | CLAUDE_CONFIG_DIR for launched runs — picks which Claude subscription they use |  |
 | `--accounts <file>` | Claude accounts to rotate across ({version:1, reserve, accounts:[{id,label,token,design?}]}, mode 600); default ~/.config/synap-worker/accounts.json when it exists, else the environment's login |  |
-| `--github-app <file>` | GitHub App env file ({GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY_FILE, GITHUB_APP_INSTALLATION_ID?}, mode 600): runs' gh and git push act as that App; default ~/.config/synap-agent-app.env when it exists, else the environment's login (warned loudly) |  |
 | `--allowed-tools <list>` | Comma-separated Claude tools allowed without asking (the pod MCP server is always added) |  |
 | `--skip-permissions` | Launch with --dangerously-skip-permissions instead of an allow-list |  |
 | `--dry-run` | Claim and log what would launch, without launching Claude |  |
@@ -1819,7 +1785,7 @@ Run this computer's work: the sessions handed to an agent, and the installs the 
 | `--host-only` | Run only this computer's host jobs (installs, updates, removals, checks), no agent: a server's synap-host user |  |
 | `--host-config <file>` | Host runner config (default /etc/synap-host/config.json when present) |  |
 
-Subcommands: [`install`](#synap-worker-install), [`start`](#synap-worker-start), [`stop`](#synap-worker-stop), [`status`](#synap-worker-status), [`uninstall`](#synap-worker-uninstall)
+Subcommands: [`install`](#synap-worker-install), [`accept`](#synap-worker-accept), [`start`](#synap-worker-start), [`stop`](#synap-worker-stop), [`status`](#synap-worker-status), [`uninstall`](#synap-worker-uninstall)
 
 ## `synap worker install`
 
@@ -1833,6 +1799,19 @@ Run this agent as a login service on this Mac: starts at login, restarts if it s
 |---|---|---|
 | `--replace` | Take out a service made another way for the same agent (its file is kept) |  |
 | `--env <NAME=value...>` | Extra environment for the service (never a secret: the service file is readable) |  |
+
+## `synap worker accept`
+
+```
+synap worker accept [options]
+```
+
+Accept the command a refused start left waiting for this agent: this computer runs it from now on
+
+| Option | Description | Default |
+|---|---|---|
+| `--expect <hash>` | Accept only the command with this fingerprint (the one the refusal line named) |  |
+| `-y, --yes` | Accept without asking (for a script; needs --expect) |  |
 
 ## `synap worker start`
 
@@ -1880,11 +1859,11 @@ Start this computer's agents when work is handed to them (the pod's "Wakes agent
 
 | Option | Description | Default |
 |---|---|---|
-| `--interval <dur>` | How often to ask the pod, 5s to 60s (e.g. 30s, 1m) | `"30s"` |
+| `--interval <dur>` | How often to ask a pod without the long-poll, 5s to 60s (e.g. 30s, 1m) | `"30s"` |
 | `--once` | Ask once, start what is due, wait for those workers, exit |  |
 | `--protocols <list>` | Passed to every worker it starts: code, work-folder (comma-separated) |  |
 
-Subcommands: [`install`](#synap-waker-install), [`status`](#synap-waker-status), [`uninstall`](#synap-waker-uninstall)
+Subcommands: [`install`](#synap-waker-install), [`status`](#synap-waker-status), [`restart`](#synap-waker-restart), [`uninstall`](#synap-waker-uninstall)
 
 ## `synap waker install`
 
@@ -1905,6 +1884,18 @@ Show the waker service and what the pod says for this computer
 | Option | Description | Default |
 |---|---|---|
 | `--json` | Output as JSON |  |
+
+## `synap waker restart`
+
+```
+synap waker restart [options]
+```
+
+Restart the waker's service on the synap installed now (waits for work it started; --now restarts anyway)
+
+| Option | Description | Default |
+|---|---|---|
+| `--now` | Restart even while work the waker started is running |  |
 
 ## `synap waker uninstall`
 
@@ -1957,7 +1948,7 @@ synap session [options] [command]
 
 Manage focus sessions (goal-bound AI work rooms)
 
-Subcommands: [`start`](#synap-session-start), [`list`](#synap-session-list), [`get`](#synap-session-get), [`update`](#synap-session-update), [`close`](#synap-session-close), [`attach`](#synap-session-attach), [`detach`](#synap-session-detach), [`current`](#synap-session-current), [`evidence`](#synap-session-evidence), [`evaluate`](#synap-session-evaluate), [`wait`](#synap-session-wait), [`post`](#synap-session-post)
+Subcommands: [`start`](#synap-session-start), [`list`](#synap-session-list), [`get`](#synap-session-get), [`update`](#synap-session-update), [`close`](#synap-session-close), [`attach`](#synap-session-attach), [`detach`](#synap-session-detach), [`current`](#synap-session-current), [`evidence`](#synap-session-evidence), [`evaluate`](#synap-session-evaluate), [`wait`](#synap-session-wait), [`wait-on`](#synap-session-wait-on), [`post`](#synap-session-post)
 
 ## `synap session start`
 
@@ -2152,7 +2143,7 @@ Run every pending acceptance-criterion check (evidence, capability, judge) and p
 synap session wait [options] [sessionId]
 ```
 
-Block until the human replies in the session room (or, with --events, until the session changes), then print it. Session: the argument, else the one attached to this terminal. Exit 0 replied · 1 timeout · 2 failure (auth/network/broken read); with --hook: 2 wake · 0 anything else
+Block until the human replies in the session room (or, with --events, until the session changes), then print it. Session: the argument, else the one attached to this terminal. Exit 0 replied · 1 timeout · 2 failure (auth/network/broken read); with --hook: 2 nudge · 0 anything else
 
 | Argument | Required | Description |
 |---|---|---|
@@ -2165,11 +2156,32 @@ Block until the human replies in the session room (or, with --events, until the 
 | `--wake-only` | Stop only on what the pod marks `wake` (answers, owner messages, agent messages sent to wake you, decided proposals, merged or closed PRs, finished checks, ended blockers, signals, a pause it resumed); the rest is read and skipped. The default when --events is not given |  |
 | `--once` | One read, no waiting loop |  |
 | `--peek` | Mark nothing picked up or read (a watcher that is not the agent doing the work) |  |
-| `--hook` | Run as a Claude Code asyncRewake Stop hook: wait for a wake-worthy event, print it on stderr, exit 2 (see: synap hooks install-wake) |  |
+| `--hook` | Run as the nudge, a Claude Code asyncRewake Stop hook: wait for an event worth a nudge, print it on stderr, exit 2 (see: synap hooks install-wake) |  |
 | `--timeout <duration>` | Give up after this long (e.g. 30m, 2h) | `"30m"` |
 | `--interval <duration>` | Delay between checks of the answer-only wait (e.g. 10s) | `"10s"` |
 | `--limit <n>` | Max answers / events per page, 1-100 | `"20"` |
 | `--json` | Output the reply(ies) or events — or the timeout — as JSON |  |
+| `--pod-url <url>` | Pod URL override |  |
+| `--api-key <key>` | API key override |  |
+
+## `synap session wait-on`
+
+```
+synap session wait-on [options] <ref> [sessionId]
+```
+
+Pause a session until a PR, a repo's main or a devbox job moves, and have the pod wake it then (ref: pr:<owner/name>#<n> | main:<owner/name> | job:<devbox job name>). Session: the argument, else the one attached to this terminal. End your turn after it: the pod wakes the session, nothing waits in a process
+
+| Argument | Required | Description |
+|---|---|---|
+| `ref` | yes |  |
+| `sessionId` | no |  |
+
+| Option | Description | Default |
+|---|---|---|
+| `--to <state>` | Only this move: pr merged \| closed \| checks_failed \| checks_green \| settles; job passed \| failed |  |
+| `--reason <text>` | Why it waits (default: "waits for <ref>") |  |
+| `--json` | Output the pod's reply as JSON |  |
 | `--pod-url <url>` | Pod URL override |  |
 | `--api-key <key>` | API key override |  |
 
@@ -2179,7 +2191,7 @@ Block until the human replies in the session room (or, with --events, until the 
 synap session post [options] <toSessionId> <text...>
 ```
 
-Message ANOTHER of your sessions' agent: blocked_on_you / handoff may wake it, done / fyi never do. Replying to a message that woke you? Pass its id as --cause. Exit 0 delivered · 1 pod does not deliver agent messages · 2 failure
+Message ANOTHER of your sessions' agent: blocked_on_you / handoff may wake it, done / fyi never do. Replying to a message that woke you? Pass its id as --cause: a reply wakes the session that asked. Exit 0 delivered · 1 pod does not deliver agent messages · 2 failure
 
 | Argument | Required | Description |
 |---|---|---|
@@ -2188,7 +2200,7 @@ Message ANOTHER of your sessions' agent: blocked_on_you / handoff may wake it, d
 
 | Option | Description | Default |
 |---|---|---|
-| `--intent <intent>` | blocked_on_you \| handoff \| done \| fyi | `"fyi"` |
+| `--intent <intent>` | blocked_on_you \| handoff \| done \| fyi \| reply (default: none with --cause, the pod makes it a reply; else fyi) |  |
 | `--cause <messageId>` | The message that woke you (the id `synap session wait` printed), when this replies to it |  |
 | `--from <sessionId>` | Your session, when this terminal is not bound to it |  |
 | `--ref <kind:id[:label]>` | The state behind the message: session:<id>, blocked_by:<id>, proposal:<id>, slot:<sessionId>:<label> (repeatable) | `[]` |
@@ -2212,11 +2224,11 @@ Subcommands: [`install-wake`](#synap-hooks-install-wake)
 synap hooks install-wake [options]
 ```
 
-Add the wake hook (a Stop hook running `synap session wait --hook`) to this project's .claude/settings.json — idempotent, other hooks kept
+Add the nudge hook (a Stop hook running `synap session wait --hook`) to this project's .claude/settings.json — idempotent, other hooks kept
 
 | Option | Description | Default |
 |---|---|---|
-| `--uninstall` | Remove the wake hook instead |  |
+| `--uninstall` | Remove the nudge hook instead |  |
 | `--user` | Use ~/.claude/settings.json (every project) instead of the project's |  |
 | `--dir <path>` | The project directory (default: the current one) |  |
 | `--json` | Output the result as JSON |  |
@@ -3174,7 +3186,7 @@ synap automation [options] [command]
 
 Create, manage, and inspect pod automations
 
-Subcommands: [`list`](#synap-automation-list), [`describe`](#synap-automation-describe), [`create`](#synap-automation-create), [`enable`](#synap-automation-enable), [`disable`](#synap-automation-disable), [`delete`](#synap-automation-delete), [`schema`](#synap-automation-schema)
+Subcommands: [`list`](#synap-automation-list), [`describe`](#synap-automation-describe), [`create`](#synap-automation-create), [`update`](#synap-automation-update), [`enable`](#synap-automation-enable), [`disable`](#synap-automation-disable), [`delete`](#synap-automation-delete), [`schema`](#synap-automation-schema)
 
 ## `synap automation list`
 
@@ -3227,6 +3239,28 @@ Create an automation (quick flags or --from file.yaml)
 | `--description <text>` | Description |  |
 | `--workspace <id>` | Workspace ID |  |
 | `--from <file>` | Create from YAML/JSON file instead of flags |  |
+
+## `synap automation update`
+
+```
+synap automation update [options] <id>
+```
+
+Edit an automation: its steps, trigger, name, description or status (an agent key's edit is proposed)
+
+| Argument | Required | Description |
+|---|---|---|
+| `id` | yes |  |
+
+| Option | Description | Default |
+|---|---|---|
+| `--from <file>` | YAML/JSON with what changes (create --from's shape; flowDefinition replaces the steps whole) |  |
+| `--name <name>` | New name |  |
+| `--description <text>` | New description |  |
+| `--status <status>` | draft \| paused \| active (active asks to turn it on) |  |
+| `--reason <text>` | Why: shown to the person who reviews the change |  |
+| `--workspace <id>` | The automation's workspace |  |
+| `--json` | Output raw JSON |  |
 
 ## `synap automation enable`
 

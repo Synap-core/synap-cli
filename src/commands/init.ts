@@ -35,7 +35,7 @@ import { initJobFor, type AgentJob } from "../lib/agent-jobs.js";
 import { askControlPlaneWherePodIs, podMovedMessage } from "../lib/pod-moved.js";
 import { reserveStdoutForJson } from "../lib/init-output.js";
 import { isManagedPod, keyChoices, type KeyChoice } from "../lib/init-flow.js";
-import { installWakeHookForProject } from "./hooks.js";
+import { nudgeStepForInit } from "./hooks.js";
 import { selfHostInstallCommands, SELF_HOST_DOCS_URL } from "../lib/self-host.js";
 import {
   computerKeyNeedsRenewal,
@@ -43,6 +43,7 @@ import {
   DeviceJobRefusedError,
   DeviceStartError,
   saveDeviceGrant,
+  printDeviceNotWorn,
   wireApprovedAgents,
   type DeviceGrant,
 } from "../lib/device-connect.js";
@@ -71,6 +72,8 @@ interface InitOptions {
   as?: string;
   /** `--duty`, the same as `--as`. */
   duty?: string;
+  /** `--no-waker` sets false: init installs no waker service. */
+  waker?: boolean;
 }
 
 const AGENT_CHOICES: readonly DetectableAgent[] = ["claude-code", "codex", "cursor"];
@@ -191,8 +194,12 @@ async function desktopFlow(opts: InitOptions, agents?: DetectableAgent[]): Promi
     : agents;
   const outcome = await connectAgentsStep(pod.podUrl, humanKey, opts, picked);
   // Claude Code connected: let another session's agent (or the person, in the
-  // room) wake this project's terminals — the asyncRewake Stop hook.
-  if (outcome.connected.includes("claude-code")) installWakeHookForProject();
+  // room) nudge this project's terminals — the asyncRewake Stop hook, unless
+  // the synap-bridge plugin already does it.
+  if (outcome.connected.includes("claude-code")) nudgeStepForInit();
+  // The computer is set up: its waker wakes its agents and adds the agents the
+  // person adds in pod admin, so nothing else needs a terminal (decision 6d3306dd).
+  if (opts.waker !== false) await wakerStep();
   const pairLink = await pairPhoneStep(pod.podUrl);
   printClosing(outcome.connectedLabels);
   return {
@@ -202,6 +209,14 @@ async function desktopFlow(opts: InitOptions, agents?: DetectableAgent[]): Promi
     failed: outcome.failed,
     pairLink,
   };
+}
+
+/** The waker's service, by default (`--no-waker` skips it); never fails init. */
+async function wakerStep(): Promise<void> {
+  log.heading("This computer's waker");
+  const ws = await import("./worker-service.js");
+  const { installWakerAfterInit, liveWakerInstallDeps } = await import("./waker.js");
+  await installWakerAfterInit({ ...liveWakerInstallDeps(ws), say: (line) => log.info(line) });
 }
 
 /**
@@ -542,6 +557,7 @@ async function connectStep(
     await saveDeviceGrant(podUrl, grant, { name: podProfileName(podUrl), podId });
     setActivePod(podProfileName(podUrl));
     log.success(`${grant.computer.name} connected`);
+    printDeviceNotWorn(grant);
   };
 
   if (!apiKey) await connectComputer();

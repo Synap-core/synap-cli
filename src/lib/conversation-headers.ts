@@ -23,7 +23,13 @@ export const CONVERSATION_CWD_HEADER = "X-Synap-Conversation-Cwd";
  * can be told apart. Never an identity: it only labels the count.
  */
 export const CLIENT_HEADER = "X-Synap-Client";
-export type SynapClientName = "synap-cli" | "synap-cli-mcp" | "synap-worker" | "synap-waker";
+export type SynapClientName =
+  | "synap-cli"
+  | "synap-cli-mcp"
+  | "synap-worker"
+  | "synap-waker"
+  // The host runner (`synap host`, lease and job calls on the computer key).
+  | "synap-host";
 
 /** A header value must be visible ASCII: an odd version reads `unknown` and never fails the call. */
 function headerVersion(version: string): string {
@@ -39,17 +45,88 @@ export function clientHeader(
 }
 
 /**
- * The worker's stamp, `synap-worker/<version>`: sent ONLY by `synap worker` on
- * its own orient poll. The pod records, per key, the last time a request
- * carried it (`servedAt`): proof that a process serves that agent, which a key
- * merely being used is not. Interactive commands and the MCP bridge never send
- * it, or every use of a key would read as "a worker runs".
+ * The worker's stamp, `synap-worker/<version>`: sent ONLY by `synap worker`, on
+ * its own orient poll and by the runs it launched (their MCP config and their end
+ * report), so the pod knows which program launched a runner. The pod records,
+ * per key, the last time a request carried it (`servedAt`): proof that a process
+ * serves that agent, which a key merely being used is not; never from a `once`
+ * request (`RUNNER_MODE_HEADER`). Interactive commands and the MCP bridge never
+ * send it, or every use of a key would read as "a worker runs".
  */
 export const RUNNER_HEADER = "X-Synap-Runner";
 
-/** `{ "X-Synap-Runner": "synap-worker/<version>" }`; the version is the package's. */
-export function workerRunnerHeader(version: string = cliBuild().version): Record<string, string> {
-  return { [RUNNER_HEADER]: `synap-worker/${headerVersion(version)}` };
+/**
+ * How the worker runs, beside its runner stamp: `once` for a `--once` worker (the
+ * waker starts one per wake). The pod never reads a `once` poll as a worker that
+ * keeps serving the agent (it does not stamp `servedAt`).
+ */
+export const RUNNER_MODE_HEADER = "X-Synap-Runner-Mode";
+
+/**
+ * `{ "X-Synap-Runner": "synap-worker/<version>" }`, plus `X-Synap-Runner-Mode: once`
+ * for a `--once` worker; the version is the package's.
+ */
+export function workerRunnerHeader(version: string = cliBuild().version, mode?: "once"): Record<string, string> {
+  return { [RUNNER_HEADER]: `synap-worker/${headerVersion(version)}`, ...(mode ? { [RUNNER_MODE_HEADER]: mode } : {}) };
+}
+
+/**
+ * The worker's poll names every run still alive (`X-Synap-Running: <process>[,<process>…]`,
+ * each an `X-Synap-Process` value): the pod keeps those runner rows live (their heartbeat).
+ */
+export const RUNNING_HEADER = "X-Synap-Running";
+
+/** `{ "X-Synap-Running": "<p1>,<p2>" }`, or nothing when no run is alive. */
+export function runningHeader(processes: readonly string[]): Record<string, string> {
+  return processes.length ? { [RUNNING_HEADER]: processes.join(",") } : {};
+}
+
+/**
+ * Which focus session a run works (`X-Synap-Session`), in its MCP config beside its
+ * process and state: the pod records that runner row on that session.
+ */
+export const SESSION_HEADER = "X-Synap-Session";
+
+/**
+ * How a run ended, on the call that says `ended`: its exit code (an integer, or the
+ * signal's name when a signal stopped it) and its verdict (`done` | `blocked` | `failed`).
+ */
+export const RUN_EXIT_HEADER = "X-Synap-Run-Exit";
+export const RUN_VERDICT_HEADER = "X-Synap-Run-Verdict";
+/**
+ * Why, with the verdict: its one-line sentence (`blocked — <why>`), percent-encoded
+ * UTF-8 (`encodeRunReason`: a header value must be a ByteString, and a run's reason
+ * is often not ASCII). The pod stores it beside the verdict from backend#2051 on; older pods ignore it.
+ */
+export const RUN_REASON_HEADER = "X-Synap-Run-Reason";
+
+/** The longest reason sent, in characters, and the longest encoded value (the pod drops a longer header). */
+export const RUN_REASON_MAX = 300;
+const RUN_REASON_ENCODED_MAX = 2048;
+
+/** `s` with every lone surrogate made U+FFFD (`String.prototype.toWellFormed`, which ES2022's lib does not type). */
+function wellFormed(s: string): string {
+  return s.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD");
+}
+
+/**
+ * A run's reason as `X-Synap-Run-Reason` carries it: one line (control characters
+ * and runs of whitespace made one space), at most `RUN_REASON_MAX` characters, then
+ * percent-encoded, cut by whole characters until the encoded value fits. `undefined`
+ * for an empty reason.
+ */
+export function encodeRunReason(reason: string | undefined): string | undefined {
+  // Well formed first: encodeURIComponent throws on a lone surrogate (a cut emoji), and an end report
+  // that throws is an end the pod never hears.
+  // eslint-disable-next-line no-control-regex
+  const line = wellFormed(reason ?? "").replace(/[\x00-\x1F\x7F]+/g, " ").replace(/\s+/g, " ").trim();
+  const chars = Array.from(line).slice(0, RUN_REASON_MAX);
+  let encoded = encodeURIComponent(chars.join(""));
+  while (encoded.length > RUN_REASON_ENCODED_MAX && chars.length) {
+    chars.pop();
+    encoded = encodeURIComponent(chars.join(""));
+  }
+  return encoded || undefined;
 }
 
 /**
@@ -70,6 +147,31 @@ export function wakerRunnerHeader(version: string = cliBuild().version): Record<
  */
 export const PROCESS_HEADER = "X-Synap-Process";
 export const RUNNER_STATE_HEADER = "X-Synap-Runner-State";
+
+/**
+ * On the reply to the worker's poll: the runs another run REPLACED on their
+ * session (`<process>[,<process>…]`, each an `X-Synap-Process` value the poll
+ * named). The pod refuses their writes from then on; the worker stops them.
+ * From `@synap-core/types` once published (plan d8d386c6).
+ */
+export const FENCED_HEADER = "X-Synap-Fenced";
+
+/**
+ * A process key as the pod compares it: the pod lowercases the host
+ * (`parseProcessIdentity`), and the rest is digits, so the whole key lowercased.
+ * `Antoines-MacBook-Pro.local:42:1` and `antoines-macbook-pro.local:42:1` are one process.
+ */
+export function processKeyOf(key: string): string {
+  return key.trim().toLowerCase();
+}
+
+/** The process keys an `X-Synap-Fenced` value names (`processKeyOf`); none when it is absent or empty. */
+export function fencedProcesses(value: string | null | undefined): string[] {
+  return (value ?? "")
+    .split(",")
+    .map(processKeyOf)
+    .filter(Boolean);
+}
 
 /**
  * Which MODEL a run uses and which PROVIDER serves it: facts the client

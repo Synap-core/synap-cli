@@ -23,6 +23,7 @@ import { log } from "../utils/logger.js";
 import { isPresenceRefusal, needsYouInPodAdmin } from "./presence-refusal.js";
 import {
   writeSecretFile,
+  writeSecretFileNoFollow,
   ensureSecretDir,
   readClientConfig,
   writeClientConfig,
@@ -526,18 +527,17 @@ export async function configureAgentContext(
   const { setAgentWorkspaceRouting } = await import("./pod.js");
   setAgentWorkspaceRouting({ memoryWorkspaceId: undefined, productWorkspaceIds: [] });
 
-  // Always write to ~/.synap/contexts/<surface>.md
-  const contextDir = path.join(os.homedir(), ".synap", "contexts");
-  ensureSecretDir(contextDir);
-  const globalContextPath = path.join(contextDir, `${agentType}.md`);
-  writeSecretFile(globalContextPath, content, { mode: 0o600 });
+  // Per-pod: connecting a second pod must not erase the first pod's context.
+  // The aggregate (`<agentType>.md`, CONTEXT.md) names every connected pod.
+  const { writePodContext } = await import("./pod-context.js");
+  const { aggregatePath: globalContextPath, aggregate } = writePodContext(agentType, podUrl, content);
 
   // For skills-capable surfaces, also write alongside SKILL.md
   const skillsDir = info?.skillsDir?.();
   if (skillsDir) {
     const synapSkillDir = path.join(skillsDir, "synap");
     if (!fs.existsSync(synapSkillDir)) fs.mkdirSync(synapSkillDir, { recursive: true });
-    writeSecretFile(path.join(synapSkillDir, "CONTEXT.md"), content, { mode: 0o600 });
+    writeSecretFile(path.join(synapSkillDir, "CONTEXT.md"), aggregate, { mode: 0o600 });
     log.success(`Agent context written to ${synapSkillDir}/CONTEXT.md`);
   } else {
     log.success(`Agent context written to ${globalContextPath}`);
@@ -888,6 +888,28 @@ export async function writeClaudeCodeEnv(
   }
 }
 
+/** Where `synap connect` keeps the MCP keys it hands to Claude Code (0700). */
+function mcpKeyDir(): string {
+  return path.join(os.homedir(), ".synap", "mcp-keys");
+}
+
+function safeServerFileName(serverName: string): string {
+  return serverName.replace(/[^A-Za-z0-9_-]/g, "_");
+}
+
+/**
+ * Write the bridge's key to `~/.synap/mcp-keys/<server>.key` (0600, never
+ * following a planted link) and return its path: the bridge is registered with
+ * `SYNAP_MCP_API_KEY_FILE=<path>`, so no command line or MCP config carries the key.
+ */
+export function writeMcpKeyFile(serverName: string, apiKey: string): string {
+  const dir = mcpKeyDir();
+  ensureSecretDir(dir);
+  const file = path.join(dir, `${safeServerFileName(serverName)}.key`);
+  writeSecretFileNoFollow(file, `${apiKey}\n`);
+  return file;
+}
+
 /**
  * Register the Synap MCP server with Claude Code via the official CLI, into the
  * user-scope registry (`claude mcp list` truth). Idempotent: drops any prior
@@ -903,6 +925,11 @@ export function registerClaudeCodeMcp(mcpUrl: string, apiKey: string, serverName
   const bridge = claudeCodeMcpTransport() === "bridge";
   const invocation = bridge ? resolveBridgeInvocation() : null;
   const bridgeCommand = invocation ? synapBridgeCommand(mcpUrl, invocation) : [];
+  // The bridge reads its key from a 0600 file, never from argv: `claude mcp add
+  // -e KEY=<value>` put the key in the command line of the `claude` child (any
+  // `ps` prints it) and in the bridge's own environment, which macOS `pgrep -fl`
+  // shows for a process that renames itself (finding 27c553bf).
+  const keyFile = bridge ? writeMcpKeyFile(serverName, apiKey) : null;
   try {
     // Remove legacy single-name entry and any prior pod-derived name.
     for (const name of new Set(["synap", serverName])) {
@@ -916,11 +943,11 @@ export function registerClaudeCodeMcp(mcpUrl: string, apiKey: string, serverName
       "claude",
       bridge
         ? // Stdio: Claude Code hands a stdio server its own session id, which
-          // the bridge forwards — see lib/mcp-bridge.ts. The key rides in the
-          // server's env, as the header does for http.
+          // the bridge forwards — see lib/mcp-bridge.ts. Only the key FILE's
+          // path rides in the server's env.
           // `-e` is variadic in Claude Code's CLI: the server name must come
           // BEFORE it, or `-e` swallows it as an env var.
-          ["mcp", "add", "--scope", "user", serverName, "-e", `SYNAP_MCP_API_KEY=${apiKey}`, "--", ...bridgeCommand]
+          ["mcp", "add", "--scope", "user", serverName, "-e", `SYNAP_MCP_API_KEY_FILE=${keyFile}`, "--", ...bridgeCommand]
         : ["mcp", "add", "--transport", "http", serverName, mcpUrl, "--header", header, "--scope", "user"],
       { stdio: "ignore" }
     );
@@ -937,22 +964,23 @@ export function registerClaudeCodeMcp(mcpUrl: string, apiKey: string, serverName
       log.dim("  synap connect --target=claude-code --name=team");
     }
   } catch {
-    // Never print the key (terminal scrollback / shell history). Claude Code
-    // expands ${VAR} in an http header at launch, so the printed command names
-    // an env var; the key itself goes to a 0600 file the user sources.
-    const keyFile = path.join(os.homedir(), ".synap", "mcp-keys", `${serverName.replace(/[^A-Za-z0-9_-]/g, "_")}.env`);
+    // Never print the key (terminal scrollback / shell history). The bridge
+    // form names the 0600 key file already written above. Claude Code expands
+    // ${VAR} in an http header at launch, so the http form names an env var;
+    // the key itself goes to a 0600 file the user sources.
     try {
-      ensureSecretDir(path.dirname(keyFile));
-      writeSecretFile(keyFile, `export SYNAP_MCP_KEY='${apiKey}'\n`);
       log.dim(
         `Could not run \`claude mcp add\` (is the claude CLI on PATH?). The '${serverName}' MCP server may now be UNREGISTERED in Claude Code. Register it by hand (the key is in a 0600 file, not on this screen):`
       );
-      log.dim(`  source ${keyFile}`);
-      log.dim(
-        bridge
-          ? `  claude mcp add --scope user ${serverName} -e SYNAP_MCP_API_KEY="$SYNAP_MCP_KEY" -- ${bridgeCommand.map(shellQuote).join(" ")}`
-          : `  claude mcp add --transport http ${serverName} ${mcpUrl} --header 'Authorization: Bearer \${SYNAP_MCP_KEY}' --scope user`
-      );
+      if (keyFile) {
+        log.dim(`  claude mcp add --scope user ${serverName} -e SYNAP_MCP_API_KEY_FILE=${shellQuote(keyFile)} -- ${bridgeCommand.map(shellQuote).join(" ")}`);
+      } else {
+        const envFile = path.join(mcpKeyDir(), `${safeServerFileName(serverName)}.env`);
+        ensureSecretDir(path.dirname(envFile));
+        writeSecretFile(envFile, `export SYNAP_MCP_KEY='${apiKey}'\n`);
+        log.dim(`  source ${envFile}`);
+        log.dim(`  claude mcp add --transport http ${serverName} ${mcpUrl} --header 'Authorization: Bearer \${SYNAP_MCP_KEY}' --scope user`);
+      }
     } catch {
       log.dim("Could not run `claude mcp add` (is the claude CLI on PATH?) and could not save the key file — run `synap mcp url` instead.");
     }
@@ -1141,6 +1169,37 @@ export class AgentKeyMintError extends Error {
 }
 
 /**
+ * What the pod did with a role asked of an agent (`/setup/agent`'s `role`,
+ * backend 0530, a mirror): `worn` given now, `already` it had it, `proposed`
+ * a request the person approves (`reviewUrl` to hand them), `on_approval`
+ * given with the pending connection once the person approves it,
+ * `not_wearable` the person cannot give it, nothing changed.
+ */
+export interface SetupAgentRoleAnswer {
+  slug: string;
+  label: string | null;
+  state: "worn" | "already" | "proposed" | "on_approval" | "not_wearable";
+  proposalId?: string;
+  reviewUrl?: string;
+}
+
+const ROLE_ANSWER_STATES: ReadonlySet<string> = new Set(["worn", "already", "proposed", "on_approval", "not_wearable"]);
+
+/** The pod's `role` answer, or undefined when it said none (or something unreadable). Pure. */
+export function readRoleAnswer(raw: unknown): SetupAgentRoleAnswer | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.slug !== "string" || typeof r.state !== "string" || !ROLE_ANSWER_STATES.has(r.state)) return undefined;
+  return {
+    slug: r.slug,
+    label: typeof r.label === "string" ? r.label : null,
+    state: r.state as SetupAgentRoleAnswer["state"],
+    ...(typeof r.proposalId === "string" ? { proposalId: r.proposalId } : {}),
+    ...(typeof r.reviewUrl === "string" ? { reviewUrl: r.reviewUrl } : {}),
+  };
+}
+
+/**
  * Provision an agent-owned API key for the given surface via POST /api/hub/setup/agent.
  * When requireApproval is true the key is created inactive; the user must approve in the
  * browser before this function returns.
@@ -1166,6 +1225,7 @@ export async function provisionAgentKey(
     toolProfile,
     job,
     asPerson = false,
+    wearJob = false,
   }: {
     requireApproval?: boolean;
     idempotent?: boolean;
@@ -1205,6 +1265,15 @@ export async function provisionAgentKey(
      * An older pod ignores the flag and refuses the custom type.
      */
     asPerson?: boolean;
+    /**
+     * The `job` is WORN by the engine's agent already on this computer (0530,
+     * `role-agent.ts`). The role must reach the pod, so no shortcut returns
+     * before the POST (a pre-approved key, a recorded request now active); a
+     * recorded request still waiting is refused, never filed twice. And the
+     * agent's live key is never replaced: when the pod holds one this OS user
+     * cannot reuse, this refuses instead of minting (a fresh mint revokes it).
+     */
+    wearJob?: boolean;
   } = {}
 ): Promise<{
   hubApiKey: string;
@@ -1214,10 +1283,13 @@ export async function provisionAgentKey(
   keyId?: string;
   /** Set only with `deferApproval`: the key is minted but not yet approved. */
   pending?: { pendingToken: string; reviewUrl: string };
+  /** What the pod did with the `job` asked (0530); absent when it said nothing. */
+  role?: SetupAgentRoleAnswer;
 }> {
   // `synap init` already minted — and the person approved — this key in one
   // step with the others (`approveAgentKeysAtOnce`): hand it over, mint nothing.
-  if (!deferApproval) {
+  // Not when a job is worn: that key never carried the role to the pod.
+  if (!deferApproval && !wearJob) {
     const pre = takePreApprovedKey(agentType);
     if (pre) return { ...pre, reused: false };
   }
@@ -1238,14 +1310,28 @@ export async function provisionAgentKey(
   // A request already filed from this computer is RESUMED, never filed again:
   // one approval, one key (2026-10-12: three orphaned requests in one evening).
   const recorded = pod.getPendingAgentKey(surface, podUrl);
+  // A recorded request that went live, when a job is worn: still asked below
+  // (idempotent), with its key the one to reuse, so the role reaches the pod.
+  let liveRecorded: typeof recorded = null;
   if (recorded) {
     const { classifyRecordedPending } = await import("./key-approval.js");
     const now = await classifyRecordedPending(recorded);
     if (now.kind === "active") {
       pod.clearPendingAgentKey(surface, podUrl);
-      return { hubApiKey: recorded.hubApiKey, agentUserId: recorded.agentUserId, reused: true, keyId: recorded.keyId };
-    }
-    if (now.kind === "pending" || now.kind === "unknown") {
+      if (!wearJob) {
+        return { hubApiKey: recorded.hubApiKey, agentUserId: recorded.agentUserId, reused: true, keyId: recorded.keyId };
+      }
+      liveRecorded = recorded;
+    } else if (now.kind === "pending" || now.kind === "unknown") {
+      if (wearJob) {
+        // A second request would be a second connection for the person to
+        // approve: the one waiting is settled first.
+        const link = now.state.approvalUrl ?? recorded.approvalUrl;
+        throw new Error(
+          `A connection of ${agentType} from this computer is waiting for your approval${link ? ` (${link})` : ""}: ` +
+            `approve it, then run this again. No second request was filed.`
+        );
+      }
       if (deferApproval) {
         return {
           hubApiKey: recorded.hubApiKey,
@@ -1265,8 +1351,9 @@ export async function provisionAgentKey(
         asPerson,
       });
       return { hubApiKey: recorded.hubApiKey, agentUserId: recorded.agentUserId, reused: true, keyId: recorded.keyId };
+    } else {
+      pod.clearPendingAgentKey(surface, podUrl); // dead: file a fresh request below
     }
-    pod.clearPendingAgentKey(surface, podUrl); // dead: file a fresh request below
   }
 
   // `idempotent: true` reuses the pod's existing valid key for this agentType
@@ -1317,7 +1404,10 @@ export async function provisionAgentKey(
     pendingToken?: string;
     reviewUrl?: string;
     alreadyValid?: boolean;
+    role?: unknown;
   };
+  const role = readRoleAnswer(body.role);
+  const withRole = role ? { role } : {};
   // Idempotent-reuse response: the pod already has a valid key for this agentType
   // and returns { alreadyValid: true } WITHOUT a hubApiKey — the plaintext exists
   // only at mint time and is never recoverable from the stored hash.
@@ -1329,13 +1419,16 @@ export async function provisionAgentKey(
   // saved it), verify it still resolves to this agent, and hand it back untouched —
   // no rotation, no redeploy. We mint fresh ONLY when no valid local key exists
   // (e.g. a brand-new machine). This generalizes the claude-code self-heal.
-  if (!body.hubApiKey && body.alreadyValid && idempotent) {
+  // A worn job is answered `alreadyValid` even without `idempotent` (0530).
+  if (!body.hubApiKey && body.alreadyValid && (idempotent || wearJob)) {
     // Use surfaceName for local storage lookup if provided; otherwise agentType.
     // This handles cases where pod agentType ≠ CLI surface (e.g. ChatGPT uses
     // "generic" but CLI surface is "chatgpt").
     const stored = pod.getSurfaceAgentKey(surface as import("./pod.js").SurfaceName);
-    const candidate = stored?.hubApiKey ?? fallbackCandidate;
-    const expectedAgentUserId = body.agentUserId ?? stored?.agentUserId;
+    // The request that just went live is the newest key for this instance.
+    const candidate = liveRecorded?.hubApiKey ?? stored?.hubApiKey ?? fallbackCandidate;
+    const expectedAgentUserId = body.agentUserId ?? liveRecorded?.agentUserId ?? stored?.agentUserId;
+    const candidateKeyId = liveRecorded && candidate === liveRecorded.hubApiKey ? { keyId: liveRecorded.keyId } : {};
     // On an enrolled computer a key is reused only when its agent runs HERE:
     // the same user id alone also matches an agent with no computer, or a key
     // copied from another computer (26 Nov 2026). The pod not saying (older
@@ -1361,7 +1454,7 @@ export async function provisionAgentKey(
       if (verify?.ok) {
         const st = (await verify.json().catch(() => ({}))) as { userId?: string };
         if (st.userId === expectedAgentUserId) {
-          return { hubApiKey: candidate, agentUserId: expectedAgentUserId, reused: true };
+          return { hubApiKey: candidate, agentUserId: expectedAgentUserId, reused: true, ...candidateKeyId, ...withRole };
         }
         // userId mismatch → fall through to rotate (positive invalidation).
       } else if (verify && (verify.status === 401 || verify.status === 403)) {
@@ -1370,8 +1463,17 @@ export async function provisionAgentKey(
         // Unreachable or ambiguous (5xx/timeout) — do not revoke a probably-live
         // key on a transient pod hiccup. Reuse; the operator will notice a real
         // 401 later and can force a fresh provision.
-        return { hubApiKey: candidate, agentUserId: expectedAgentUserId, reused: true };
+        return { hubApiKey: candidate, agentUserId: expectedAgentUserId, reused: true, ...candidateKeyId, ...withRole };
       }
+    }
+    if (wearJob) {
+      // The rotate below would mint a key for the engine's agent and revoke
+      // the one it runs on here. The person reconnects it on purpose instead.
+      throw new Error(
+        `${agentType} on this computer already has a live key on ${new URL(podBase).host}, and this OS user holds no working copy of it; ` +
+          `a new key would replace it, so none was minted.${roleAnswerNote(role)} ` +
+          `Run \`synap connect ${agentType}\` first, then run this again.`
+      );
     }
     // No candidate, OR positive invalidation above — rotate (mint fresh, revoke
     // old). The caller MUST persist + redeploy the new key. idempotent:false can't
@@ -1416,6 +1518,7 @@ export async function provisionAgentKey(
         agentUserId: body.agentUserId,
         reused: false,
         pending: { pendingToken: body.pendingToken, reviewUrl: body.reviewUrl },
+        ...withRole,
       };
     }
     await awaitApprovalOrThrow({
@@ -1429,7 +1532,7 @@ export async function provisionAgentKey(
       asPerson,
     });
     log.success(`  Approved! Writing ${agentType} agent key.`);
-    return { hubApiKey: body.hubApiKey, agentUserId: body.agentUserId, reused: false, keyId: body.pendingToken };
+    return { hubApiKey: body.hubApiKey, agentUserId: body.agentUserId, reused: false, keyId: body.pendingToken, ...withRole };
   }
   // Minted live (no approval asked). Still never hand out a key the pod says
   // is unusable — callers write what this returns into configs.
@@ -1437,7 +1540,23 @@ export async function provisionAgentKey(
     const { assertKeyWritable } = await import("./key-state.js");
     await assertKeyWritable(podUrl, body.hubApiKey);
   }
-  return { hubApiKey: body.hubApiKey, agentUserId: body.agentUserId ?? "", reused: false };
+  return { hubApiKey: body.hubApiKey, agentUserId: body.agentUserId ?? "", reused: false, ...withRole };
+}
+
+/** One sentence on what the pod already did with a role, for a refusal that follows it ("" when it said nothing). */
+function roleAnswerNote(role: SetupAgentRoleAnswer | undefined): string {
+  if (!role) return "";
+  const name = role.label ?? role.slug;
+  switch (role.state) {
+    case "worn":
+    case "already":
+      return ` The pod says it is also ${name}.`;
+    case "proposed":
+    case "on_approval":
+      return ` The pod asked you to let it also be ${name}${role.reviewUrl ? ` (${role.reviewUrl})` : ""}.`;
+    case "not_wearable":
+      return ` The pod does not let it be ${name}.`;
+  }
 }
 
 /**
@@ -2193,59 +2312,19 @@ async function installCodex(
   setSurfaceAgentKey("codex", { hubApiKey: effectiveApiKey, agentUserId, podUrl: cfg.podUrl });
   const mcpUrl = buildMcpUrl(cfg.podUrl, cfg.workspaceId, cfg.projectId);
 
-  // Build TOML block for HTTP MCP server
-  const mcpBlock = [
-    "",
-    "[mcp_servers.synap]",
-    `url = "${mcpUrl}"`,
-    `http_headers = { Authorization = "Bearer ${effectiveApiKey}" }`,
-    `startup_timeout_sec = 30`,
-    `enabled = true`,
-    "",
-  ].join("\n");
-
-  // Replace existing synap entry or append
-  let updated: string;
-  const sectionHeader = "[mcp_servers.synap]";
-  const sectionRe = new RegExp(
-    `\\n?\\[mcp_servers\\.synap\\][\\s\\S]*?(?=\\n\\[|$)`,
-    "g"
-  );
-  if (existing.includes(sectionHeader)) {
-    updated = existing.replace(sectionRe, "").replace(/\n{3,}/g, "\n\n").trimEnd();
-    updated = (updated ? updated + "\n" : "") + mcpBlock;
-  } else {
-    updated = existing ? `${existing.trimEnd()}\n${mcpBlock}\n` : mcpBlock;
-  }
-  if (!updated.endsWith("\n")) updated += "\n";
+  const updated = mergeCodexMcpConfig(existing, cfg.podUrl, mcpUrl, effectiveApiKey);
 
   writeSecretFile(configPath, updated, { mode: 0o600 });
 
   // Skills → append synap context to ~/.codex/instructions.md
   const instructionsPath = path.join(configDir, "instructions.md");
-  const marker = "<!-- synap-skill -->";
   let instructions = "";
   if (fs.existsSync(instructionsPath)) {
     try { instructions = fs.readFileSync(instructionsPath, "utf-8"); } catch { /* ignore */ }
   }
-
-  if (!instructions.includes(marker)) {
-    const snippet = [
-      "",
-      marker,
-      "## Synap pod access",
-      `You have access to a Synap data pod via MCP tools (server: synap).`,
-      `Pod: ${cfg.podUrl}`,
-      cfg.workspaceId ? `Default workspace: ${cfg.workspaceId}` : "Access: pod-wide",
-      "Use the synap MCP tools to search, read, and write entities, memory, and documents.",
-      "Always call orient (or list workspaces) first to discover workspace IDs.",
-      "",
-    ].join("\n");
-    writeSecretFile(
-      instructionsPath,
-      (instructions.trimEnd() + snippet).trimStart() + "\n",
-      { mode: 0o600 }
-    );
+  const mergedInstructions = mergeCodexInstructions(instructions, cfg.podUrl, cfg.workspaceId);
+  if (mergedInstructions !== instructions) {
+    writeSecretFile(instructionsPath, mergedInstructions, { mode: 0o600 });
   }
 
   log.success(`Codex config updated: ${configPath}`);
@@ -2257,6 +2336,88 @@ async function installCodex(
   log.blank();
   log.dim("Restart Codex CLI to pick up the new MCP server.");
   return true;
+}
+
+const CODEX_LEGACY_MARKER = "<!-- synap-skill -->";
+
+/** Host (+port) of a pod URL, for comparing "same pod?" across connects. */
+function codexPodHost(url: string): string {
+  try { return new URL(url).host.toLowerCase(); } catch { return url; }
+}
+
+/**
+ * Merge one pod's MCP server into a Codex config.toml. The first pod keeps the
+ * historical name `synap`; a DIFFERENT pod gets `synap-<pod>` instead of
+ * replacing it. Re-connecting the same pod replaces only its own block.
+ * (Which server Codex uses for what is routing: out of scope, see pod-context.ts.)
+ */
+export function mergeCodexMcpConfig(
+  existing: string,
+  podUrl: string,
+  mcpUrl: string,
+  effectiveApiKey: string
+): string {
+  const blockRe = (name: string) =>
+    new RegExp(`\\n?\\[mcp_servers\\.${name}\\][\\s\\S]*?(?=\\n\\[|$)`, "g");
+
+  // Does the plain `synap` entry belong to another pod?
+  let name = "synap";
+  const legacy = /\[mcp_servers\.synap\][\s\S]*?(?=\n\[|$)/.exec(existing);
+  if (legacy) {
+    const url = /^\s*url\s*=\s*"([^"]+)"/m.exec(legacy[0])?.[1];
+    if (url && codexPodHost(url) !== codexPodHost(podUrl)) {
+      name = mcpServerNameFromPodUrl(podUrl, "synap-pod");
+    }
+  }
+
+  const mcpBlock = [
+    "",
+    `[mcp_servers.${name}]`,
+    `url = "${mcpUrl}"`,
+    `http_headers = { Authorization = "Bearer ${effectiveApiKey}" }`,
+    `startup_timeout_sec = 30`,
+    `enabled = true`,
+    "",
+  ].join("\n");
+
+  let updated: string;
+  if (existing.includes(`[mcp_servers.${name}]`)) {
+    updated = existing.replace(blockRe(name), "").replace(/\n{3,}/g, "\n\n").trimEnd();
+    updated = (updated ? updated + "\n" : "") + mcpBlock;
+  } else {
+    updated = existing ? `${existing.trimEnd()}\n${mcpBlock}\n` : mcpBlock;
+  }
+  if (!updated.endsWith("\n")) updated += "\n";
+  return updated;
+}
+
+/**
+ * Append this pod's access note to Codex instructions.md, once PER POD. The old
+ * single `<!-- synap-skill -->` marker made the first pod block every other.
+ * A legacy block counts as present only for the pod it names.
+ */
+export function mergeCodexInstructions(
+  instructions: string,
+  podUrl: string,
+  workspaceId?: string
+): string {
+  const marker = `<!-- synap-skill pod=${codexPodHost(podUrl)} -->`;
+  if (instructions.includes(marker)) return instructions;
+  if (instructions.includes(CODEX_LEGACY_MARKER) && instructions.includes(`Pod: ${podUrl}`)) {
+    return instructions;
+  }
+  const snippet = [
+    "",
+    marker,
+    "## Synap pod access",
+    `You have access to a Synap data pod via MCP tools (server: ${mcpServerNameFromPodUrl(podUrl, "synap")}).`,
+    `Pod: ${podUrl}`,
+    workspaceId ? `Default workspace: ${workspaceId}` : "Access: pod-wide",
+    "Use the synap MCP tools to search, read, and write entities, memory, and documents.",
+    "Always call orient (or list workspaces) first to discover workspace IDs.",
+    "",
+  ].join("\n");
+  return (instructions.trimEnd() + snippet).trimStart() + "\n";
 }
 
 // ─── Shared MCP config types ─────────────────────────────────────────────────

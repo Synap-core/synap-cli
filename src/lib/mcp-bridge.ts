@@ -68,6 +68,24 @@ import {
 type JsonRpcId = string | number;
 type JsonRpcMessage = { jsonrpc?: string; id?: JsonRpcId | null; method?: string; result?: unknown };
 
+/**
+ * The key the bridge sends, from its environment. `SYNAP_MCP_API_KEY_FILE` (a
+ * 0600 file `synap connect` writes) comes first: the key is then in no command
+ * line and in no process environment (finding 27c553bf). `SYNAP_MCP_API_KEY`
+ * is kept for registrations made before the file existed. A named file that
+ * cannot be read, or is empty, is an error, never a fall back to the inherited
+ * `SYNAP_HUB_API_KEY` (which may be another identity's key).
+ */
+export function bridgeKeyFromEnv(env: NodeJS.ProcessEnv): string | undefined {
+  const file = env.SYNAP_MCP_API_KEY_FILE;
+  if (file) {
+    const key = fs.readFileSync(file, "utf8").trim();
+    if (!key) throw new Error(`SYNAP_MCP_API_KEY_FILE ${file} is empty`);
+    return key;
+  }
+  return env.SYNAP_MCP_API_KEY || env.SYNAP_HUB_API_KEY || undefined;
+}
+
 export interface McpBridgeOptions {
   url: string;
   apiKey: string;
@@ -92,6 +110,41 @@ export interface McpBridgeOptions {
    * absent = no model headers. A function is asked again for each request.
    */
   modelFile?: string | (() => string | undefined);
+  /**
+   * True once the process that spawned the bridge is gone (`parentWatch`): the
+   * bridge then stops at once, its pending requests abandoned. Absent = not watched.
+   */
+  parentGone?: () => boolean;
+  /** How often `parentGone` is asked. Default 10 s. */
+  parentCheckMs?: number;
+  /** After stdin closes, how long the requests still in flight may take to answer. Default 5 s. */
+  endGraceMs?: number;
+}
+
+/**
+ * Whether the bridge's parent (Claude Code) is gone: this process was handed to
+ * another parent (`process.ppid` is no longer `parentPid`), or `parentPid` no
+ * longer exists. A bridge whose parent died without closing its stdin (a pipe
+ * another process still holds) otherwise lives on for days (dogfood 13 Dec
+ * 2026: ~50 of them, the oldest up 5 days).
+ */
+export function parentWatch(
+  parentPid: number,
+  read: { ppid?: () => number; alive?: (pid: number) => boolean } = {}
+): () => boolean {
+  const ppid = read.ppid ?? (() => process.ppid);
+  const alive =
+    read.alive ??
+    ((pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (err) {
+        // EPERM: it exists, owned by someone else.
+        return (err as NodeJS.ErrnoException).code === "EPERM";
+      }
+    });
+  return () => parentPid > 1 && (ppid() !== parentPid || !alive(parentPid));
 }
 
 /** A Claude Code session id as a file name, as synap-bridge names it: nothing that walks a path. */
@@ -308,8 +361,10 @@ export function sseEvents(buffer: string): { events: string[]; rest: string } {
 }
 
 /**
- * Pump stdin → pod → stdout until stdin closes and every in-flight request has
- * answered. Resolves when done; never rejects (failures become JSON-RPC errors).
+ * Pump stdin → pod → stdout until stdin closes and the requests in flight have
+ * answered (at most `endGraceMs` more), or until its parent is gone
+ * (`parentGone`, at once). Resolves when done; never rejects (failures become
+ * JSON-RPC errors).
  */
 export async function runMcpBridge(opts: McpBridgeOptions): Promise<void> {
   const input = opts.input ?? process.stdin;
@@ -320,6 +375,8 @@ export async function runMcpBridge(opts: McpBridgeOptions): Promise<void> {
   let protocolVersion: string | undefined;
   const inFlight = new Set<Promise<void>>();
   const ranOn = modelHandoffReader(opts.modelFile);
+  /** Aborted when the parent is gone: every request still waiting on the pod stops. */
+  const stopped = new AbortController();
 
   const write = (msg: unknown) => {
     if (msg && typeof msg === "object") {
@@ -368,9 +425,10 @@ export async function runMcpBridge(opts: McpBridgeOptions): Promise<void> {
     const emitAll = (payload: unknown) => (Array.isArray(payload) ? payload.forEach(emit) : emit(payload));
     // The conversation as it is NOW: a /clear or /branch since the last request moves it.
     const conversation = headersNow();
+    const abort = signal && typeof AbortSignal.any === "function" ? AbortSignal.any([signal, stopped.signal]) : (signal ?? stopped.signal);
     try {
       const res = await doFetch(opts.url, {
-        ...(signal ? { signal } : {}),
+        signal: abort,
         method: "POST",
         headers: {
           Authorization: `Bearer ${opts.apiKey}`,
@@ -494,11 +552,40 @@ export async function runMcpBridge(opts: McpBridgeOptions): Promise<void> {
   };
 
   const rl = readline.createInterface({ input, crlfDelay: Infinity });
-  for await (const raw of rl) {
-    const line = raw.trim();
-    if (!line) continue;
-    const p = forward(line).finally(() => inFlight.delete(p));
-    inFlight.add(p);
+  let parentTimer: ReturnType<typeof setInterval> | undefined;
+  if (opts.parentGone) {
+    const gone = opts.parentGone;
+    parentTimer = setInterval(() => {
+      if (!gone()) return;
+      clearInterval(parentTimer);
+      log("the process that started this bridge is gone: stopping");
+      stopped.abort();
+      rl.close();
+    }, opts.parentCheckMs ?? 10_000);
+    parentTimer.unref?.();
   }
-  await Promise.all(inFlight);
+  try {
+    for await (const raw of rl) {
+      const line = raw.trim();
+      if (!line) continue;
+      const p = forward(line).finally(() => inFlight.delete(p));
+      inFlight.add(p);
+    }
+  } finally {
+    clearInterval(parentTimer);
+  }
+  if (stopped.signal.aborted || !inFlight.size) return;
+  // stdin closed: the client is going; a request the pod never answers must not keep the bridge alive.
+  let grace: ReturnType<typeof setTimeout> | undefined;
+  const late = await Promise.race([
+    Promise.all(inFlight).then(() => false),
+    new Promise<boolean>((r) => {
+      grace = setTimeout(() => r(true), opts.endGraceMs ?? 5_000);
+    }),
+  ]);
+  clearTimeout(grace);
+  if (late) {
+    log(`stdin closed; ${inFlight.size} request(s) still waiting on the pod were abandoned`);
+    stopped.abort();
+  }
 }

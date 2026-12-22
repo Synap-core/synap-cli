@@ -668,17 +668,6 @@ final class Controller {
         if let last = lastToolState, last.state == state, last.reason == reason { return }
         if lastToolState == nil || lastToolState?.state != state || lastToolState?.reason != reason { toolStateSince = Date() }
         lastToolState = (state, reason)
-        let data = toolStateJSON(state: state, reason: reason, since: toolStateSince)
-        let fm = FileManager.default
-        try? fm.createDirectory(at: paths.toolDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let tmp = paths.toolDir.appendingPathComponent(".state.json.\(ProcessInfo.processInfo.processIdentifier).tmp")
-        guard (try? data.write(to: tmp)) != nil else {
-            appendLog("cannot write \(paths.toolState.path)")
-            return
-        }
-        if rename(tmp.path, paths.toolState.path) != 0 {
-            appendLog("cannot write \(paths.toolState.path): \(String(cString: strerror(errno)))")
-            try? fm.removeItem(at: tmp)
-        }
+        writeToolStateFile(toolStateJSON(state: state, reason: reason, since: toolStateSince), paths: paths)
     }
 }

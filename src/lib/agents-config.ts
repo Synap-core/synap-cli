@@ -58,6 +58,9 @@ export function savedAgentsById(): Map<string, string> {
   return out;
 }
 
+/** What an agent may be named on this computer: it names a file, a log and a service, so never a path. */
+export const AGENT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
 export function listAgents(): Array<{ name: string; profile: AgentProfile }> {
   const cfg = readConfig();
   return Object.entries(cfg.agents ?? {}).map(([name, profile]) => ({ name, profile }));
@@ -110,7 +113,11 @@ export function unknownAgentMessage(name: string): string | null {
 export function resolveAgentOverride(): AgentProfile | null {
   const name = process.env.SYNAP_AGENT;
   if (!name) return null;
+  return savedAgentProfile(name);
+}
 
+/** The saved agent `name`, from either store (see `resolveAgentOverride`); null = no key saved for it. */
+export function savedAgentProfile(name: string): AgentProfile | null {
   const fromAgents = getAgent(name);
   if (fromAgents) return fromAgents;
 

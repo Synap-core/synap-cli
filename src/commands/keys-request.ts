@@ -18,6 +18,7 @@ import path from "node:path";
 import chalk from "chalk";
 import {
   resolveHubConfig,
+  type HubConfig,
   hubGet,
   hubPost,
   HubError,
@@ -178,6 +179,7 @@ export async function runKeysRequest(opts: KeysRequestOpts, deps: KeysRequestDep
     return EXIT_DENIED;
   }
   const deadline = deps.now() + waitMs;
+  deps.log(`Requesting a key on ${podHost(deps.podUrl)}`);
 
   for (;;) {
     // 1. FILE, or resume the request saved beside --out
@@ -228,7 +230,7 @@ export async function runKeysRequest(opts: KeysRequestOpts, deps: KeysRequestDep
         writeFileAtomic(statePath(opts.out), JSON.stringify(state), { mode: 0o600 });
       }
     }
-    deps.log(`Approve the key here: ${filed.review_url}`);
+    deps.log(`Approve the key on ${podHost(deps.podUrl)}: ${filed.review_url}`);
     deps.log(`Request ${filed.request_id}`);
     if (opts.noWait) {
       deps.log(`Saved to ${statePath(opts.out!)}. Run the same command to collect the key once it is approved.`);
@@ -299,8 +301,33 @@ function deliver(opts: KeysRequestOpts, deps: KeysRequestDeps, key: KeyCollected
 
 // ── CLI entry points ─────────────────────────────────────────────────────────
 
+/** The host a person recognises their pod by (`menteo-test.pod.synap.live`). */
+export function podHost(podUrl: string): string {
+  try {
+    return new URL(podUrl).host;
+  } catch {
+    return podUrl;
+  }
+}
+
+/**
+ * The pod and key a `keys request` runs against: whatever `resolveHubConfig`
+ * answers. A key request is approved for ONE pod, and the shared resolver
+ * already refuses to send one pod's key to another (SYNAP_POD_URL without
+ * SYNAP_HUB_API_KEY uses the key saved for that pod, else throws naming both
+ * hosts), so there is no second rule here, only the exit.
+ */
+async function resolveKeysTarget(): Promise<HubConfig> {
+  try {
+    return await resolveHubConfig({});
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(EXIT_DENIED);
+  }
+}
+
 export async function keysRequest(opts: KeysRequestOpts): Promise<void> {
-  const cfg = await resolveHubConfig({});
+  const cfg = await resolveKeysTarget();
   const out = opts.out ? path.resolve(opts.out) : undefined;
   const code = await runKeysRequest(
     { ...opts, out },
@@ -325,7 +352,8 @@ interface TemplateRow {
 }
 
 export async function keysListTemplates(): Promise<void> {
-  const cfg = await resolveHubConfig({});
+  const cfg = await resolveKeysTarget();
+  console.error(`Templates on ${podHost(cfg.podUrl)}`);
   const res = (await hubGet("/keys/templates", {}, cfg)) as { templates: TemplateRow[] };
   for (const t of res.templates) {
     const life = t.expiresInDays ? `${t.expiresInDays}d` : "no expiry";

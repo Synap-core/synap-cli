@@ -29,6 +29,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { log } from "../utils/logger.js";
+import { processAlive } from "../lib/process-group.js";
 import { hubGet, renderHubError, resolveHubConfig } from "../lib/hub-client.js";
 import { classifyProposalStatus, statusOf } from "./proposals-await.js";
 import { getActivePodConfig } from "../lib/pod.js";
@@ -48,6 +49,7 @@ import {
   type RecorderSettings,
 } from "../lib/recorder/settings.js";
 import {
+  APPS_LIST_FROM_VERSION,
   RECORDER_CAPABILITY,
   RECORDER_LOGIN_ITEM,
   SENDER_KEYS,
@@ -57,6 +59,7 @@ import {
   parseLocation,
   toolSettingsFile,
   toolStateFile,
+  type AppEntry,
   type RecorderConfig,
   type ToolValues,
 } from "../lib/recorder/tool.js";
@@ -137,17 +140,6 @@ interface RecorderState {
 function readState(paths: RecorderPaths): RecorderState | null {
   if (!fs.existsSync(paths.state)) return null;
   return JSON.parse(fs.readFileSync(paths.state, "utf8")) as RecorderState;
-}
-
-function alive(pid: number | undefined): boolean {
-  if (!pid) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    // EPERM: the process exists but is not ours. ESRCH: it is gone.
-    return (err as NodeJS.ErrnoException).code === "EPERM";
-  }
 }
 
 function domain(): string {
@@ -241,9 +233,26 @@ export function settingsChange(key: string, raw: string): Record<string, unknown
   throw new Error(`${key} is not a recorder setting. Settings: ${TOOL_SETTING_KEYS.join(", ")}`);
 }
 
-/** The `apps` and `windowTitles` after an add (the same app with a window title narrows it to those windows). */
-export function appsAfterAdd(values: ToolValues, bundleId: string, windowTitle?: string): Pick<ToolValues, "apps" | "windowTitles"> {
-  const apps = [...(values.apps ?? [])];
+/** Version 3's `apps` as entries (a bare string is `{app}`). */
+function appEntries(values: ToolValues): AppEntry[] {
+  return (values.apps ?? []).map((a) => (typeof a === "string" ? { app: a } : { ...a }));
+}
+
+/**
+ * The apps setting after an add, in the shape of the settings version the
+ * runner wrote (`version`). Up to version 2: `apps` + `windowTitles` (the same
+ * app with a window title narrows it to those windows). From version 3: one
+ * `apps` list of {app, titleEndsWith?} (an app added without a title records
+ * every window of it).
+ */
+export function appsAfterAdd(values: ToolValues, bundleId: string, windowTitle?: string, version = 1): Pick<ToolValues, "apps" | "windowTitles"> {
+  if (version >= APPS_LIST_FROM_VERSION) {
+    const apps = appEntries(values);
+    const same = (e: AppEntry) => e.app === bundleId && (e.titleEndsWith || undefined) === (windowTitle || undefined);
+    if (!apps.some(same)) apps.push(windowTitle ? { app: bundleId, titleEndsWith: windowTitle } : { app: bundleId });
+    return { apps };
+  }
+  const apps = [...((values.apps ?? []) as string[])];
   if (!apps.includes(bundleId)) apps.push(bundleId);
   let windowTitles = [...(values.windowTitles ?? [])];
   if (windowTitle && !windowTitles.some((t) => t.app === bundleId && t.title === windowTitle)) {
@@ -252,9 +261,29 @@ export function appsAfterAdd(values: ToolValues, bundleId: string, windowTitle?:
   return { apps, windowTitles };
 }
 
-/** The `apps` and `windowTitles` after a remove; null when nothing matched (said, never a silent success). */
-export function appsAfterRemove(values: ToolValues, bundleId: string, windowTitle?: string): Pick<ToolValues, "apps" | "windowTitles"> | null {
-  const apps = values.apps ?? [];
+/**
+ * From version 3 an app added WHOLE next to its title filters records every window of it (the whole entry wins, in
+ * the app and in `rulesFromTool`): said, never a silent widening. Null when nothing widens.
+ */
+export function wideningNote(values: ToolValues, bundleId: string, windowTitle: string | undefined, version = 1): string | null {
+  if (version < APPS_LIST_FROM_VERSION || windowTitle) return null;
+  const titles = appEntries(values)
+    .filter((e) => e.app === bundleId && e.titleEndsWith)
+    .map((e) => `"${e.titleEndsWith}"`);
+  if (titles.length === 0) return null;
+  return `${bundleId} will record EVERY window: added whole, it no longer keeps to the windows titled ${titles.join(", ")}. To keep only those, remove it and add it again with --window.`;
+}
+
+/** The apps setting after a remove, in the shape of the runner's settings version; null when nothing matched (said, never a silent success). */
+export function appsAfterRemove(values: ToolValues, bundleId: string, windowTitle?: string, version = 1): Pick<ToolValues, "apps" | "windowTitles"> | null {
+  if (version >= APPS_LIST_FROM_VERSION) {
+    const apps = appEntries(values);
+    // With a title: that one entry (the app's last title gone, the app goes with it). Without: every entry of the app.
+    const hit = (e: AppEntry) => e.app === bundleId && (windowTitle === undefined || e.titleEndsWith === windowTitle);
+    const kept = apps.filter((e) => !hit(e));
+    return kept.length === apps.length ? null : { apps: kept };
+  }
+  const apps = (values.apps ?? []) as string[];
   const titles = values.windowTitles ?? [];
   if (windowTitle !== undefined) {
     const kept = titles.filter((t) => !(t.app === bundleId && t.title === windowTitle));
@@ -267,11 +296,11 @@ export function appsAfterRemove(values: ToolValues, bundleId: string, windowTitl
   return { apps: apps.filter((a) => a !== bundleId), windowTitles: titles.filter((t) => t.app !== bundleId) };
 }
 
-/** The suggested apps (DEFAULT_APPS) as the capability's values. */
-export function defaultAppsValues(): Pick<ToolValues, "apps" | "windowTitles"> {
-  let v: ToolValues = { apps: [], windowTitles: [] };
-  for (const a of DEFAULT_APPS) v = { ...v, ...appsAfterAdd(v, a.bundleId, a.windowTitle) };
-  return { apps: v.apps, windowTitles: v.windowTitles };
+/** The suggested apps (DEFAULT_APPS) added to `values`, in the shape of the runner's settings version. */
+export function defaultAppsValues(version = 1, values: ToolValues = version >= APPS_LIST_FROM_VERSION ? { apps: [] } : { apps: [], windowTitles: [] }): Pick<ToolValues, "apps" | "windowTitles"> {
+  let v: ToolValues = values;
+  for (const a of DEFAULT_APPS) v = { ...v, ...appsAfterAdd(v, a.bundleId, a.windowTitle, version) };
+  return version >= APPS_LIST_FROM_VERSION ? { apps: v.apps } : { apps: v.apps, windowTitles: v.windowTitles };
 }
 
 /** Ask the pod for an action on this Mac's recorder (install / update), with settings; run it here. */
@@ -298,7 +327,9 @@ export function installSettings(opts: InstallOpts): Record<string, unknown> {
     ...(opts.storage ? { storage: opts.storage } : {}),
     ...(opts.library ? { library: opts.library } : {}),
     ...(opts.mode ? { mode: opts.mode } : {}),
-    ...(opts.defaultApps ? defaultAppsValues() : {}),
+    // --default-apps sends no apps: the catalog's default IS the suggested list (DEFAULT_APPS) in every settings
+    // version, and before the install this Mac cannot know which version the pod will install (v2 ids + windowTitles,
+    // v3 one list of {app, titleEndsWith}); a value in the other shape would be refused.
   };
 }
 
@@ -402,7 +433,7 @@ export async function recordStatus(opts: Common): Promise<void> {
     const config = recorderConfig();
     const { settings, paths } = config;
     const state = readState(recorderPaths());
-    const running = alive(state?.pid) && state?.running !== false;
+    const running = processAlive(state?.pid) && state?.running !== false;
     const { readToolState } = await import("../lib/host/tool-setup.js");
     const tool = config.source === "tool" ? readToolState(toolStateFile()) : null;
     const outbox = listClips(paths.outbox);
@@ -543,7 +574,10 @@ export async function recordAppsAdd(idOrName: string, opts: { window?: string; n
     const resolved = await resolveBundleId(idOrName);
     const config = recorderConfig();
     if (config.source === "tool") {
-      const change = appsAfterAdd(config.values ?? {}, resolved.bundleId, opts.window);
+      const values = config.values ?? {};
+      const change = appsAfterAdd(values, resolved.bundleId, opts.window, config.version);
+      const widened = wideningNote(values, resolved.bundleId, opts.window, config.version);
+      if (widened) log.warn(widened);
       if (!(await askPod("update", change))) process.exitCode = 1;
       return;
     }
@@ -563,9 +597,7 @@ export async function recordAppsDefaults(): Promise<void> {
   try {
     const config = recorderConfig();
     if (config.source === "tool") {
-      let v: ToolValues = config.values ?? {};
-      for (const a of DEFAULT_APPS) v = { ...v, ...appsAfterAdd(v, a.bundleId, a.windowTitle) };
-      if (!(await askPod("update", { apps: v.apps, windowTitles: v.windowTitles }))) process.exitCode = 1;
+      if (!(await askPod("update", defaultAppsValues(config.version, config.values ?? {})))) process.exitCode = 1;
       return;
     }
     let settings = loadSettings();
@@ -582,7 +614,7 @@ export async function recordAppsRemove(idOrName: string, opts: { window?: string
     const config = recorderConfig();
     if (config.source === "tool") {
       const { bundleId } = await resolveBundleId(idOrName);
-      const change = appsAfterRemove(config.values ?? {}, bundleId, opts.window);
+      const change = appsAfterRemove(config.values ?? {}, bundleId, opts.window, config.version);
       if (!change) {
         log.error(`No recorded app matches "${idOrName}"${opts.window ? ` with window "${opts.window}"` : ""}: see synap record apps list`);
         process.exit(1);
@@ -669,7 +701,7 @@ export function takeLock(lock: string): (() => void) | null {
     fs.writeFileSync(lock, mine, { flag: "wx" });
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-    if (alive(Number(fs.readFileSync(lock, "utf8").trim()))) return null;
+    if (processAlive(Number(fs.readFileSync(lock, "utf8").trim()))) return null;
     // The holder is gone. Move its lock aside (one rename of it can win),
     // check what was moved is really dead (another sender may have taken
     // the lock meanwhile: give it back), then create ours exclusively.
@@ -680,7 +712,7 @@ export function takeLock(lock: string): (() => void) | null {
       if ((moveErr as NodeJS.ErrnoException).code === "ENOENT") return null; // someone else moved it first
       throw moveErr;
     }
-    if (alive(Number(fs.readFileSync(aside, "utf8").trim()))) {
+    if (processAlive(Number(fs.readFileSync(aside, "utf8").trim()))) {
       fs.renameSync(aside, lock);
       return null;
     }

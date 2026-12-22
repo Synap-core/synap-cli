@@ -60,9 +60,25 @@ export const toolLocationsFile = () => locationsFileOf(localPlaceholders(), RECO
 /** The `location` setting the clips go to (`storeOn`: one of the person's computers and a folder on it). */
 export const STORE_ON = "storeOn";
 
+/**
+ * One entry of `apps` from settings version 3: an app, and optionally the end
+ * of the window titles it is narrowed to. A bare string (`"com.apple.mail"`)
+ * is read as `{app}`.
+ */
+export interface AppEntry {
+  app: string;
+  titleEndsWith?: string;
+}
+
 /** The values the capability declares (catalog `settings.fields`). */
 export interface ToolValues {
-  apps?: string[];
+  /**
+   * What is recorded. Up to settings version 2: app ids, narrowed by
+   * `windowTitles`. From version 3 ({@link APPS_LIST_FROM_VERSION}): ONE list
+   * of {@link AppEntry} (`windowTitles` is gone).
+   */
+  apps?: Array<string | AppEntry>;
+  /** Settings version 1 and 2 only: narrows an app of `apps` to its windows so titled. */
   windowTitles?: Array<{ app: string; title: string }>;
   storage?: string;
   /** An older manifest's library id; a newer one names a location (`storeOn`). */
@@ -156,20 +172,59 @@ export function libraryOf(values: ToolValues, locations: Record<string, LeasedLo
   return legacy ? { libraryId: legacy } : { none: "no place is chosen for the clips (storeOn)" };
 }
 
+/** The settings version from which `apps` is ONE list of {@link AppEntry} and `windowTitles` is gone. */
+export const APPS_LIST_FROM_VERSION = 3;
+
 /**
- * The app's rule list from `apps` + `windowTitles`, the same mapping as the app (`RecorderSettings.parseTool`);
+ * The app's rule list from the runner's values, by the settings version it
+ * wrote beside them: the same mapping as the app (`RecorderSettings.parseTool`);
  * both suites read the cases in native/recorder/Tests/RecorderCoreTests/app-rules.cases.json. Which rule records a
  * window (the default browser resolved first, a conflict recorded as nothing) is the app's (`resolveRule`).
+ *
+ * - Up to version 2: `apps` (ids) + `windowTitles` ({app, title}): an app with
+ *   window titles records ONLY its windows so titled.
+ * - From version 3: `apps` is a list of {app, titleEndsWith?} (a bare string
+ *   is {app}). An app with an entry without `titleEndsWith` records every
+ *   window, whatever else is listed for it; an app whose entries all carry
+ *   one records only its windows whose title ends with one of them. The rules
+ *   come in the order each app first appears.
  */
-export function rulesFromTool(values: ToolValues): AppRule[] {
+export function rulesFromTool(values: ToolValues, version = 1): AppRule[] {
+  if (version >= APPS_LIST_FROM_VERSION) return rulesFromAppList(values.apps ?? []);
   const titles = values.windowTitles ?? [];
   const rules: AppRule[] = [];
-  for (const id of values.apps ?? []) {
+  for (const id of (values.apps ?? []) as string[]) {
     if (!id) continue;
     const narrowed = titles.filter((t) => t.app === id);
     if (narrowed.length === 0) rules.push({ bundleId: id });
     // An app with window titles records ONLY its windows so titled.
     else for (const t of narrowed) rules.push({ bundleId: id, windowTitle: t.title });
+  }
+  return rules;
+}
+
+/** Version 3's `apps` as rules. An item that is neither an app id nor {app} THROWS (the sender then sends nothing, as the app records nothing). */
+function rulesFromAppList(apps: Array<string | AppEntry>): AppRule[] {
+  if (!Array.isArray(apps)) throw new Error("apps must be a list of {app, titleEndsWith}");
+  /** Per app, in first-seen order: null = every window, else the title ends it is narrowed to. */
+  const byApp = new Map<string, string[] | null>();
+  for (const item of apps) {
+    const entry = typeof item === "string" ? { app: item } : item;
+    if (!entry || typeof entry !== "object" || typeof entry.app !== "string") throw new Error("each apps item needs an app");
+    if (entry.titleEndsWith !== undefined && entry.titleEndsWith !== null && typeof entry.titleEndsWith !== "string") {
+      throw new Error("titleEndsWith must be text");
+    }
+    if (!entry.app) continue;
+    const title = entry.titleEndsWith || "";
+    const seen = byApp.get(entry.app);
+    if (!title) byApp.set(entry.app, null);
+    else if (seen === undefined) byApp.set(entry.app, [title]);
+    else if (seen !== null && !seen.includes(title)) seen.push(title);
+  }
+  const rules: AppRule[] = [];
+  for (const [app, titles] of byApp) {
+    if (titles === null) rules.push({ bundleId: app });
+    else for (const t of titles) rules.push({ bundleId: app, windowTitle: t });
   }
   return rules;
 }
@@ -181,6 +236,8 @@ export interface RecorderConfig {
   paths: RecorderPaths;
   /** The capability's values as the runner wrote them (tool source only). */
   values?: ToolValues;
+  /** The settings version the runner wrote beside them (tool source only). */
+  version?: number;
   /** The capability's storage folder, expanded (tool source only). */
   storage?: string;
   /** Why there is no library to send to yet (tool source only). */
@@ -214,7 +271,7 @@ export function loadRecorderConfig(opts: { activePodUrl?: () => string | undefin
       podUrl: legacy.podUrl || opts.activePodUrl?.() || "",
       mode: v.mode ?? "all",
       bufferMinutes: v.bufferMinutes ?? legacy.bufferMinutes,
-      apps: rulesFromTool(v),
+      apps: rulesFromTool(v, tool.version),
       video: { ...legacy.video, ...(v.fps !== undefined ? { fps: v.fps } : {}), ...(v.maxHeight !== undefined ? { maxHeight: v.maxHeight } : {}) },
       limits: { ...legacy.limits, ...(typeof v.keepFreeGB === "number" ? { minFreeGB: keepFreeGBOf(v.keepFreeGB, tool.version) } : {}) },
       // The clips travel through the pod (library.add with a pod file): no host, no path.
@@ -222,7 +279,7 @@ export function loadRecorderConfig(opts: { activePodUrl?: () => string | undefin
     },
     toolSettingsFile()
   );
-  return { source: "tool", settings, paths: clipPaths(legacyPaths, storage), values: v, storage, ...("none" in lib ? { noLibrary: lib.none } : {}) };
+  return { source: "tool", settings, paths: clipPaths(legacyPaths, storage), values: v, version: tool.version, storage, ...("none" in lib ? { noLibrary: lib.none } : {}) };
 }
 
 /** The clip folders under the storage folder; the sender's own files stay where they were. */

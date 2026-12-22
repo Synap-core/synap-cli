@@ -37,6 +37,12 @@ vi.mock("../src/lib/auth.js", async (orig) => ({
 vi.mock("../src/lib/agent-detect.js", () => ({
   detectAgents: () => [{ target: "claude-code", label: "Claude Code", found: false }],
 }));
+// The waker's service (init's last step, decision 6d3306dd): recorded, never installed here.
+const wakerInstalls = vi.hoisted(() => [] as unknown[]);
+vi.mock("../src/commands/waker.js", async (orig) => ({
+  ...(await orig<typeof import("../src/commands/waker.js")>()),
+  installWakerAfterInit: async (d: unknown) => (wakerInstalls.push(d), "installed"),
+}));
 /** Any request to the retired CP→pod handshake (assertion or exchange). */
 const retiredHandshake = () =>
   hits.filter((h) => h.includes("/federation/exchange") || h.includes("/federation/assertion"));
@@ -96,6 +102,7 @@ afterAll(() => {
 beforeEach(() => {
   hits.length = 0;
   asked.length = 0;
+  wakerInstalls.length = 0;
   authStatus = 200;
   fs.rmSync(path.join(home, ".synap"), { recursive: true, force: true });
 });
@@ -135,6 +142,16 @@ describe("synap init on a managed pod", () => {
       agentUserId: "c-1",
       keyExpiresAt: "2027-01-09T00:00:00.000Z",
     });
+    // Set up: the waker's service is installed by default.
+    expect(wakerInstalls).toHaveLength(1);
+  });
+
+  it("--no-waker: the computer is set up and no waker service is installed", async () => {
+    tokenAnswer = { status: 200, body: GRANT };
+    const { init } = await import("../src/commands/init.js");
+    await init({ podUrl: MANAGED, waker: false });
+    expect(await savedProfile()).toMatchObject({ hubApiKey: "computer-key", credential: "computer" });
+    expect(wakerInstalls).toEqual([]);
   });
 
   it("denied: nothing saved, the advanced ways are offered after a retry", async () => {

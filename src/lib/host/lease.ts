@@ -52,6 +52,7 @@ import {
 } from "./provider-ops.js";
 import { readComputerManifest } from "./tool.js";
 import { defaultContext, envWithPrerequisites, installTool, removeTool, runProcess, verifyTool, type RunContext } from "./tool-run.js";
+import { thisComputerReadConfinement, type ConfinementProbe, type ReadConfinement } from "./confine.js";
 import {
   applyToolSetup,
   checkRemovable,
@@ -70,9 +71,16 @@ import {
   type ToolSetupPlan,
 } from "./tool-setup.js";
 import { capabilityKeyOk } from "./tool-settings.js";
-import { runRecipe, type RecipeRunDeps } from "./recipe-run.js";
+import { isReadJob, RecipeFailure, runRecipe, type RecipeRunDeps } from "./recipe-run.js";
 import { checkComputerFilesJob, runComputerFiles } from "./computer-files.js";
+import { runAgentAddJob, type AgentAddContext } from "./agent-add.js";
+import { runCliUpdateJob, type CliUpdateContext } from "./cli-update.js";
 import {
+  ABORT_LOST,
+  ABORT_RUNNER_STOPPED,
+  ABORT_STOPPED,
+  AGENT_ADD_JOB_KIND,
+  CLI_UPDATE_JOB_KIND,
   COMPUTER_FILES_CAPABILITY,
   fitFinishBody,
   HOST_LEASE_WAIT_SECONDS,
@@ -89,7 +97,7 @@ import {
   type HostJobFile,
   type HostLog,
   type HostToolState,
-  type LeasedHostJob,
+  type LeasedJob,
   type ToolCheck,
 } from "./wire.js";
 
@@ -109,6 +117,17 @@ export const DEFAULT_CLOCKS: Clocks = { pullMs: PULL_SECONDS * 1000, startMs: ST
 
 export interface RunnerDeps {
   hub: HostHub;
+  /**
+   * How an `agent_add` runs here (`agent-add.ts`): set only on the waker's
+   * runner. With it, each lease names `agent_add` in `jobKinds` (`serveHost`).
+   */
+  agentAdd?: AgentAddContext;
+  /**
+   * How a `cli_update` runs here (`cli-update.ts`): set only on the waker's
+   * runner, which the update restarts. With it, each lease names `cli_update`
+   * in `jobKinds` (`serveHost`).
+   */
+  cliUpdate?: CliUpdateContext;
   runtime: ContainerRuntime;
   config: RunnerConfig;
   log: (line: string) => void;
@@ -132,6 +151,11 @@ export interface RunnerDeps {
    * `synap tools` at the keyboard does, so admin steps and scripts are asked.
    */
   toolContext?: () => RunContext;
+  /**
+   * How this computer confines a read-only recipe (default: probed once per
+   * process, `thisComputerReadConfinement`). Asked only for a read job.
+   */
+  readConfinement?: () => Promise<ConfinementProbe>;
 }
 
 /** A step failed: the job ends failed (or timeout / stopped / infra), after cleanup. */
@@ -170,14 +194,15 @@ function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
  * Work one leased job to its end. Returns the finish body sent, or null when
  * the lease was lost (nothing more was said to the pod).
  */
-export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<FinishBody | null> {
+export async function runJob(job: LeasedJob, deps: RunnerDeps): Promise<FinishBody | null> {
   const now = deps.now ?? Date.now;
   const clocks = { ...DEFAULT_CLOCKS, ...deps.clocks };
   const startedAt = now();
   const steps: FinishStep[] = [];
   const cleanedUp: string[] = [];
   const stop = new AbortController();
-  let phase: "setup" | "running" = "setup";
+  // An `agent_add` runs from its first heartbeat on: its key is handed out only while the job runs. A `cli_update` too.
+  let phase: "setup" | "running" = job.kind === AGENT_ADD_JOB_KIND || job.kind === CLI_UPDATE_JOB_KIND ? "running" : "setup";
   let lost = false;
   let stopped = false;
   let logsRequested = false;
@@ -213,19 +238,48 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
       if (a.stopRequested && !stopped) {
         stopped = true;
         deps.log(`job ${job.id}: Stop requested`);
-        stop.abort();
+        stop.abort(ABORT_STOPPED);
       }
     } catch (err) {
       if (err instanceof HostLeaseLostError) {
         lost = true;
         deps.log(`job ${job.id}: ${err.message}`);
-        stop.abort();
+        stop.abort(ABORT_LOST);
         return;
       }
       // Transient: the next beat retries before the lease runs out; held() decides when it is too late.
       deps.log(`job ${job.id}: heartbeat failed: ${(err as Error).message}`);
     }
   };
+
+  const heartbeatEvery = deps.heartbeatMs ?? Math.max(5, job.heartbeatIntervalSeconds) * 1000;
+
+  // An `agent_add` has no installation: its own short protocol (agent-add.ts), its lease kept
+  // by this loop's heartbeat (a stop asked on the pod, or the lease lost, aborts `signal`).
+  if (job.kind === AGENT_ADD_JOB_KIND) {
+    const onAbort = () => stop.abort(ABORT_RUNNER_STOPPED);
+    deps.signal?.addEventListener("abort", onAbort);
+    const timer = setInterval(() => void beat(), heartbeatEvery);
+    try {
+      return await runAgentAddJob(job, { ...deps, signal: stop.signal });
+    } finally {
+      clearInterval(timer);
+      deps.signal?.removeEventListener("abort", onAbort);
+    }
+  }
+  // A `cli_update` has no installation either: the one update path (cli-update.ts), its lease kept by this heartbeat.
+  // While it waits for running work to end, a stop asked on the pod, the lease lost or the runner stopping aborts `signal`.
+  if (job.kind === CLI_UPDATE_JOB_KIND) {
+    const onAbort = () => stop.abort(ABORT_RUNNER_STOPPED);
+    deps.signal?.addEventListener("abort", onAbort);
+    const timer = setInterval(() => void beat(), heartbeatEvery);
+    try {
+      return await runCliUpdateJob(job, { ...deps, signal: stop.signal });
+    } finally {
+      clearInterval(timer);
+      deps.signal?.removeEventListener("abort", onAbort);
+    }
+  }
 
   const step = async <T>(name: string, fn: () => Promise<T>): Promise<T> => {
     assertGoing();
@@ -352,7 +406,7 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
     deps.signal?.removeEventListener("abort", onAbort);
     return null;
   }
-  const timer = setInterval(() => void beat(), deps.heartbeatMs ?? Math.max(5, job.heartbeatIntervalSeconds) * 1000);
+  const timer = setInterval(() => void beat(), heartbeatEvery);
 
   let verdict: FinishBody["status"] = "done";
   let infraReason: string | undefined;
@@ -371,6 +425,8 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
   let toolState: HostToolState | undefined;
   /** A hosted verb's outputs, uploaded (or why not): the finish carries them. */
   let verbFiles: HostJobFile[] | undefined;
+  /** A read job's confinement, said in its finish (`none`: it was refused). */
+  let readConfinement: ReadConfinement | undefined;
   const kind = installationKind(job);
 
   try {
@@ -635,6 +691,8 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
           // recipe step that calls a bare `ffmpeg` gets the approved one).
           const approved = readComputerManifest(job.installation.manifest ?? {}, job.installation.capabilityKey);
           const env = "error" in approved ? tctx.env : await envWithPrerequisites(approved, tctx);
+          // A read runs confined or is refused (recipe-run.ts); a write runs as it always did.
+          const confinement = isReadJob(job) ? await (deps.readConfinement ?? thisComputerReadConfinement)() : undefined;
           try {
             const r = await runRecipe(job, {
               hub: deps.hub,
@@ -649,9 +707,11 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
               ...(deps.workRoot ? { workRoot: deps.workRoot } : {}),
               secrets: deps.secrets,
               log: (l) => deps.log(`job ${job.id}: ${l}`),
+              ...(confinement ? { confinement } : {}),
             });
             steps.push(...r.steps);
             verbFiles = r.files;
+            readConfinement = r.readConfinement;
             // A READ recipe's answer is what it printed (Libraries P3: the pod
             // waits up to 10 s for it and hands it to the agent that asked).
             // A WRITE recipe that prints a JSON answer sends it too (a library's
@@ -662,9 +722,11 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
             if (answer) contractOutput = answer;
             deps.log(`job ${job.id}: ${r.message}`);
           } catch (err) {
-            const partial = err as Error & { steps?: FinishStep[]; files?: HostJobFile[] };
-            if (partial.steps) steps.push(...partial.steps);
-            if (partial.files) verbFiles = partial.files;
+            const partial = err instanceof RecipeFailure ? err : undefined;
+            if (partial?.steps) steps.push(...partial.steps);
+            // What confined it, or `none` when it was refused for want of a sandbox that holds.
+            readConfinement = partial?.readConfinement;
+            if (partial?.files) verbFiles = partial.files;
             if (err instanceof LeaseGone || err instanceof StepFailure) throw err;
             if (err instanceof HostLeaseLostError) {
               lost = true;
@@ -679,7 +741,7 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
         }
 
         default:
-          throw new StepFailure(`unknown job kind "${String(job.kind)}"`);
+          throw new StepFailure(`unknown job kind "${String((job as { kind: unknown }).kind)}"`);
       }
     } catch (err) {
       if (err instanceof LeaseGone || lost) throw new LeaseGone();
@@ -722,6 +784,7 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
     ...(toolCheck ?? {}),
     ...(toolState ? { toolState } : {}),
     ...(verbFiles?.length ? { files: verbFiles } : {}),
+    ...(readConfinement ? { readConfinement } : {}),
   });
   try {
     try {
@@ -749,7 +812,11 @@ export async function runJob(job: LeasedHostJob, deps: RunnerDeps): Promise<Fini
 export interface ServeOptions {
   idleMs: number;
   errorWaitMs: number;
-  /** How long to wait after the pod said this computer may not lease (default 10 min). */
+  /**
+   * How long to wait after the pod said this computer may not lease before
+   * asking again (default {@link HOST_CLOSED_WAIT_MS}, 5 min): the person
+   * opens the door on the pod, and the runner finds it open at its next ask.
+   */
   closedWaitMs?: number;
   /**
    * How long the pod may hold an empty lease open for a job to arrive
@@ -768,6 +835,12 @@ export interface ServeOptions {
    * holds it (this pass then leases nothing).
    */
   lock?: () => (() => void) | undefined;
+  /**
+   * Another host runner on this computer takes its jobs (the waker's:
+   * `wakerRunsHostJobs`): asked before each pass; while it answers why, this
+   * runner leases nothing (said once, and again when it lets go).
+   */
+  yieldTo?: () => string | null;
 }
 
 /** Lease and work jobs until the signal aborts (or one pass with `once`). */
@@ -883,37 +956,66 @@ export function redactJsonAnswer(value: unknown, key = ""): unknown {
 /** The pause between two long polls the pod held open (never a spin). */
 const LONG_POLL_PAUSE_MS = 250;
 
+/** How long a closed host door waits before the runner asks the pod again (`ServeOptions.closedWaitMs`). */
+export const HOST_CLOSED_WAIT_MS = 5 * 60_000;
+
+/** The line the runner logs when a door it found closed is open again. */
+export const HOST_DOOR_OPEN_AGAIN = "this computer installs from the pod again: leasing its jobs";
+
+/** `300000` → `5 min`, `90000` → `90 s`: the closed wait as the log says it. */
+function waitWords(ms: number): string {
+  return ms >= 60_000 && ms % 60_000 === 0 ? `${ms / 60_000} min` : `${Math.round(ms / 1000)} s`;
+}
+
 export async function serveHost(deps: RunnerDeps, opts: ServeOptions): Promise<void> {
   const sleep = opts.sleep ?? realSleep;
   const waitSeconds = Math.max(0, Math.floor(opts.leaseWaitSeconds ?? HOST_LEASE_WAIT_SECONDS));
   let closedSaid: string | undefined;
+  let yielded: string | undefined;
   while (!opts.signal?.aborted) {
+    const other = opts.yieldTo?.() ?? null;
+    if (other) {
+      if (yielded === undefined) deps.log(`${other}; this runner leases nothing while it does`);
+      yielded = other;
+      if (opts.once) return;
+      await sleep(opts.idleMs);
+      continue;
+    }
+    if (yielded !== undefined) deps.log("no other host runner runs here now: this runner leases again");
+    yielded = undefined;
     const release = opts.lock ? opts.lock() : () => {};
     if (!release) {
       if (opts.once) return;
       await sleep(opts.idleMs);
       continue;
     }
-    let job: LeasedHostJob | null = null;
+    let job: LeasedJob | null = null;
     let heldOpen = false;
     try {
       const askedAt = Date.now();
-      job = waitSeconds > 0 ? await deps.hub.lease(undefined, { waitSeconds }) : await deps.hub.lease();
+      // A runner that adds agents says so: the pod hands an `agent_add` only to a lease that names it.
+      // So does one that updates synap (the waker's): the pod hands a `cli_update` only to a lease that names it.
+      const jobKinds = [...(deps.agentAdd ? [AGENT_ADD_JOB_KIND] : []), ...(deps.cliUpdate ? [CLI_UPDATE_JOB_KIND] : [])];
+      const leaseOpts = { ...(waitSeconds > 0 ? { waitSeconds } : {}), ...(jobKinds.length ? { jobKinds } : {}) };
+      job = Object.keys(leaseOpts).length ? await deps.hub.lease(undefined, leaseOpts) : await deps.hub.lease();
       // Held open for a good part of the wait: the pod long-polls, so ask again now.
       heldOpen = waitSeconds > 0 && Date.now() - askedAt >= Math.min(5_000, (waitSeconds * 1000) / 2);
+      if (closedSaid !== undefined) deps.log(HOST_DOOR_OPEN_AGAIN);
       closedSaid = undefined;
       if (job) {
-        deps.log(`leased job ${job.id} (${job.kind}, ${job.installation.capabilityKey})`);
+        deps.log(`leased job ${job.id} (${job.kind}${job.kind === AGENT_ADD_JOB_KIND ? `, ${job.spec.templateSlug}` : job.kind === CLI_UPDATE_JOB_KIND ? "" : `, ${job.installation.capabilityKey}`})`);
         await runJob(job, { ...deps, signal: opts.signal });
       }
     } catch (err) {
       if (err instanceof HostDoorClosedError) {
-        // Said once, not every pass: the person changes this on the pod, not a retry.
-        if (closedSaid !== err.message) deps.log(err.message);
+        // The pod's own refusal, said the first time and whenever it changes, never every pass:
+        // the person changes this on the pod. The runner keeps asking on a slow clock, and says so.
+        const closedWait = opts.closedWaitMs ?? HOST_CLOSED_WAIT_MS;
+        if (closedSaid !== err.message) deps.log(opts.once ? err.message : `${err.message}; asking again every ${waitWords(closedWait)}`);
         closedSaid = err.message;
         if (opts.once) throw err;
         release();
-        await sleep(opts.closedWaitMs ?? 10 * 60_000);
+        await sleep(closedWait);
         continue;
       }
       deps.log(`error: ${(err as Error).message}`);

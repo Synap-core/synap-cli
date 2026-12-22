@@ -98,6 +98,19 @@ func defaultBrowserBundleId() -> String? {
     return Bundle(url: appURL)?.bundleIdentifier
 }
 
+/// The apps macOS can open an https link with (LaunchServices: each app that declares the https scheme), the
+/// default browser among them: what `list-apps` tags `browser`, so the settings form offers a window title only there.
+func browserBundleIds() -> Set<String> {
+    var ids = Set<String>()
+    if let probe = URL(string: "https://example.com") {
+        for url in NSWorkspace.shared.urlsForApplications(toOpen: probe) {
+            if let id = Bundle(url: url)?.bundleIdentifier { ids.insert(id) }
+        }
+    }
+    if let id = defaultBrowserBundleId() { ids.insert(id) }
+    return ids
+}
+
 /// The on-screen windows, front to back (titles need the Screen Recording permission).
 func currentWindows() -> [WindowInfo] {
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
@@ -120,6 +133,26 @@ func displayIDFor(pid: pid_t, windows: [WindowInfo]) -> CGDirectDisplayID? {
     let center = CGPoint(x: front.bounds.midX, y: front.bounds.midY)
     guard CGGetDisplaysWithPoint(center, 1, &display, &count) == .success, count > 0 else { return nil }
     return display
+}
+
+/// Writes `{tools}/screen-recorder/state.json`, the runner's contract, atomically (a temporary file renamed
+/// over it: the runner never reads half a file). The one writer: the controller, and the copy that cannot
+/// start because another holds the lock (main.swift).
+@discardableResult
+func writeToolStateFile(_ data: Data, paths: RecorderPaths = RecorderPaths.current) -> Bool {
+    let fm = FileManager.default
+    try? fm.createDirectory(at: paths.toolDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let tmp = paths.toolDir.appendingPathComponent(".state.json.\(ProcessInfo.processInfo.processIdentifier).tmp")
+    guard (try? data.write(to: tmp)) != nil else {
+        appendLog("cannot write \(paths.toolState.path)")
+        return false
+    }
+    if rename(tmp.path, paths.toolState.path) != 0 {
+        appendLog("cannot write \(paths.toolState.path): \(String(cString: strerror(errno)))")
+        try? fm.removeItem(at: tmp)
+        return false
+    }
+    return true
 }
 
 func appendLog(_ line: String) {

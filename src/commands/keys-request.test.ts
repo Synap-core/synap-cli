@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { HubError, HubNetworkError } from "../lib/hub-client.js";
 import {
   runKeysRequest,
+  podHost,
   parseDuration,
   EXIT_APPROVED,
   EXIT_DENIED,
@@ -256,5 +257,31 @@ describe("synap keys request", () => {
     expect(parseDuration("24h")).toBe(86_400_000);
     expect(parseDuration("90s")).toBe(90_000);
     expect(parseDuration("soon")).toBeNull();
+  });
+});
+
+const NAMED = "https://menteo-test.pod.synap.live";
+
+describe("keys request: the pod the person named", () => {
+  it("the first line and the approval link name the target pod host", async () => {
+    const { deps, logs } = stub({ "/keys/requests": [filed(1)] });
+    const out = tmp();
+    const code = await runKeysRequest({ template: "full-access", out, noWait: true }, { ...deps, podUrl: NAMED });
+    expect(code).toBe(EXIT_APPROVED);
+    expect(logs[0]).toBe("Requesting a key on menteo-test.pod.synap.live");
+    expect(logs.find((l) => l.startsWith("Approve the key on"))).toBe(
+      "Approve the key on menteo-test.pod.synap.live: https://pod-admin.example/keys/requests/req-1"
+    );
+  });
+
+  it("a refused destination does not claim a request was started", async () => {
+    const { deps, logs } = stub({});
+    await runKeysRequest({ template: "full-access" }, deps);
+    expect(logs.some((l) => l.startsWith("Requesting a key"))).toBe(false);
+  });
+
+  it("podHost", () => {
+    expect(podHost("https://menteo-test.pod.synap.live/")).toBe("menteo-test.pod.synap.live");
+    expect(podHost("not a url")).toBe("not a url");
   });
 });

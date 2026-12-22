@@ -23,6 +23,7 @@ import {
   type HubConfig,
 } from "../lib/hub-client.js";
 import { unwrapList } from "../lib/unwrapList.js";
+import { isAgentApprovalRefusal, offerHumanApproval } from "../lib/human-approval.js";
 import {
   discoverSkillDirs,
   parseSkillDir,
@@ -378,9 +379,17 @@ export async function approveSkill(
   try {
     await hubPost(`/skills/${id}/approve`, { approved }, cfg);
   } catch (err) {
-    // Name the likely cause instead of echoing a bare status: this endpoint is
-    // owner/pod-admin gated, and an agent key being refused here is the
-    // designed behaviour, not a malfunction.
+    // An agent key being refused here is the designed behaviour, not a
+    // malfunction: say why and offer the page where the person approves.
+    if (isAgentApprovalRefusal(err)) {
+      await offerHumanApproval({
+        subject: `skill "${ref}"`,
+        id,
+        verb: approved ? "approve" : "revoke",
+        cfg,
+      });
+      return;
+    }
     const msg = err instanceof Error ? err.message : String(err);
     log.error(`Could not ${approved ? "approve" : "revoke"} skill: ${msg}`);
     log.dim(

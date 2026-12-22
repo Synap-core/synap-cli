@@ -296,6 +296,16 @@ export interface StructureResult {
    * Absent on an older pod.
    */
   placement?: CapturePlacement | null;
+  /**
+   * The pod already imported this very file (same bytes) into this space, in
+   * a run whose work still stands: nothing is proposed, and this says where
+   * it lives. Absent on an older pod.
+   */
+  alreadyImported?: {
+    sessionId?: string | null;
+    documentId?: string | null;
+    fileSha256?: string;
+  } | null;
   /** True when the IS structurer is down and the server returned a raw fallback. */
   degraded?: boolean;
   degradedReason?: DegradedReason;
@@ -314,6 +324,16 @@ export interface StructureResult {
     text?: string;
     textTruncated?: boolean;
   };
+  /**
+   * The pod's record of this run's intake. On a degraded read,
+   * `degradedSourceKept` says whether the file itself was kept as the run's
+   * source (`sourceDocumentIds` names it): an AVIF photo the image model does
+   * not read is kept, not lost (finding 55b4b295). Absent on an older pod.
+   */
+  intake?: {
+    degradedSourceKept?: boolean;
+    sourceDocumentIds?: string[];
+  } | null;
 }
 
 /** One materialized entity row in a /capture/execute response. */
@@ -471,6 +491,7 @@ export type DegradedReason =
   | "docx_empty"
   | "html_empty"
   | "unsupported_type"
+  | "image_format_not_read"
   | (string & {});
 
 /**
@@ -493,7 +514,10 @@ export type DegradedReason =
  * at all — repeating the app's sentence here would be a new lie in place of the
  * old one.
  */
-export function describeDegradedReason(reason: DegradedReason | undefined): {
+export function describeDegradedReason(
+  reason: DegradedReason | undefined,
+  opts: { sourceKept?: boolean } = {}
+): {
   title: string;
   detail: string;
 } {
@@ -513,8 +537,9 @@ export function describeDegradedReason(reason: DegradedReason | undefined): {
     case "pdf_scanned_needs_ocr":
       return {
         title: "This PDF has no text layer",
-        detail:
-          "It's a scan, not typed text, so there is nothing to read yet. OCR it first, or keep the original with `synap import --keep-raw <file>`.",
+        detail: opts.sourceKept
+          ? "It's a scan, not typed text, so there is nothing to read yet. OCR it and re-run this import to have it read."
+          : "It's a scan, not typed text, so there is nothing to read yet. OCR it first, or keep the original with `synap import --keep-raw <file>`.",
       };
     case "pdf_missing_binary":
       return {
@@ -524,14 +549,25 @@ export function describeDegradedReason(reason: DegradedReason | undefined): {
     case "vision_provider_not_configured":
       return {
         title: "Image reading isn't set up on this pod",
-        detail:
-          "No vision-capable model is configured, so images can't be described. Configure one in Settings → Intelligence; until then keep the original with `synap import --keep-raw <file>`.",
+        detail: opts.sourceKept
+          ? "No vision-capable model is configured, so images can't be described. Configure one in Settings → Intelligence, then re-run this import to have it read."
+          : "No vision-capable model is configured, so images can't be described. Configure one in Settings → Intelligence; until then keep the original with `synap import --keep-raw <file>`.",
       };
     case "vision_provider_failed":
       return {
         title: "Couldn't reach the AI that reads images",
+        // Not an outage by default: a model that reads other images refuses
+        // one in a format it does not take (finding be596c79). What the pod
+        // said is printed beside this (`degradedMessage`).
         detail:
-          "A vision model is configured but the call failed (an outage, an unfunded key or an unknown model). Re-run this import later; `synap doctor` checks the pod.",
+          "A vision model is set up, but it did not read this image. If other images read fine, check this file is a PNG, JPEG, GIF or WebP image; else `synap doctor` checks the pod, then re-run this import.",
+      };
+    case "image_format_not_read":
+      return {
+        title: "The image model doesn't read this image's format",
+        detail: opts.sourceKept
+          ? "It reads PNG, JPEG, GIF and WebP; this file is another format (such as AVIF or HEIC). Save it as PNG or JPEG and re-run this import to have it read."
+          : "It reads PNG, JPEG, GIF and WebP; this file is another format (such as AVIF or HEIC). Save it as PNG or JPEG and re-run this import, or keep it as a file with `synap upload <file>`.",
       };
     case "image_missing_binary":
       return {
@@ -541,8 +577,9 @@ export function describeDegradedReason(reason: DegradedReason | undefined): {
     case "transcription_provider_not_configured":
       return {
         title: "Audio transcription isn't set up on this pod",
-        detail:
-          "No transcription model is configured, so speech can't be turned into text. Configure one in Settings → Intelligence; until then keep the original with `synap import --keep-raw <file>`.",
+        detail: opts.sourceKept
+          ? "No transcription model is configured, so speech can't be turned into text. Configure one in Settings → Intelligence, then re-run this import to have it read."
+          : "No transcription model is configured, so speech can't be turned into text. Configure one in Settings → Intelligence; until then keep the original with `synap import --keep-raw <file>`.",
       };
     case "audio_missing_binary":
       return {
@@ -557,8 +594,9 @@ export function describeDegradedReason(reason: DegradedReason | undefined): {
     case "docx_empty":
       return {
         title: "This document has no extractable text",
-        detail:
-          "It parsed cleanly but came back empty. Keep the original with `synap import --keep-raw <file>` if you still want it stored.",
+        detail: opts.sourceKept
+          ? "It parsed cleanly but came back empty."
+          : "It parsed cleanly but came back empty. Keep the original with `synap import --keep-raw <file>` if you still want it stored.",
       };
     case "html_empty":
       return {
@@ -569,15 +607,20 @@ export function describeDegradedReason(reason: DegradedReason | undefined): {
     case "unsupported_type":
       return {
         title: "This file type isn't supported yet",
-        detail:
-          "Nothing can be extracted from it. Keep the bytes anyway with `synap import --keep-raw <file>`, or `synap upload <file>` to store it as a file entity.",
+        // Kept already (the pod said so): no advice to keep it again
+        // (round 19, a .canvas file).
+        detail: opts.sourceKept
+          ? "Nothing can be extracted from it."
+          : "Nothing can be extracted from it. Keep the bytes anyway with `synap import --keep-raw <file>`, or `synap upload <file>` to store it as a file entity.",
       };
     case "is_invalid_response":
     case "is_empty_result":
     case undefined:
       return {
         title: "AI structuring is unavailable right now",
-        detail: "Nothing was created. Re-run this import when the structurer is back.",
+        detail: opts.sourceKept
+          ? "Re-run this import when the structurer is back to have it read."
+          : "Nothing was created. Re-run this import when the structurer is back.",
       };
     default:
       // A reason this list hasn't been taught yet (the IS added one, and the
@@ -585,7 +628,9 @@ export function describeDegradedReason(reason: DegradedReason | undefined): {
       // token at a user, and never crash on it.
       return {
         title: "This input couldn't be read",
-        detail: "Nothing was created. Run `synap doctor` to check what this pod can extract.",
+        detail: opts.sourceKept
+          ? "Run `synap doctor` to check what this pod can extract."
+          : "Nothing was created. Run `synap doctor` to check what this pod can extract.",
       };
   }
 }
@@ -603,6 +648,52 @@ export function describeDegradedReason(reason: DegradedReason | undefined): {
  * reason says what actually happened and what to do about it.
  */
 export function degradedMessage(res: StructureResult): string {
-  const { title, detail } = describeDegradedReason(res.degradedReason);
-  return `${title} — nothing was created. ${detail}`;
+  const kept = sourceKept(res);
+  const { title, detail } = describeDegradedReason(res.degradedReason, { sourceKept: kept });
+  const said = podSaid(res);
+  // A vision step that failed is not assumed to be an outage: the pod says
+  // why when it knows (finding be596c79: an AVIF named .png was refused by a
+  // working model, and this line said the AI could not be reached).
+  const lead =
+    res.degradedReason === "vision_provider_failed"
+      ? "The AI that reads images did not read this one"
+      : title;
+  // A file the pod kept as the run's source was not lost: it says so first,
+  // with the pod's reason, never "nothing was created" (findings be596c79,
+  // 55b4b295).
+  if (kept) {
+    const what = res.extraction?.kind === "image" ? "The image" : "It";
+    const why = `${lead.charAt(0).toLowerCase()}${lead.slice(1)}`;
+    return said
+      ? `${what} was kept as a file; only its reading was skipped: ${why}. The pod says: ${said} ${detail}`
+      : `${what} was kept as a file; only its reading was skipped: ${why}. ${detail}`;
+  }
+  return said
+    ? `${lead} — nothing was created. The pod says: ${said} ${detail}`
+    : `${lead} — nothing was created. ${detail}`;
+}
+
+/**
+ * Whether the pod kept the file itself on a degraded read, from the intake's
+ * own report. Only `true` counts: absent (an older pod) is not "kept".
+ */
+export function sourceKept(res: Pick<StructureResult, "intake">): boolean {
+  return res.intake?.degradedSourceKept === true;
+}
+
+/**
+ * What the pod said about a degraded read, in its own words: the
+ * extraction's first warning (the Intelligence Service's or the pod's own,
+ * e.g. "winesafeTech.png is an AVIF image …"). A sentence for a person, never
+ * a machine token; absent when the pod said none.
+ */
+export function podSaid(res: Pick<StructureResult, "extraction">): string | undefined {
+  const first = res.extraction?.warnings?.find(
+    (w) => typeof w === "string" && w.trim() !== ""
+  );
+  if (!first) return undefined;
+  const text = first.trim();
+  // A raw token is not words (the honesty rule: never a token at a person).
+  if (/^[a-z]+(?:_[a-z]+)+$/.test(text)) return undefined;
+  return /[.!?]$/.test(text) ? text : `${text}.`;
 }

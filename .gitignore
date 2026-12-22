@@ -5,6 +5,8 @@ dist/
 skills/
 .synap-session
 *.tsbuildinfo
+# test/host-confine-read.test.ts: a target outside /tmp, removed after each test
+.confine-test-*
 
 # oh-my-claudecode session state — tooling artifact, never source
 .omc/

@@ -16,6 +16,8 @@
 
 import { randomUUID } from "node:crypto";
 import type { HubConfig } from "../hub-client.js";
+import { clientHeader } from "../conversation-headers.js";
+import type { ReadConfinement } from "./confine.js";
 
 /**
  * What a host job does. Mirrors `HOST_JOB_WIRE_KINDS` (`host_jobs.kind`).
@@ -24,6 +26,98 @@ import type { HubConfig } from "../hub-client.js";
  */
 export const HOST_JOB_KINDS = ["install", "remove", "update", "verify", "provider_op", "verb"] as const;
 export type HostJobKind = (typeof HOST_JOB_KINDS)[number];
+
+/**
+ * `agent_add` (backend#1764, migration 0498; founder decision 6d3306dd): add an
+ * agent from a template to this computer, clicked in pod admin. It has no
+ * installation, so it is not one of {@link HOST_JOB_KINDS}: the pod hands one
+ * only to a runner whose lease names it in `jobKinds` (`agent-add.ts` runs it).
+ *
+ * TODO(@synap-core/types/host-jobs): read `HOST_JOB_WIRE_KINDS`,
+ * `AgentAddJobSpec`, `LeasedAgentAddJob`, `HostJobAgentKeyAnswer` and
+ * `AgentAddJobOutput` from the published subpath once a types release carries
+ * backend#1764; until then these mirror its source (host-wire parity test).
+ */
+export const AGENT_ADD_JOB_KIND = "agent_add";
+
+/** An `agent_add` job's spec, as the click queued it. It carries no secret. Mirrors `AgentAddJobSpec`. */
+export interface AgentAddJobSpec {
+  op: "agent_add";
+  /** The agent template (`GET /api/hub/agent-templates/:slug` reads it). */
+  templateSlug: string;
+  /** Its program (the template's harness), e.g. `claude-code`. */
+  agentType: string;
+  /** The agent the click made, on this computer. */
+  agentUserId: string;
+  /** Its duty's slug, null for the program's plain agent. */
+  role: string | null;
+  /** The OS user it runs as (the computer key's seat), null when none. */
+  seat: string | null;
+}
+
+/** A leased `agent_add`: no installation, its spec says what to add. Mirrors `LeasedAgentAddJob`. */
+export interface LeasedAgentAddJob {
+  id: string;
+  kind: typeof AGENT_ADD_JOB_KIND;
+  leaseId: string;
+  leaseExpiresAt: string;
+  heartbeatIntervalSeconds: number;
+  attempt: number;
+  queuedAt: string;
+  installation: null;
+  spec: AgentAddJobSpec;
+  parameters: Record<string, unknown>;
+}
+
+/**
+ * `POST /host-jobs/:id/agent-key`: the agent's key, answered ONCE per job and
+ * only after the job's `running` heartbeat. Written into the program's MCP
+ * config, never logged. Mirrors `HostJobAgentKeyAnswer`.
+ */
+export interface HostJobAgentKeyAnswer {
+  agentUserId: string;
+  agentType: string;
+  templateSlug: string;
+  role: string | null;
+  seat: string | null;
+  /** "Claude Code on devbox". */
+  displayName: string;
+  apiKey: string;
+  keyId: string;
+  expiresAt: string | null;
+}
+
+/**
+ * `cli_update` (plan d8d386c6 §2): update synap on this computer, clicked in pod
+ * admin ("Update now"). Like `agent_add` it has no installation and is handed
+ * only to a runner whose lease names it in `jobKinds`: the waker's, which the
+ * update restarts. Its finish (`done`, "installed <v>, restarting") is sent
+ * BEFORE the restart; the pod confirms it by the next poll's version.
+ * From `@synap-core/types/host-jobs` once published (plan d8d386c6).
+ */
+export const CLI_UPDATE_JOB_KIND = "cli_update";
+
+/** A leased `cli_update`: no installation, an empty spec. */
+export interface LeasedCliUpdateJob {
+  id: string;
+  kind: typeof CLI_UPDATE_JOB_KIND;
+  leaseId: string;
+  leaseExpiresAt: string;
+  heartbeatIntervalSeconds: number;
+  attempt: number;
+  queuedAt: string;
+  installation: null;
+  spec: Record<string, unknown>;
+  parameters: Record<string, unknown>;
+}
+
+/** What an `agent_add` finish sends in `output`. Mirrors `AgentAddJobOutput`. */
+export interface AgentAddJobOutput {
+  detect: { found: boolean; version?: string | null; path?: string | null };
+  login?: { ok: boolean; exitCode?: number | null; excerpt?: string };
+  /** Where the MCP config was written: a path, never its content. */
+  mcpConfigPath?: string;
+}
 
 /** Each log end, in UTF-8 bytes. Mirrors `HOST_LOG_CAP`. */
 export const HOST_LOG_CAP = 64 * 1024;
@@ -136,6 +230,12 @@ export interface LeasedHostJob {
    */
   inputs?: Record<string, HostJobInputFile[]>;
 }
+
+/** What a lease answers in `job`: an installation's job, an `agent_add` or a `cli_update` (told apart by `kind`). */
+export type LeasedJob = LeasedHostJob | LeasedAgentAddJob | LeasedCliUpdateJob;
+
+/** What a heartbeat and a finish name: the job and the lease held on it. */
+export type HeldJob = Pick<LeasedHostJob, "id" | "leaseId">;
 
 /** A location setting as a lease hands it to the runner. Mirrors `LeasedLocation`. */
 export interface LeasedLocation {
@@ -304,7 +404,23 @@ export interface FinishBody extends Partial<ToolCheck> {
    * update, remove) without it clears the state the pod kept.
    */
   toolState?: HostToolState;
+  /**
+   * A READ verb job only (`spec.effect = "read"`): what confined its steps,
+   * or `none` when the runner refused it for want of a sandbox. Not in the
+   * pod's schema yet: an older pod drops it (`HostJobFinishBodySchema` strips
+   * unknown keys), so it is safe to send now.
+   */
+  readConfinement?: ReadConfinement;
 }
+
+/**
+ * Why a job's own `stop` signal aborted (`signal.reason`): a person asked to
+ * stop it, the lease was lost, or the runner itself is stopping. An `agent_add`
+ * reads it to finish `stopped`, say nothing, or finish `infra`.
+ */
+export const ABORT_STOPPED = "stopped";
+export const ABORT_LOST = "lease-lost";
+export const ABORT_RUNNER_STOPPED = "runner-stopped";
 
 /** 404 / 409: the pod no longer holds this lease for us. Stop, clean up, never report or finish. */
 export class HostLeaseLostError extends Error {
@@ -315,19 +431,52 @@ export class HostLeaseLostError extends Error {
 }
 
 /**
- * The pod will not lease to this computer: 401/403 (its key lacks `host.runner`:
- * the person has not turned on "Installs from the pod" for it) or 404 (a pod
- * without the host-job doors). Not a failed read: retrying soon changes nothing.
+ * The pod will not lease to this computer: 401/403 (the pod's refusal says
+ * why: `SCOPE_REQUIRED` when its key lacks `host.runner`, i.e. the person has
+ * not turned on "Installs from the pod" for it; `NOT_A_COMPUTER` when the key
+ * is not the computer's own) or 404 (a pod without the host-job doors).
+ * Not a failed read: the person changes it on the pod, so the runner asks
+ * again on a slow clock (`serveHost`'s `closedWaitMs`).
  */
 export class HostDoorClosedError extends Error {
-  constructor(readonly status: number) {
+  /** The pod's own refusal code (`SCOPE_REQUIRED`, `NOT_A_COMPUTER`, ...), when its answer carried one. */
+  readonly code?: string;
+  /** The pod's own words for the refusal, when its answer carried them. */
+  readonly podError?: string;
+  constructor(
+    readonly status: number,
+    refusal: { code?: string; error?: string } = {}
+  ) {
+    const code = refusal.code?.trim() || undefined;
+    const podError = refusal.error?.trim() || undefined;
+    const said = `HTTP ${status}${code ? ` ${code}` : ""}`;
     super(
       status === 404
         ? "this pod has no host-job doors yet (update the pod)"
-        : `this computer does not install from the pod: turn on "Installs from the pod" for it in pod admin › Computers (HTTP ${status})`
+        : podError
+          ? `this computer does not install from the pod: ${podError} (${said})`
+          : `this computer does not install from the pod: turn on "Installs from the pod" for it in pod admin › Computers (${said})`
     );
     this.name = "HostDoorClosedError";
+    this.code = code;
+    this.podError = podError;
   }
+}
+
+/** The pod's `{code, error}` refusal body, cut to a line each; `{}` when the body is not one. */
+export function refusalOf(text: string): { code?: string; error?: string } {
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return {};
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return {};
+  const b = body as Record<string, unknown>;
+  const line = (v: unknown, max: number) => (typeof v === "string" && v.trim() ? clip(v.replace(/\s+/g, " ").trim(), max) : undefined);
+  const code = line(b.code, 60);
+  const error = line(b.error, 300);
+  return { ...(code ? { code } : {}), ...(error ? { error } : {}) };
 }
 
 /** service when the manifest declares `services`, tool when it declares `install` steps; both or neither: null. */
@@ -347,10 +496,18 @@ export interface HostHub {
    * long for a job to arrive (a long poll), so a job queued meanwhile starts at
    * once instead of at the next pass.
    */
-  lease(capacity?: { cpus?: number; memoryMb?: number; diskGb?: number }, opts?: { waitSeconds?: number }): Promise<LeasedHostJob | null>;
-  heartbeat(job: LeasedHostJob, phase: "setup" | "running"): Promise<HeartbeatAnswer>;
+  lease(
+    capacity?: { cpus?: number; memoryMb?: number; diskGb?: number },
+    /**
+     * `jobKinds`: the kinds this runner runs beyond the installation kinds
+     * (`["agent_add"]`). Absent: the pod hands it installation jobs only, and a
+     * pod that does not know the field ignores it.
+     */
+    opts?: { waitSeconds?: number; jobKinds?: readonly string[] }
+  ): Promise<LeasedJob | null>;
+  heartbeat(job: HeldJob, phase: "setup" | "running"): Promise<HeartbeatAnswer>;
   report(job: LeasedHostJob, body: Omit<ReportBody, "leaseId">): Promise<unknown>;
-  finish(job: LeasedHostJob, body: Omit<FinishBody, "leaseId">): Promise<unknown>;
+  finish(job: HeldJob, body: Omit<FinishBody, "leaseId">): Promise<unknown>;
   /** A hosted verb's output: a presigned PUT minted for the run's requester. */
   upload(job: LeasedHostJob, file: { filename: string; mimeType: string; size: number }): Promise<HostUploadTicket>;
 }
@@ -427,12 +584,17 @@ export function createHostHub(
     }
     const res = await fetchImpl(`${base}${path}`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${cfg.apiKey}`, "Content-Type": "application/json" },
+      // Names the host runner (`synap-host/<v>`): the pod counts calls per client.
+      headers: { Authorization: `Bearer ${cfg.apiKey}`, "Content-Type": "application/json", ...clientHeader("synap-host") },
       body: payload,
       signal: AbortSignal.timeout(30_000),
     });
     if (jobId && (res.status === 404 || res.status === 409)) throw new HostLeaseLostError(jobId, res.status);
-    if (!jobId && [401, 403, 404].includes(res.status)) throw new HostDoorClosedError(res.status);
+    if (!jobId && [401, 403, 404].includes(res.status)) {
+      // The pod's own refusal ({code, error}) is what the person needs to read, not a guess.
+      // empty-ok: a refusal with no readable body is still a closed door, said by its status.
+      throw new HostDoorClosedError(res.status, refusalOf(await res.text().catch(() => "")));
+    }
     if (!res.ok) {
       // empty-ok: only the error's detail; the HTTP status is thrown either way.
       const text = await res.text().catch(() => "");
@@ -443,7 +605,7 @@ export function createHostHub(
     return res.json();
   }
 
-  const jobPath = (job: LeasedHostJob, verb: string) => `/${encodeURIComponent(job.id)}/${verb}`;
+  const jobPath = (job: HeldJob, verb: string) => `/${encodeURIComponent(job.id)}/${verb}`;
 
   return {
     async lease(capacity, opts) {
@@ -459,8 +621,9 @@ export function createHostHub(
         runner: RUNNER_ID,
         ...(m ? { manifest: m } : {}),
         ...(opts?.waitSeconds ? { waitSeconds: opts.waitSeconds } : {}),
+        ...(opts?.jobKinds?.length ? { jobKinds: [...opts.jobKinds] } : {}),
       };
-      const body = (await post("/lease", capacity ? { ...seen, capacity } : seen)) as { job?: LeasedHostJob | null };
+      const body = (await post("/lease", capacity ? { ...seen, capacity } : seen)) as { job?: LeasedJob | null };
       return body.job ?? null;
     },
     async heartbeat(job, phase) {

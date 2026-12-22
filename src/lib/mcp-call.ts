@@ -25,7 +25,9 @@ export class McpReplyCappedError extends Error {
     readonly tool: string,
     readonly totalChars: number | null,
     readonly limit: number | null,
-    readonly how: string | null
+    readonly how: string | null,
+    /** The reply's HTTP headers: a cut reply still answered the call (the worker's poll reads `X-Synap-Fenced` there). */
+    readonly headers?: Headers
   ) {
     super(
       `${tool}'s reply was cut by the pod's reply cap (${totalChars ?? "?"} characters, the limit is ${limit ?? "?"})` +
@@ -58,6 +60,8 @@ export function readCapEnvelope(text: string): { totalChars: number | null; limi
 export interface McpToolResult {
   isError: boolean;
   text: string;
+  /** The reply's HTTP headers (the worker's poll reads `X-Synap-Fenced`); absent from a stubbed client. */
+  headers?: Headers;
 }
 
 /** Extra headers for ONE call (the worker's runner stamp, a run's runner headers); the handshake never carries them. */
@@ -113,7 +117,7 @@ export function createMcpClient(opts: McpCallOptions): McpCallClient {
     const minted = res.headers.get("mcp-session-id");
     if (minted) sessionId = minted;
     const body = await res.text();
-    return { status: res.status, body };
+    return { status: res.status, body, headers: res.headers };
   };
 
   const initialize = async () => {
@@ -151,11 +155,11 @@ export function createMcpClient(opts: McpCallOptions): McpCallClient {
 
   return {
     async call(tool, args = {}, extras = {}) {
-      let { status, body } = await callOnce(tool, args, extras.headers);
+      let { status, body, headers } = await callOnce(tool, args, extras.headers);
       if (status === 404 || status === 400) {
         // The pod forgot the session (restart, expiry): one fresh handshake.
         initialized = false;
-        ({ status, body } = await callOnce(tool, args, extras.headers));
+        ({ status, body, headers } = await callOnce(tool, args, extras.headers));
       }
       if (status < 200 || status >= 300) {
         throw new Error(`MCP ${tool} failed (HTTP ${status}): ${body.slice(0, 300)}`);
@@ -174,8 +178,8 @@ export function createMcpClient(opts: McpCallOptions): McpCallClient {
         .join("");
       const isError = Boolean(msg.result?.isError);
       const capped = isError ? null : readCapEnvelope(text);
-      if (capped) throw new McpReplyCappedError(tool, capped.totalChars, capped.limit, capped.how);
-      return { isError, text };
+      if (capped) throw new McpReplyCappedError(tool, capped.totalChars, capped.limit, capped.how, headers);
+      return { isError, text, headers };
     },
   };
 }

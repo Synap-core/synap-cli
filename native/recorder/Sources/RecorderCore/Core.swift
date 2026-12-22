@@ -265,6 +265,10 @@ extension RecorderSettings {
     /// keepFreeGB (GB up to 10,000; above, a size in bytes: a newer manifest
     /// declares it a `size`), fps, maxHeight.
     ///
+    /// From settings version 3 (`appsListFromVersion`), `apps` is ONE list of
+    /// {app, titleEndsWith?} (a bare string is {app}) and `windowTitles` is gone
+    /// (`rulesFromAppList`); up to version 2 it reads as above.
+    ///
     /// `locations`: the runner's `locations.json` beside it, when there is one
     /// (`{"storeOn": {computerId, path, libraryId, ...}}`): its `storeOn`
     /// library wins over `library`. One that cannot be read is a FAILURE.
@@ -330,30 +334,34 @@ extension RecorderSettings {
             }
             if let x = try number(values["fps"], "fps", 1...60) { s.fps = Int(x) }
             if let x = try number(values["maxHeight"], "maxHeight", 240...4320) { s.maxHeight = Int(x) }
-            var titles: [(app: String, title: String)] = []
-            if let w = values["windowTitles"], !(w is NSNull) {
-                guard let list = w as? [[String: Any]] else { throw SettingsError("windowTitles must be a list of {app, title}") }
-                for item in list {
-                    guard let app = item["app"] as? String, !app.isEmpty,
-                          let title = item["title"] as? String, !title.isEmpty else {
-                        throw SettingsError("each windowTitles item needs an app and a title")
-                    }
-                    titles.append((app, title))
-                }
-            }
-            if let a = values["apps"], !(a is NSNull) {
-                guard let ids = a as? [String] else { throw SettingsError("apps must be a list of app ids") }
-                var rules: [AppRule] = []
-                for id in ids where !id.isEmpty {
-                    let narrowed = titles.filter { $0.app == id }
-                    if narrowed.isEmpty {
-                        rules.append(AppRule(bundleId: id))
-                    } else {
-                        // An app with window titles records ONLY its windows so titled.
-                        rules += narrowed.map { AppRule(bundleId: id, windowTitle: $0.title) }
+            if v.intValue >= appsListFromVersion {
+                if let a = values["apps"], !(a is NSNull) { s.apps = try rulesFromAppList(a) }
+            } else {
+                var titles: [(app: String, title: String)] = []
+                if let w = values["windowTitles"], !(w is NSNull) {
+                    guard let list = w as? [[String: Any]] else { throw SettingsError("windowTitles must be a list of {app, title}") }
+                    for item in list {
+                        guard let app = item["app"] as? String, !app.isEmpty,
+                              let title = item["title"] as? String, !title.isEmpty else {
+                            throw SettingsError("each windowTitles item needs an app and a title")
+                        }
+                        titles.append((app, title))
                     }
                 }
-                s.apps = rules
+                if let a = values["apps"], !(a is NSNull) {
+                    guard let ids = a as? [String] else { throw SettingsError("apps must be a list of app ids") }
+                    var rules: [AppRule] = []
+                    for id in ids where !id.isEmpty {
+                        let narrowed = titles.filter { $0.app == id }
+                        if narrowed.isEmpty {
+                            rules.append(AppRule(bundleId: id))
+                        } else {
+                            // An app with window titles records ONLY its windows so titled.
+                            rules += narrowed.map { AppRule(bundleId: id, windowTitle: $0.title) }
+                        }
+                    }
+                    s.apps = rules
+                }
             }
             var config = ToolConfig(settings: s, storage: storage, library: library, version: v.intValue)
             config.libraryNote = libraryNote
@@ -364,6 +372,51 @@ extension RecorderSettings {
             return .failure(SettingsError("\(error)"))
         }
     }
+}
+
+/// The settings version from which `apps` is ONE list of {app, titleEndsWith?} and `windowTitles` is gone.
+/// The CLI's `APPS_LIST_FROM_VERSION`; both suites read Tests/RecorderCoreTests/app-rules.cases.json.
+public let appsListFromVersion = 3
+
+/// Version 3's `apps` as rules. An app with an entry without `titleEndsWith` records every window, whatever else is
+/// listed for it; an app whose entries all carry one records only its windows whose title ends with one of them.
+/// The rules come in the order each app first appears. An item that is neither an app id nor {app} is a FAILURE.
+func rulesFromAppList(_ raw: Any) throws -> [AppRule] {
+    guard let list = raw as? [Any] else { throw SettingsError("apps must be a list of {app, titleEndsWith}") }
+    var order: [String] = []
+    var whole = Set<String>()
+    var titled: [String: [String]] = [:]
+    for item in list {
+        let app: String
+        var title = ""
+        if let id = item as? String {
+            app = id
+        } else if let entry = item as? [String: Any], let id = entry["app"] as? String {
+            app = id
+            if let t = entry["titleEndsWith"], !(t is NSNull) {
+                guard let text = t as? String else { throw SettingsError("titleEndsWith must be text") }
+                title = text
+            }
+        } else {
+            throw SettingsError("each apps item needs an app")
+        }
+        if app.isEmpty { continue }
+        if !order.contains(app) { order.append(app) }
+        if title.isEmpty {
+            whole.insert(app)
+        } else if !(titled[app] ?? []).contains(title) {
+            titled[app, default: []].append(title)
+        }
+    }
+    var rules: [AppRule] = []
+    for app in order {
+        if whole.contains(app) {
+            rules.append(AppRule(bundleId: app))
+        } else {
+            rules += (titled[app] ?? []).map { AppRule(bundleId: app, windowTitle: $0) }
+        }
+    }
+    return rules
 }
 
 /// The three states the runner reads (`TOOL_STATES`).
@@ -506,18 +559,118 @@ public func toolStateJSON(state: ToolState, reason: String?, since: Date) -> Dat
     return (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])) ?? Data("{\"state\":\"\(state.rawValue)\"}".utf8)
 }
 
-/// One app a person can choose (the `list-apps` recipe): `{value, label}`.
+/// The `since` of a `state.json` already there, when it says the same state and reason: a copy that is blocked
+/// again at each launchd retry keeps the moment it first stopped instead of "just now".
+public func previousToolStateSince(_ existing: Data?, state: ToolState, reason: String?) -> Date? {
+    guard let existing, let obj = (try? JSONSerialization.jsonObject(with: existing)) as? [String: Any],
+          obj["state"] as? String == state.rawValue,
+          (obj["reason"] as? String) == reason.map(oneLineReason).flatMap({ $0.isEmpty ? nil : $0 }),
+          let since = obj["since"] as? String else { return nil }
+    return ISO8601DateFormatter().date(from: since)
+}
+
+// MARK: one recorder at a time
+
+/// A running Synap Recorder (bundle id live.synap.recorder): its process, its bundle's path, its
+/// CFBundleShortVersionString (nil when its Info.plist could not be read).
+public struct RecorderCopy: Equatable {
+    public var pid: Int32
+    public var path: String
+    public var version: String?
+    public init(pid: Int32, path: String, version: String?) {
+        self.pid = pid
+        self.path = path
+        self.version = version
+    }
+}
+
+/// `0.10.0` → [0, 10, 0]; nil when a part is not a number ("dev", "1.2-beta", "").
+public func dottedVersion(_ v: String) -> [Int]? {
+    let parts = v.split(separator: ".", omittingEmptySubsequences: false)
+    guard !parts.isEmpty else { return nil }
+    var out: [Int] = []
+    for part in parts {
+        guard !part.isEmpty, part.allSatisfy({ $0.isASCII && $0.isNumber }), let n = Int(part) else { return nil }
+        out.append(n)
+    }
+    return out
+}
+
+/// Whether version `a` is LOWER than `b`, part by part as numbers (0.9.0 < 0.10.0; 0.4 = 0.4.0).
+/// A version that is not dotted numbers is never lower: what cannot be compared is never asked to quit.
+public func isOlderVersion(_ a: String, than b: String) -> Bool {
+    guard let x = dottedVersion(a), let y = dottedVersion(b) else { return false }
+    for i in 0..<max(x.count, y.count) {
+        let p = i < x.count ? x[i] : 0, q = i < y.count ? y[i] : 0
+        if p != q { return p < q }
+    }
+    return false
+}
+
+/// Whether `path` is `folder` or inside it (whole path components: `/a/bc` is not inside `/a/b`).
+public func isInside(_ path: String, folder: String) -> Bool {
+    let f = folder.hasSuffix("/") ? String(folder.dropLast()) : folder
+    guard !f.isEmpty else { return false }
+    return path == f || path.hasPrefix(f + "/")
+}
+
+/// The other copies this recorder asks to quit (politely: `terminate()`, never a forced kill) before it waits
+/// for the one-recorder lock. Only the copy Synap installed and started (`ownManagedByPod`: run with
+/// `--settings`, its bundle inside the tools folder) asks, and only a copy OUTSIDE the tools folder (installed
+/// by hand) whose version is LOWER than its own: never a same or newer copy, never one inside the tools folder
+/// (Synap's own install, retiring by itself), never when this copy is the hand-installed one.
+public func copiesToAskToQuit(own: RecorderCopy, ownManagedByPod: Bool, toolsFolder: String, others: [RecorderCopy]) -> [RecorderCopy] {
+    guard ownManagedByPod, isInside(own.path, folder: toolsFolder), let ownVersion = own.version else { return [] }
+    return others.filter { other in
+        guard other.pid != own.pid, !isInside(other.path, folder: toolsFolder), let v = other.version else { return false }
+        return isOlderVersion(v, than: ownVersion)
+    }
+}
+
+/// The reason `state.json` carries when another copy still holds the lock after the wait: who holds it and
+/// what to do. Within `toolStateReasonMax`: a long path is cut at its start ("…" + its end, the app's name
+/// kept), never the instruction.
+public func otherRecorderRunningReason(_ holder: RecorderCopy?) -> String {
+    let lead = "Another Synap Recorder is running"
+    let tail = ": quit it from its menu-bar dot; this one starts within a minute."
+    guard let holder, !holder.path.isEmpty else { return lead + tail }
+    // Another bundle's Info.plist, not ours: named only when it reads as a short dotted version.
+    let shown = holder.version.flatMap { v in
+        v.count <= 20 && v.range(of: "^[0-9]+(\\.[0-9]+)*$", options: .regularExpression) != nil ? v : nil
+    }
+    let version = shown.map { ", version \($0)" } ?? ""
+    let room = toolStateReasonMax - (lead + " (" + version + ")" + tail).utf16.count
+    var path = holder.path
+    if path.utf16.count > room {
+        var end = ""
+        for ch in path.reversed() {
+            if end.utf16.count + String(ch).utf16.count > room - 1 { break }
+            end = String(ch) + end
+        }
+        path = "…" + end
+    }
+    return lead + " (" + path + version + ")" + tail
+}
+
+/// One app a person can choose (the `list-apps` recipe): `{value, label, icon?, tags?}`.
 public struct AppChoice: Equatable {
     public var value: String
     public var label: String
     /// A small picture of the app, `data:image/png;base64,…` (the contract's app icon), or nil.
     public var icon: String?
-    public init(value: String, label: String, icon: String? = nil) {
+    /// What the settings form may key on (`showWhen: {field, tag}`): `browser` on each browser and on the default
+    /// browser, so the form offers "titleEndsWith" for those only.
+    public var tags: [String]
+    public init(value: String, label: String, icon: String? = nil, tags: [String] = []) {
         self.value = value
         self.label = label
         self.icon = icon
+        self.tags = tags
     }
 }
+
+/// The tag `list-apps` puts on a browser (and on `default-browser`).
+public let browserTag = "browser"
 
 /// The runner sends at most 64 KB of a recipe's answer (`HOST_VERB_STDOUT_CAP`):
 /// a cut answer is no answer. The list stays under this, icons included.
@@ -528,7 +681,10 @@ public let appIconMax = 16_384
 /// The `list-apps` answer: the default browser first, then each installed
 /// app once (by bundle id), by name. A value the settings would refuse
 /// (empty, over 200 characters, a control character) is left out.
-public func appChoices(_ found: [(bundleId: String, name: String)]) -> [AppChoice] {
+/// `browsers`: the bundle ids macOS can open an https link with (the app's
+/// `browserBundleIds`, LaunchServices); each is tagged `browser`, and so is
+/// `default-browser`.
+public func appChoices(_ found: [(bundleId: String, name: String)], browsers: Set<String> = []) -> [AppChoice] {
     let ok: (String) -> Bool = { s in
         !s.isEmpty && s.utf16.count <= 200 && !s.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7f }
     }
@@ -536,10 +692,10 @@ public func appChoices(_ found: [(bundleId: String, name: String)]) -> [AppChoic
     var apps: [AppChoice] = []
     for (id, name) in found where ok(id) && !seen.contains(id) {
         seen.insert(id)
-        apps.append(AppChoice(value: id, label: ok(name) ? name : id))
+        apps.append(AppChoice(value: id, label: ok(name) ? name : id, tags: browsers.contains(id) ? [browserTag] : []))
     }
     apps.sort { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
-    return [AppChoice(value: "default-browser", label: "Your default browser")] + apps.filter { $0.value != "default-browser" }
+    return [AppChoice(value: "default-browser", label: "Your default browser", tags: [browserTag])] + apps.filter { $0.value != "default-browser" }
 }
 
 /// The list as the `list-apps` recipe prints it. Every app is listed; icons are
@@ -547,10 +703,14 @@ public func appChoices(_ found: [(bundleId: String, name: String)]) -> [AppChoic
 /// app past it is listed without one), and only a valid small picture is sent.
 public func appChoicesJSON(_ choices: [AppChoice], budget: Int = appChoicesBudget) -> Data {
     // Slashes unescaped: base64 is full of "/", and an escaped one would cost two bytes the estimate does not see.
-    let encode: ([[String: String]]) -> Data = { list in
+    let encode: ([[String: Any]]) -> Data = { list in
         (try? JSONSerialization.data(withJSONObject: list, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("[]".utf8)
     }
-    var list = choices.map { ["value": $0.value, "label": $0.label] }
+    var list: [[String: Any]] = choices.map { c in
+        var item: [String: Any] = ["value": c.value, "label": c.label]
+        if !c.tags.isEmpty { item["tags"] = c.tags }
+        return item
+    }
     var size = encode(list).count
     var withIcon: [Int] = []
     for (i, c) in choices.enumerated() {
