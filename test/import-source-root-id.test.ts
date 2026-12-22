@@ -4,7 +4,7 @@
  * per-file capture calls), the same on every run of the same folder.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, renameSync, readFileSync, existsSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -153,5 +153,130 @@ describe("wire", () => {
     const capture = hubPost.mock.calls.filter((c) => String(c[0]).startsWith("/capture"));
     for (const c of capture) expect((c[1] as Record<string, unknown>).sourceRootId).toBeUndefined();
     expect(hubPost.mock.calls.some((c) => c[0] === "/import/analyze" || c[0] === "/import/enqueue-corpus")).toBe(false);
+  });
+});
+
+describe("the id file the folder keeps", () => {
+  const idFile = (d: string) => join(d, ".synap", "import-source.json");
+  const keptId = (d: string) => JSON.parse(readFileSync(idFile(d), "utf8")).sourceId as string;
+  const putId = (d: string, content: string) => {
+    mkdirSync(join(d, ".synap"), { recursive: true });
+    writeFileSync(idFile(d), content);
+  };
+  const sent = (p = "/import/analyze") => bodyOf(p)!.sourceRootId;
+  const original = hubPost.getMockImplementation()!;
+  /** The pod takes the two-note batch: analyze has one operation, apply creates it. */
+  const accepting = () =>
+    hubPost.mockImplementation((async (path: string) => {
+      if (path === "/import/analyze") return { operations: [{ op: "create_entity" }] };
+      if (path === "/import/apply") return { created: 1 };
+      return original(path);
+    }) as never);
+  let said: string[];
+
+  beforeEach(() => {
+    accepting();
+    said = [];
+    vi.mocked(console.error).mockImplementation((...a: unknown[]) => void said.push(a.map(String).join(" ")));
+  });
+  afterEach(() => {
+    hubPost.mockImplementation(original);
+  });
+
+  it("is written after the pod accepts, and a moved folder keeps the id", async () => {
+    const a = folder("a", 2);
+    const first = deriveSourceRootId(a);
+    await run(a);
+    expect(sent()).toBe(first);
+    expect(keptId(a)).toBe(first);
+    expect(JSON.parse(readFileSync(idFile(a), "utf8")).about).toContain("safe to keep");
+
+    const moved = join(root, "moved");
+    renameSync(a, moved);
+    hubPost.mockClear();
+    await run(moved);
+    expect(deriveSourceRootId(moved)).not.toBe(first);
+    expect(sent()).toBe(first);
+  });
+
+  it("is written once the background import is queued", async () => {
+    const a = folder("a", 3);
+    await run(a);
+    expect(keptId(a)).toBe(sent("/import/enqueue-corpus"));
+  });
+
+  it("an id already there is sent and left as it is", async () => {
+    const a = folder("a", 2);
+    const content = JSON.stringify({ sourceId: "kept-1" });
+    putId(a, content);
+    await run(a);
+    expect(sent()).toBe("kept-1");
+    expect(readFileSync(idFile(a), "utf8")).toBe(content);
+  });
+
+  it("--dry-run writes nothing, even for an unchanged re-import", async () => {
+    const a = folder("a", 2);
+    hubPost.mockImplementation((async () => ({ operations: [], reimport: { unchanged: 2 } })) as never);
+    await run(a, { dryRun: true });
+    expect(existsSync(idFile(a))).toBe(false);
+    await run(a);
+    expect(keptId(a)).toBe(deriveSourceRootId(a));
+  });
+
+  it("a failed import writes nothing; the next accepted one does", async () => {
+    const a = folder("a", 2);
+    hubPost.mockImplementation((async () => {
+      throw new Error("pod down");
+    }) as never);
+    await run(a);
+    expect(existsSync(idFile(a))).toBe(false);
+    accepting();
+    await run(a);
+    expect(existsSync(idFile(a))).toBe(true);
+  });
+
+  it("--source-id wins and is not written", async () => {
+    const a = folder("a", 2);
+    await run(a, { sourceId: "vault-1" });
+    expect(sent()).toBe("vault-1");
+    expect(existsSync(idFile(a))).toBe(false);
+
+    putId(a, JSON.stringify({ sourceId: "kept-1" }));
+    hubPost.mockClear();
+    await run(a, { sourceId: "vault-1" });
+    expect(sent()).toBe("vault-1");
+    expect(keptId(a)).toBe("kept-1");
+    hubPost.mockClear();
+    await run(a);
+    expect(sent()).toBe("kept-1");
+  });
+
+  it(".synap/ is never imported", async () => {
+    const a = folder("a", 2);
+    await run(a);
+    expect(existsSync(idFile(a))).toBe(true);
+    writeFileSync(join(a, ".synap", "inside.md"), "# Not a note\n");
+    hubPost.mockClear();
+    await run(a);
+    const paths = (bodyOf("/import/analyze")!.items as { path: string }[]).map((i) => i.path).sort();
+    expect(paths).toEqual(["n0.md", "n1.md"]);
+  });
+
+  it("a folder it cannot write into is said, and the import goes on", async () => {
+    const a = folder("a", 2);
+    // A dot folder that leads nowhere: reading finds no file, the write fails (even as root).
+    symlinkSync(join(root, "gone", "gone"), join(a, ".synap"));
+    const out = await run(a);
+    expect(out.imported[0].status).toBe("stored");
+    expect(said.filter((s) => s.includes("Could not write"))).toHaveLength(1);
+  });
+
+  it("an id file that does not parse is said and left alone", async () => {
+    const a = folder("a", 2);
+    putId(a, "{ not json");
+    await run(a);
+    expect(sent()).toBe(deriveSourceRootId(a));
+    expect(readFileSync(idFile(a), "utf8")).toBe("{ not json");
+    expect(said.some((s) => s.includes("Could not read"))).toBe(true);
   });
 });
