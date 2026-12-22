@@ -141,7 +141,7 @@ const BULK_AUDIO_MAX_BYTES = 100 * 1024 * 1024;
 const MANIFEST_MAX_UNITS = 1000;
 const MANIFEST_MAX_BYTES = 8 * 1024 * 1024;
 
-function loadLedger(): LedgerFile {
+export function loadLedger(): LedgerFile {
   try {
     const path = ledgerPath();
     if (!existsSync(path)) return { version: 1, entries: {} };
@@ -155,7 +155,7 @@ function loadLedger(): LedgerFile {
   }
 }
 
-function saveLedger(ledger: LedgerFile): void {
+export function saveLedger(ledger: LedgerFile): void {
   const path = ledgerPath();
   mkdirSync(join(path, ".."), { recursive: true });
   writeFileSync(path, JSON.stringify(ledger, null, 2), "utf8");

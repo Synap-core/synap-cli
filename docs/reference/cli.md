@@ -1021,6 +1021,7 @@ Import files, folders, or URLs into the pod (AI capture pipeline, or Superwhispe
 | `--concurrency <n>` | Parallel unit uploads (1–4) |  |
 | `--no-resume` | Ignore local import ledger (re-import all) |  |
 | `--no-ai` | Read each file as one note, nothing drawn out of it (default: the AI structures the notes into records, documents and links) |  |
+| `--remove` | Take back what an earlier import stored, listed by this computer's import ledger (only with --source superwhisper). Needs your own key and a typed confirmation; the notes are hidden, not erased. Add --dry-run to count first |  |
 | `--job-status <jobId>` | Re-poll a background import started by an earlier run (no waiting). Works for a Superwhisper job too: the job id is looked up on this computer |  |
 
 ## `synap upload`

@@ -822,10 +822,24 @@ program
     "Read each file as one note, nothing drawn out of it (default: the AI structures the notes into records, documents and links)"
   )
   .option(
+    "--remove",
+    "Take back what an earlier import stored, listed by this computer's import ledger (only with --source superwhisper). Needs your own key and a typed confirmation; the notes are hidden, not erased. Add --dry-run to count first"
+  )
+  .option(
     "--job-status <jobId>",
     "Re-poll a background import started by an earlier run (no waiting). Works for a Superwhisper job too: the job id is looked up on this computer"
   )
   .action(async (inputs: string[], opts) => {
+    if (opts.remove) {
+      if (opts.source !== "superwhisper") {
+        console.error("Say what to remove: synap import --remove --source superwhisper");
+        process.exitCode = 1;
+        return;
+      }
+      const { removeSuperwhisperImport } = await import("./lib/superwhisper-remove.js");
+      await removeSuperwhisperImport(opts);
+      return;
+    }
     const mod = await import("./commands/import.js");
     if (opts.jobStatus) {
       await mod.importJobStatusAnySource(opts.jobStatus, opts);
