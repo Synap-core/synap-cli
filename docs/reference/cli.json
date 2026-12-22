@@ -1866,6 +1866,12 @@
             "negate": true
           },
           {
+            "flags": "--remove",
+            "long": "--remove",
+            "description": "Take back what an earlier import stored, listed by this computer's import ledger (only with --source superwhisper). Needs your own key and a typed confirmation; the notes are hidden, not erased. Add --dry-run to count first",
+            "takesValue": "none"
+          },
+          {
             "flags": "--job-status <jobId>",
             "long": "--job-status",
             "description": "Re-poll a background import started by an earlier run (no waiting). Works for a Superwhisper job too: the job id is looked up on this computer",
