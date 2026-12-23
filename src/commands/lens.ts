@@ -538,7 +538,7 @@ export async function projectList(opts: BaseOpts): Promise<void> {
 
   log.heading("Projects");
   if (projects.length === 0) {
-    log.dim("No projects yet — a project is a commitment (what you drive, with whom); it spans workspaces and ends when the commitment ends.");
+    log.dim("No projects yet. A project pushes one real thing, or several that belong together. It can use several spaces.");
     log.dim("Create one: synap project new <name>");
     return;
   }

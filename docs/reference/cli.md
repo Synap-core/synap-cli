@@ -46,9 +46,9 @@ Every command also accepts `-h, --help`.
 - [`synap digest`](#synap-digest) — Summarize what's in a workspace or project (counts + key entities)
 - [`synap diagnose`](#synap-diagnose) — See what an AI did — the run feed, or one run's nodes (by id or flow name)
 - [`synap use`](#synap-use) — Set the active workspace (by ID or name) — short form of `synap workspace use`. Default scope: this directory
-- [`synap project`](#synap-project) — Manage + focus the project lens (a commitment, spanning workspaces): list, new, use, clear
+- [`synap project`](#synap-project) — Manage + focus the project lens (one real thing you push, or several that belong together): list, new, use, clear
   - [`synap project list`](#synap-project-list) — List projects on the active pod, with the pinned one marked (bare `synap project` runs this)
-  - [`synap project new`](#synap-project-new) — Create a project (a commitment you are driving, with whom) on the active pod, then guide you to pin + add to it
+  - [`synap project new`](#synap-project-new) — Create a project (one real thing you push, or several that belong together) on the active pod, then guide you to pin + add to it
   - [`synap project use`](#synap-project-use) — Pin the active project (durable, like `synap use <workspace>`). Ref = uuid, slug, or <pod>/<slug> — cross-pod refs switch the active pod too
   - [`synap project clear`](#synap-project-clear) — Clear the active project focus (durable by default)
   - [`synap project purge`](#synap-project-purge) — HARD teardown: delete a project + its pod-wide-exclusive entities (owner-only, irreversible)
@@ -830,7 +830,7 @@ Set the active workspace (by ID or name) — short form of `synap workspace use`
 synap project [options] [command]
 ```
 
-Manage + focus the project lens (a commitment, spanning workspaces): list, new, use, clear
+Manage + focus the project lens (one real thing you push, or several that belong together): list, new, use, clear
 
 Subcommands: [`list`](#synap-project-list), [`new`](#synap-project-new), [`use`](#synap-project-use), [`clear`](#synap-project-clear), [`purge`](#synap-project-purge)
 
@@ -854,7 +854,7 @@ List projects on the active pod, with the pinned one marked (bare `synap project
 synap project new [options] <name>
 ```
 
-Create a project (a commitment you are driving, with whom) on the active pod, then guide you to pin + add to it
+Create a project (one real thing you push, or several that belong together) on the active pod, then guide you to pin + add to it
 
 | Argument | Required | Description |
 |---|---|---|
