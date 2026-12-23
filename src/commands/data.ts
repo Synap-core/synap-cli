@@ -229,11 +229,11 @@ export async function orient(
       console.log(`  Workspace: ${cfg.workspaceId} ${chalk.dim("(active — use 'synap use <id>' to change)")}`);
     }
 
-    // ── Projects (commitments) — the primary lens ────────────────────────────
+    // ── Projects — the primary lens ────────────────────────────
     log.blank();
     log.heading("Projects");
     if (projList.length === 0) {
-      log.dim("No projects yet — a project is a commitment (what you drive, with whom); it spans workspaces and ends when the commitment ends.");
+      log.dim("No projects yet. A project is the home of all the work on a big thing. It can use several spaces.");
     } else {
       for (const p of projList) {
         const isActive = p.id === activeProjectId;
