@@ -136,7 +136,7 @@ export interface MultiPodConfig {
   agentKeys?: Partial<Record<SurfaceName, SurfaceAgentKey>>;
   /**
    * Multi-pod surface keys: surface → normalized podUrl → key.
-   * `agentKeys[surface]` remains the last-written default for backward compat;
+   * `agentKeys[surface]` is the key for the surface's default pod (see `setSurfaceAgentKey`);
    * this map is the source of truth when a consumer knows which pod it is talking to.
    */
   agentKeysByPod?: Partial<Record<SurfaceName, Record<string, SurfaceAgentKey>>>;
@@ -512,14 +512,27 @@ function normalizePodUrl(url: string): string {
 
 /**
  * Store a dedicated agent key for a specific surface (e.g. "raycast", "claude-code").
- * Always writes `agentKeys[surface]` (last-write, backward compat). When `key.podUrl`
- * is set, also stores under `agentKeysByPod[surface][normalizedPodUrl]` so multi-pod
- * surfaces can look up the key for the pod they are actually talking to.
+ * When `key.podUrl` is set, stores it under `agentKeysByPod[surface][normalizedPodUrl]`
+ * so multi-pod surfaces can look up the key for the pod they are actually talking to.
+ *
+ * `agentKeys[surface]` is the surface's key for its DEFAULT pod: readers that know
+ * no pod (the synap-bridge hooks, `SYNAP_AGENT=<surface>`) use it. It is written
+ * when it is empty, already on this pod, or this pod is the surface's default
+ * (`surfaces[surface]`, else `activePod`; `synap pods use` switches it first).
+ * Connecting a second pod leaves it alone (23 Dec 2026: it was last-write, and a
+ * test pod's connect moved the bridge's deploy checks onto the test pod).
  */
 export function setSurfaceAgentKey(surface: SurfaceName, key: SurfaceAgentKey): void {
   const config = readMultiConfig();
   config.agentKeys = config.agentKeys ?? {};
-  config.agentKeys[surface] = key; // last write for backward compat
+  const held = config.agentKeys[surface];
+  const defaultName = config.surfaces?.[surface] ?? config.activePod;
+  const defaultUrl = defaultName ? config.pods[defaultName]?.podUrl : undefined;
+  const isThisPod = (url: string | undefined) =>
+    !!url && !!key.podUrl && normalizePodUrl(url) === normalizePodUrl(key.podUrl);
+  if (!held || !held.podUrl || !key.podUrl || isThisPod(held.podUrl) || isThisPod(defaultUrl)) {
+    config.agentKeys[surface] = key;
+  }
   if (key.podUrl) {
     config.agentKeysByPod = config.agentKeysByPod ?? {};
     const bySurface = config.agentKeysByPod[surface] ?? {};

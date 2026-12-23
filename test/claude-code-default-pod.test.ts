@@ -10,6 +10,9 @@
  * temp HOME (test/setup/temp-home.ts), with a real `~/.synap/config.json`
  * whose default pod is A and a `settings.json` already on A.
  *
+ * The same for `agentKeys[<surface>]` in config.json, the key the synap-bridge
+ * hooks read: it stays on the default pod.
+ *
  * Not covered: the MCP registration (`writeMcp: false` here: it shells out to
  * `claude mcp add`); the `synap pods use` command itself (only the
  * `makeDefault` flag it passes).
@@ -38,6 +41,7 @@ function podStub() {
 }
 
 const settingsFile = () => path.join(home, ".claude", "settings.json");
+const configJson = () => JSON.parse(fs.readFileSync(path.join(home, ".synap", "config.json"), "utf8"));
 const settingsEnv = () => JSON.parse(fs.readFileSync(settingsFile(), "utf8")).env;
 
 beforeEach(() => {
@@ -56,6 +60,7 @@ beforeEach(() => {
         perso: { podUrl: POD_A, hubApiKey: "human-a-key", agentUserId: "" },
         test: { podUrl: POD_B, hubApiKey: "human-b-key", agentUserId: "" },
       },
+      agentKeys: { "claude-code": { hubApiKey: "agent-a-key", agentUserId: "agent-1", podUrl: POD_A } },
     })
   );
   fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
@@ -98,7 +103,18 @@ describe("writeClaudeCodeEnv keeps Claude Code on its default pod", () => {
     expect(getSurfaceAgentKey("claude-code", POD_B)?.hubApiKey).toBe("agent-b-key");
   });
 
+  it("the default key slot the bridge reads stays on the default pod", async () => {
+    const { presetApprovedKey } = await import("../src/lib/batch-approval.js");
+    const { writeClaudeCodeEnv } = await import("../src/lib/targets.js");
+    presetApprovedKey("claude-code", { hubApiKey: "agent-b-key", agentUserId: "agent-1" });
+    await writeClaudeCodeEnv({ podUrl: POD_B, apiKey: "human-b-key", unattended: true }, { writeMcp: false });
+    expect(configJson().agentKeys["claude-code"]).toMatchObject({ podUrl: POD_A, hubApiKey: "agent-a-key" });
+  });
+
   it("a deliberate switch (synap pods use) moves Claude Code to that pod", async () => {
+    // `synap pods use test` switches activePod first, then writes with makeDefault.
+    const cfgFile = path.join(home, ".synap", "config.json");
+    fs.writeFileSync(cfgFile, JSON.stringify({ ...configJson(), activePod: "test" }));
     const { presetApprovedKey } = await import("../src/lib/batch-approval.js");
     const { writeClaudeCodeEnv } = await import("../src/lib/targets.js");
     presetApprovedKey("claude-code", { hubApiKey: "agent-b-key", agentUserId: "agent-1" });
@@ -107,6 +123,7 @@ describe("writeClaudeCodeEnv keeps Claude Code on its default pod", () => {
       { writeMcp: false, makeDefault: true }
     );
     expect(settingsEnv()).toMatchObject({ SYNAP_POD_URL: POD_B, SYNAP_HUB_API_KEY: "agent-b-key", OTHER: "kept" });
+    expect(configJson().agentKeys["claude-code"].podUrl).toBe(POD_B);
   });
 
   it("reconnecting the default pod refreshes its key (positive control)", async () => {
@@ -135,5 +152,25 @@ describe("writeClaudeCodeEnv keeps Claude Code on its default pod", () => {
     presetApprovedKey("claude-code", { hubApiKey: "agent-b-key", agentUserId: "agent-1" });
     await writeClaudeCodeEnv({ podUrl: POD_B, apiKey: "human-b-key", unattended: true }, { writeMcp: false });
     expect(settingsEnv()).toMatchObject({ SYNAP_POD_URL: POD_B });
+  });
+});
+
+describe("setSurfaceAgentKey keeps each surface's default slot on its default pod", () => {
+  it("a second pod's key goes to agentKeysByPod only", async () => {
+    const { setSurfaceAgentKey } = await import("../src/lib/pod.js");
+    setSurfaceAgentKey("codex", { hubApiKey: "codex-a", agentUserId: "x", podUrl: POD_A });
+    setSurfaceAgentKey("codex", { hubApiKey: "codex-b", agentUserId: "x", podUrl: POD_B });
+    expect(configJson().agentKeys.codex).toMatchObject({ podUrl: POD_A, hubApiKey: "codex-a" });
+    expect(configJson().agentKeysByPod.codex[POD_B].hubApiKey).toBe("codex-b");
+  });
+
+  it("an empty slot, the same pod, or the default pod writes it (positive control)", async () => {
+    const { setSurfaceAgentKey } = await import("../src/lib/pod.js");
+    setSurfaceAgentKey("codex", { hubApiKey: "codex-b", agentUserId: "x", podUrl: POD_B }); // empty slot
+    expect(configJson().agentKeys.codex.hubApiKey).toBe("codex-b");
+    setSurfaceAgentKey("codex", { hubApiKey: "codex-b2", agentUserId: "x", podUrl: `${POD_B}/` }); // same pod
+    expect(configJson().agentKeys.codex.hubApiKey).toBe("codex-b2");
+    setSurfaceAgentKey("codex", { hubApiKey: "codex-a", agentUserId: "x", podUrl: POD_A }); // the default pod
+    expect(configJson().agentKeys.codex).toMatchObject({ podUrl: POD_A, hubApiKey: "codex-a" });
   });
 });
