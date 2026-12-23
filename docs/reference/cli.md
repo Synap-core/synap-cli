@@ -42,13 +42,13 @@ Every command also accepts `-h, --help`.
   - [`synap mcp connect-claude`](#synap-mcp-connect-claude) — Print the claude.ai (web) OAuth connection steps — paste a URL, approve in the browser, done
   - [`synap mcp ui-setup`](#synap-mcp-ui-setup) — Print the exact form fields to fill in the client's MCP/Connector UI (ChatGPT, Codex, Cursor, etc.)
 - [`synap login`](#synap-login) — Connect your Synap account (private templates) + your pods
-- [`synap orient`](#synap-orient) — Show a lightweight lens map: who you are, your projects (companies/initiatives), and workspaces (operational domains)
+- [`synap orient`](#synap-orient) — Show a lightweight lens map: who you are, your projects, and workspaces (spaces)
 - [`synap digest`](#synap-digest) — Summarize what's in a workspace or project (counts + key entities)
 - [`synap diagnose`](#synap-diagnose) — See what an AI did — the run feed, or one run's nodes (by id or flow name)
 - [`synap use`](#synap-use) — Set the active workspace (by ID or name) — short form of `synap workspace use`. Default scope: this directory
-- [`synap project`](#synap-project) — Manage + focus the project lens (one real thing you push, or several that belong together): list, new, use, clear
+- [`synap project`](#synap-project) — Manage + focus the project lens (the home of all the work on a big thing): list, new, use, clear
   - [`synap project list`](#synap-project-list) — List projects on the active pod, with the pinned one marked (bare `synap project` runs this)
-  - [`synap project new`](#synap-project-new) — Create a project (one real thing you push, or several that belong together) on the active pod, then guide you to pin + add to it
+  - [`synap project new`](#synap-project-new) — Create a project (the home of all the work on a big thing) on the active pod, then guide you to pin + add to it
   - [`synap project use`](#synap-project-use) — Pin the active project (durable, like `synap use <workspace>`). Ref = uuid, slug, or <pod>/<slug> — cross-pod refs switch the active pod too
   - [`synap project clear`](#synap-project-clear) — Clear the active project focus (durable by default)
   - [`synap project purge`](#synap-project-purge) — HARD teardown: delete a project + its pod-wide-exclusive entities (owner-only, irreversible)
@@ -757,7 +757,7 @@ Connect your Synap account (private templates) + your pods
 synap orient [options]
 ```
 
-Show a lightweight lens map: who you are, your projects (companies/initiatives), and workspaces (operational domains)
+Show a lightweight lens map: who you are, your projects, and workspaces (spaces)
 
 | Option | Description | Default |
 |---|---|---|
@@ -830,7 +830,7 @@ Set the active workspace (by ID or name) — short form of `synap workspace use`
 synap project [options] [command]
 ```
 
-Manage + focus the project lens (one real thing you push, or several that belong together): list, new, use, clear
+Manage + focus the project lens (the home of all the work on a big thing): list, new, use, clear
 
 Subcommands: [`list`](#synap-project-list), [`new`](#synap-project-new), [`use`](#synap-project-use), [`clear`](#synap-project-clear), [`purge`](#synap-project-purge)
 
@@ -854,7 +854,7 @@ List projects on the active pod, with the pinned one marked (bare `synap project
 synap project new [options] <name>
 ```
 
-Create a project (one real thing you push, or several that belong together) on the active pod, then guide you to pin + add to it
+Create a project (the home of all the work on a big thing) on the active pod, then guide you to pin + add to it
 
 | Argument | Required | Description |
 |---|---|---|

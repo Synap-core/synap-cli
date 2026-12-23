@@ -584,7 +584,7 @@ program
 
 program
   .command("orient")
-  .description("Show a lightweight lens map: who you are, your projects (companies/initiatives), and workspaces (operational domains)")
+  .description("Show a lightweight lens map: who you are, your projects, and workspaces (spaces)")
   .option("--json", "Output as JSON")
   .option("--details", "Include per-workspace profiles + entity counts (heavier)")
   .option(
@@ -651,7 +651,7 @@ program
 // ─── project / lens (per-Claude-session scoping) ──────────────────────────────
 const project = program
   .command("project")
-  .description("Manage + focus the project lens (one real thing you push, or several that belong together): list, new, use, clear");
+  .description("Manage + focus the project lens (the home of all the work on a big thing): list, new, use, clear");
 project
   .command("list", { isDefault: true })
   .description("List projects on the active pod, with the pinned one marked (bare `synap project` runs this)")
@@ -664,7 +664,7 @@ project
   });
 project
   .command("new <name>")
-  .description("Create a project (one real thing you push, or several that belong together) on the active pod, then guide you to pin + add to it")
+  .description("Create a project (the home of all the work on a big thing) on the active pod, then guide you to pin + add to it")
   .option("--description <text>", "Optional one-line description")
   .option("--json", "Output as JSON (incl. nextSteps for agents)")
   .option("--pod-url <url>", "Pod URL override")

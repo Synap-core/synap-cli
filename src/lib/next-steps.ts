@@ -104,7 +104,7 @@ export const FLOW = {
   afterProjectList(): NextStep[] {
     return [
       { command: "synap project use <id>", why: "focus a project (cross-cutting lens)" },
-      { command: "synap project new <name>", why: "create a project: one real thing you push, or several that belong together" },
+      { command: "synap project new <name>", why: "create a project: the home of all the work on a big thing" },
     ];
   },
 

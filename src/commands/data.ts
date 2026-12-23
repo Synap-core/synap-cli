@@ -233,7 +233,7 @@ export async function orient(
     log.blank();
     log.heading("Projects");
     if (projList.length === 0) {
-      log.dim("No projects yet. A project pushes one real thing, or several that belong together. It can use several spaces.");
+      log.dim("No projects yet. A project is the home of all the work on a big thing. It can use several spaces.");
     } else {
       for (const p of projList) {
         const isActive = p.id === activeProjectId;
