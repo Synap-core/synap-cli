@@ -31,7 +31,7 @@ let home: string;
 function podStub() {
   return vi.fn(async (url: string) => {
     const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status });
-    if (url.endsWith("/api/hub/users/me")) return json({ id: url.startsWith(POD_B) ? "human-b" : "human-a" });
+    if (url.endsWith("/api/hub/users/me")) return json({ id: new URL(url).origin === POD_B ? "human-b" : "human-a" });
     if (url.endsWith("/api/hub/auth/key-state")) return json({ state: "active" });
     if (url.endsWith("/api/hub/auth/status")) return json({ userId: "agent-1" });
     if (url.includes("/governance")) return json({ posture: null, configured: true });
