@@ -46,6 +46,7 @@ import {
   type CompositionInstalledEntry,
 } from "@synap-core/workspace-templates";
 import { log, banner } from "../utils/logger.js";
+import { readGuidesOff, sayGuidesOff } from "../lib/guides-off.js";
 import { resolveHubConfig, hubPost, renderHubError, HubError, type HubConfig } from "../lib/hub-client.js";
 import { fetchProjects } from "../lib/project.js";
 import { writeGovernance } from "../lib/capture-lane.js";
@@ -1412,6 +1413,7 @@ export async function marketInstall(
     }
 
     log.success(installedLine(entry.name, status));
+    sayGuidesOff(installed, cfg);
     return;
   }
 
@@ -1548,6 +1550,7 @@ export async function marketInstall(
             workspace: ws,
             dependencies,
             seedSummary,
+            ...(readGuidesOff(res).length > 0 ? { guidesOff: res.guidesOff } : {}),
             projectId,
             onto: opts.onto,
             nextSteps: steps,
@@ -1584,6 +1587,7 @@ export async function marketInstall(
     printSeedOutcomes(dependencies, seedSummary);
     printLayerOutcomes(ws?.layers);
     for (const line of deferredPlacementLines(res)) log.info(line);
+    sayGuidesOff(res, cfg);
     if (ws?.outcome || ws?.status === "composed" || ws?.status === "created") renderNextSteps(steps);
   } catch (e) {
     s?.stop();
@@ -1826,6 +1830,8 @@ export interface UpdateApplyResult {
   /** Where the person approves it, or finishes it on pod admin. */
   reviewUrl?: string;
   pendingDataChanges?: DataChange[];
+  /** The guides it brought that are off, as the pod sent them. */
+  guidesOff?: unknown;
 }
 
 /** The pod's typed refusals of an update (`services/package-updates/refusals.ts`). */
@@ -1894,8 +1900,15 @@ export async function applyUpdateThroughDoor(
       if (!opts.json) {
         if (warning) log.warn(`${c.slug} — updated, not finished: ${warning}`);
         else log.success(`${c.slug} — ${status}`);
+        sayGuidesOff(res, cfg);
       }
-      return { slug: c.slug, outcome: status, status, warnings: warning ? [warning] : [] };
+      return {
+        slug: c.slug,
+        outcome: status,
+        status,
+        warnings: warning ? [warning] : [],
+        ...(readGuidesOff(res).length > 0 ? { guidesOff: res.guidesOff } : {}),
+      };
     }
     const error = "the pod answered with a result this CLI can't read — not assuming it updated";
     if (!opts.json) log.error(`${c.slug} — ${error}`);
