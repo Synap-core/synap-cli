@@ -67,6 +67,7 @@ import {
 import { fetchInstalledSlugs } from "../lib/installed.js";
 import { isSuite } from "../lib/suite.js";
 import { bundledTemplatesVersion } from "../lib/bundle-version.js";
+import { bundledCopyRefusal } from "../lib/pod-template-level.js";
 
 // Provisioning a template writes profiles, properties, views, bento layouts and
 // seed entities in one call — `life-os` alone carries 21 profiles and 25 views.
@@ -801,6 +802,14 @@ export async function launch(opts: {
       } catch {
         s.fail(`${name} — template not found`);
         results.push({ slug, name, outcome: "failed", error: "template not found" });
+        continue;
+      }
+      // Our own copy goes past the marketplace, which would serve an older pod
+      // the version made for it: ask the pod before anything is sent.
+      const refusal = await bundledCopyRefusal(slug, name, cfg.podUrl);
+      if (refusal) {
+        s.fail(refusal);
+        results.push({ slug, name, outcome: "failed", source, error: refusal });
         continue;
       }
     } else {

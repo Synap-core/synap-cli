@@ -79,6 +79,7 @@ import {
 } from "../lib/template-steps.js";
 import { capabilityAdd } from "./capability.js";
 import { bundledTemplatesVersion } from "../lib/bundle-version.js";
+import { bundledCopyRefusal } from "../lib/pod-template-level.js";
 import { HubNetworkError } from "../lib/hub-client.js";
 import {
   checksFromStandings,
@@ -1454,6 +1455,15 @@ export async function marketInstall(
     log.error(`Couldn't fetch "${entry.name}"'s definition from the control plane.`);
     log.hint(cat.loggedIn ? "" : "It may be private — try: synap login");
     process.exit(1);
+  }
+  // The bundled copy goes past the marketplace, which would serve an older pod
+  // the version made for it: ask the pod before anything is sent (dry run too).
+  if (payload.from === "bundle") {
+    const refusal = await bundledCopyRefusal(slug, entry.name, cfg.podUrl);
+    if (refusal) {
+      log.error(refusal);
+      process.exit(1);
+    }
   }
   const pkg = payload.pkg;
   // Only a catalog-sourced install can predict the stamp the pod will record.
