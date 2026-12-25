@@ -840,21 +840,92 @@ export function handedRolePrompt(role: HandedRole | undefined, sessionId: string
   return [...head, `Its instructions and skills did not fit in this prompt: read them in ${where} before step 1's work. The protocol above wins over them.`, ROLE_CLOSE];
 }
 
+/** What a kickoff prompt carries of `synap_standing`'s `served` block. */
+export interface StandingRules {
+  /** The rules' words, as the pod writes them ("" when the space has none). */
+  text: string;
+  /** Skills every turn carries: named, loaded on request. */
+  everyTurnSkills: Array<{ name: string; ref: string | null }>;
+  /** Rules whose words the pod left out of `text` for its own budget. */
+  rulesLeftOut: number;
+}
+
 /**
- * THE kickoff prompt: the protocol, then the role block, the whole under
- * `PROMPT_ARGV_MAX`. The role block shrinks first; a protocol still over it
- * cuts its goal as handed.
+ * Read `synap_standing`'s reply. `null`: the pod has nothing to hand this
+ * agent (it runs it, or there is no rule and no skill). THROWS on any reply
+ * that is not an answer (`unavailable`, an error, another shape): a failed
+ * read is never "no rules".
  */
-function fitPrompt(protocol: string[], role: HandedRole | undefined, sessionId: string): string {
-  const base = protocol.join("\n");
+export function parseStanding(text: string): StandingRules | null {
+  const data = JSON.parse(text) as {
+    error?: unknown;
+    standing?: {
+      status?: unknown;
+      why?: unknown;
+      text?: unknown;
+      everyTurnSkills?: Array<{ name?: unknown; ref?: unknown }>;
+      leftOut?: { rules?: { count?: unknown } };
+    } | null;
+  };
+  if (data?.standing === null) return null;
+  const s = data?.standing;
+  if (s?.status !== "served" || typeof s.text !== "string") {
+    throw new Error(String(data?.error ?? s?.why ?? s?.status ?? "no standing block in the reply"));
+  }
+  const everyTurnSkills = (s.everyTurnSkills ?? []).flatMap((k) =>
+    typeof k?.name === "string" ? [{ name: k.name, ref: typeof k.ref === "string" ? k.ref : null }] : []
+  );
+  const rulesLeftOut = typeof s.leftOut?.rules?.count === "number" ? s.leftOut.rules.count : 0;
+  return s.text || everyTurnSkills.length || rulesLeftOut ? { text: s.text, everyTurnSkills, rulesLeftOut } : null;
+}
+
+/** The standing block of a kickoff prompt: after the protocol, before the role. */
+function standingPrompt(standing: StandingRules): string[] {
+  const refs = standing.everyTurnSkills.flatMap((k) => (k.ref ? [`synap_load_skill {ref: "${k.ref}"}`] : []));
+  return [
+    ``,
+    `The pod's standing rules, set by its people, apply to this run too. Where one differs from the protocol above, the protocol wins.`,
+    ...(standing.text ? [standing.text] : []),
+    ...(refs.length ? [`Skills the pod carries on every turn (load them before step 1's work): ${refs.join(", ")}.`] : []),
+    ...(standing.rulesLeftOut
+      ? [`${standing.rulesLeftOut} more standing rule(s) did not fit the pod's own limit and are not above.`]
+      : []),
+  ];
+}
+
+/** What stands for a standing block that does not fit in the prompt. */
+export function standingPointerLine(sessionId: string): string {
+  return `Read \`synap_standing\` {sessionId: "${sessionId}"} first: the pod's standing rules apply to this run.`;
+}
+
+/**
+ * THE kickoff prompt: the protocol, then the standing rules, then the role
+ * block, the whole under `PROMPT_ARGV_MAX`. Standing rules that would pass it
+ * (beside the whole role) give way to one line naming the tool that reads
+ * them; then the role block shrinks; a protocol still over it cuts its goal as
+ * handed.
+ */
+function fitPrompt(
+  protocol: string[],
+  role: HandedRole | undefined,
+  sessionId: string,
+  standing?: StandingRules
+): string {
+  let head = protocol;
+  if (standing) {
+    const whole = [...protocol, ...standingPrompt(standing)];
+    const fits = argvWeight([...whole, ...handedRolePrompt(role, sessionId)].join("\n")) <= PROMPT_ARGV_MAX;
+    head = fits ? whole : [...protocol, ``, standingPointerLine(sessionId)];
+  }
+  const base = head.join("\n");
   const block = handedRolePrompt(role, sessionId, PROMPT_ARGV_MAX - partWeight(base) - 3);
   const prompt = [base, ...block].join("\n");
   const over = argvWeight(prompt) - PROMPT_ARGV_MAX;
-  const gi = protocol.findIndex((l) => l.startsWith(GOAL_PREFIX));
+  const gi = head.findIndex((l) => l.startsWith(GOAL_PREFIX));
   if (over <= 0 || gi < 0) return prompt;
   const note = " [cut here: read the whole goal on the session]";
-  const goal = protocol[gi].slice(GOAL_PREFIX.length);
-  const cut = [...protocol];
+  const goal = head[gi].slice(GOAL_PREFIX.length);
+  const cut = [...head];
   cut[gi] = `${GOAL_PREFIX}${headWithin(goal, partWeight(goal) - over - partWeight(note))}${note}`;
   return [cut.join("\n"), ...block].join("\n");
 }
@@ -879,6 +950,8 @@ export function buildWorkerPrompt(p: {
   treeDir?: string;
   /** The role the work was handed in (`handedRolePrompt`, after the protocol). */
   role?: HandedRole;
+  /** The pod's standing rules for this run, placed before the role. */
+  standing?: StandingRules;
   /**
    * The person's answer restarts this run here (`HandedItem.answerRestarts`, and something on this computer
    * starts the agent again): a question only the person can answer ends the run.
@@ -913,7 +986,7 @@ export function buildWorkerPrompt(p: {
     `5. Record EVERY deliverable as a session output: synap_update_session {sessionId, outcomes:[{key, label, kind, ref:{url}}]} — the draft PR (ref = its URL), the branch, the gate summary path (name both in the label)${p.design ? `, and the design (the outcome of kind "design", ref = the artifact's claude.ai URL); also put that URL on the session's subject entity (synap_update_entity)` : ""}. Then completeOutput <key> for each one that is finished now${p.design ? " (the design, a gate summary)" : " (a gate summary)"}. Never completeOutput a pull request, a branch or a commit: a PR is delivered only when it merges, and the merge sweeper marks it met then. Do not close the session; the owner does.`,
     `6. Report: post ONE paragraph in the room starting "Look at first:" — what changed, where (PR, branch${p.design ? ", artifact URL" : ""}), and the first thing to check.`,
     `7. End your final message with one line: WORKER-RESULT: done | blocked | failed — <one sentence>.`,
-  ], p.role, p.sessionId);
+  ], p.role, p.sessionId, p.standing);
 }
 
 /** How long a run waits for an answer to its question or ask before it ends `blocked` (when nothing restarts it on the answer). */
@@ -949,6 +1022,8 @@ export function buildWorkFolderPrompt(p: {
   mcpServer: string;
   /** The role the work was handed in (`handedRolePrompt`, after the protocol). */
   role?: HandedRole;
+  /** The pod's standing rules for this run, placed before the role. */
+  standing?: StandingRules;
   /**
    * The person's answer restarts this run here (`HandedItem.answerRestarts`, and something on this computer
    * starts the agent again): an ask ends the run.
@@ -977,7 +1052,7 @@ export function buildWorkFolderPrompt(p: {
     `5. File EVERY deliverable to the pod, then record it on the session. A file (video, image, zip, PDF): \`synap upload <path> --json\` (files over 10 MB go straight to storage; video up to 500 MB); add \`--attach <subjectEntityId>\` when the session has a subject; the reply's fileEntityId is the file. Text you wrote: synap_create_document. A transcript of a recording is never a new document: a take's transcript is ONE content-asset (Kind script, File ID = the take's file id) whose body holds the readable text under a "## Transcript" heading, then a "## Words" heading followed by exactly one \`\`\`json block of word timings [{"text","start","end"}] in seconds ([] until the precise pass fills it). Find it before transcribing: synap_get_entities {profileSlug:"content-asset", detail:"full"}, the one whose asset-kind is script and file-id is the take's file id. If it exists, reuse it and only fill the word timings (synap_update_document on its body). If not, create it (synap_create_entity, profileSlug content-asset, properties asset-kind script and file-id, that body as content) and link it to the file with synap_link_entities type references. A record the stage declares (e.g. a content-composition, a CRM touch): synap_create_entity with that kind and the exact property keys the goal names (e.g. messageContent), linked to the subject with the relation the stage names; change a record's fields with synap_update_entity. Never synap_capture a record the process asks you to create or change: capture is for free text and lets the pod's AI choose the fields and file it again. Create records IN the session's space: pass workspaceId = the session's workspaceId on every create. Give an entity only its OWN identity fields: never put a company's website, domain or email on a person (or a person's on a company), because the pod matches identity on them and would merge the person into the company. Then synap_update_session {sessionId, outcomes:[{key, kind, label, ref:{kind:"entity"|"document", id}}]} — reuse the key of the slot already declared for it, never a twin — and completeOutput <key> for each. Do not close the session; the owner does.`,
     `6. Report: post ONE paragraph in the room starting "Look at first:" — what you made, where it is in the pod (the entity or document of each deliverable), and the first thing to check.`,
     `7. End your final message with one line: WORKER-RESULT: done | blocked | failed — <one sentence>.`,
-  ], p.role, p.sessionId);
+  ], p.role, p.sessionId, p.standing);
 }
 
 /**
@@ -2061,6 +2136,21 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     return true;
   };
 
+  /**
+   * The standing rules of the session's space, read once per prompt built. A
+   * failed read (an older pod, a refusal) sends no block and never stops the run.
+   */
+  const readStanding = async (sessionId: string): Promise<StandingRules | undefined> => {
+    try {
+      const res = await deps.mcp.call("synap_standing", { sessionId });
+      if (res.isError) throw new Error(res.text.slice(0, 200));
+      return parseStanding(res.text) ?? undefined;
+    } catch (err) {
+      log(`session ${sessionId}: the pod's standing rules were not read, so the run starts without them: ${(err as Error).message}`);
+      return undefined;
+    }
+  };
+
   const launch = async (
     item: HandedItem,
     how: How,
@@ -2122,15 +2212,18 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       program: engine.kind === "program" ? engine.template : undefined,
     });
     const mcpConfigPath = writeRunMcpConfig(stateDir(agent), runConfig, `mcp-${item.id}.json`);
-    const prompt =
-      how.kind === "followUp"
-        ? how.prompt
-        : how.kind === "limitResume" && how.claudeSessionId
-          ? LIMIT_RESUME_PROMPT
-          : (workDir
-              ? buildWorkFolderPrompt({ sessionId: item.id, goal: item.goal, agentName: agent, workDir, mcpServer, role: item.role, askEndsRun: item.answerRestarts && restartedHere })
-              : buildWorkerPrompt({ sessionId: item.id, goal: item.goal, agentName: agent, cwd, mcpServer, design, treeDir, role: item.role, askEndsRun: item.answerRestarts && restartedHere })) +
-            (how.kind === "fresh" && how.note ? how.note : "");
+    // A resume's conversation already holds what its first prompt said.
+    let prompt =
+      how.kind === "followUp" ? how.prompt : how.kind === "limitResume" && how.claudeSessionId ? LIMIT_RESUME_PROMPT : undefined;
+    if (prompt === undefined) {
+      // A dry run launches nothing: the pod must not record the rules as sent.
+      const standing = opts.dryRun ? undefined : await readStanding(item.id);
+      prompt =
+        (workDir
+          ? buildWorkFolderPrompt({ sessionId: item.id, goal: item.goal, agentName: agent, workDir, mcpServer, role: item.role, standing, askEndsRun: item.answerRestarts && restartedHere })
+          : buildWorkerPrompt({ sessionId: item.id, goal: item.goal, agentName: agent, cwd, mcpServer, design, treeDir, role: item.role, standing, askEndsRun: item.answerRestarts && restartedHere })) +
+        (how.kind === "fresh" && how.note ? how.note : "");
+    }
 
     const base = {
       status: "running" as const,
