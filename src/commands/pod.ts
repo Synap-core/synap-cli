@@ -24,6 +24,7 @@
 
 import chalk from "chalk";
 import { log } from "../utils/logger.js";
+import { sayGuidesOff } from "../lib/guides-off.js";
 import {
   resolveHubConfig,
   hubGet,
@@ -472,6 +473,7 @@ export async function podAdopt(
     if (result.workspace?.packageVersion) {
       log.dim(`Stamped version ${result.workspace.packageVersion}.`);
     }
+    sayGuidesOff(res, cfg);
     log.hint(`Check for drift going forward: synap market update ${opts.template}`);
   } catch (e) {
     if (e instanceof HubError && e.status === 404) {
