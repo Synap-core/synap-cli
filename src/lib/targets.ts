@@ -780,9 +780,34 @@ export async function resolveWorkspaceId(cfg: TargetConnectionConfig): Promise<s
  *
  * @param writeMcp — set false to skip the mcpServers entry (skills-only installs)
  */
+/**
+ * May connecting `target` rewrite Claude Code's `env` pod? Yes when it is a
+ * deliberate switch, when `env` names no pod yet, when it already names this
+ * pod (a key refresh), or when this pod is Claude Code's default in
+ * `~/.synap/config.json` (`surfaces["claude-code"]`, else `activePod`).
+ * Otherwise `keep` is the pod `env` stays on.
+ */
+export function claudeCodeEnvOwner(o: {
+  current: string | undefined;
+  target: string;
+  defaultPod: string | undefined;
+  makeDefault: boolean;
+}): { keep?: string } {
+  const same = (a: string | undefined) => !!a && a.replace(/\/+$/, "") === o.target.replace(/\/+$/, "");
+  if (o.makeDefault || !o.current || same(o.current) || same(o.defaultPod)) return {};
+  return { keep: o.current };
+}
+
 export async function writeClaudeCodeEnv(
   cfg: Pick<TargetConnectionConfig, "podUrl" | "apiKey" | "workspaceId" | "projectId" | "agentUserId" | "unattended">,
-  { writeMcp = true }: { writeMcp?: boolean } = {}
+  {
+    writeMcp = true,
+    makeDefault = false,
+  }: {
+    writeMcp?: boolean;
+    /** A deliberate switch (`synap pods use`): this pod becomes Claude Code's pod whatever it had. */
+    makeDefault?: boolean;
+  } = {}
 ): Promise<void> {
   const settingsPath = path.join(os.homedir(), ".claude", "settings.json");
   const settingsDir = path.dirname(settingsPath);
@@ -849,6 +874,30 @@ export async function writeClaudeCodeEnv(
   }
 
   const env = (settings.env ?? {}) as Record<string, string>;
+  // `env` is Claude Code's ONE pod, for every session on this computer, and
+  // Claude Code re-reads it while they run. Connecting a second pod must not
+  // take it over (23 Dec 2026: adding a test pod moved every open session,
+  // and its deploy hook, onto that pod while the default stayed `perso`).
+  const { getSurfacePod } = await import("./pod.js");
+  const owner = claudeCodeEnvOwner({
+    current: env["SYNAP_POD_URL"],
+    target: cfg.podUrl,
+    defaultPod: getSurfacePod("claude-code")?.podUrl,
+    makeDefault,
+  });
+  if (owner.keep) {
+    log.info(
+      `Claude Code keeps ${owner.keep} as its pod; ${cfg.podUrl} gets its own MCP server. To make it Claude Code's pod: synap pods use <name>.`
+    );
+    if (writeMcp) {
+      registerClaudeCodeMcp(
+        buildMcpUrl(cfg.podUrl, cfg.workspaceId, cfg.projectId),
+        effectiveApiKey,
+        mcpServerNameFromPodUrl(cfg.podUrl)
+      );
+    }
+    return;
+  }
   env["SYNAP_POD_URL"] = cfg.podUrl;
   env["SYNAP_HUB_API_KEY"] = effectiveApiKey;
   env["SYNAP_USER_ID"] = me.id;
