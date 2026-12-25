@@ -34,7 +34,8 @@ export async function readPodTemplateLevel(
   try {
     const res = await f(`${podUrl.replace(/\/+$/, "")}/health`, { signal: AbortSignal.timeout(5_000) });
     if (!res.ok) return "unknown";
-    const body = (await res.json().catch(() => null)) as { templateLevel?: unknown } | null;
+    // An answer that is not JSON throws into the catch below: unknown, never "old".
+    const body = (await res.json()) as { templateLevel?: unknown } | null;
     if (!body || typeof body !== "object") return "unknown";
     return typeof body.templateLevel === "number" ? body.templateLevel : LEVEL_OF_SILENCE;
   } catch {
