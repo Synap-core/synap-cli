@@ -22,6 +22,7 @@ import { resolveHubConfig, hubGet, hubPost, hubPatch, hubDelete, HubError, rende
 import { fetchAuthStatus } from "../lib/credential-class.js";
 import { askPodToInstall, directInstallAllowed } from "../lib/install-request.js";
 import { unwrapList } from "../lib/unwrapList.js";
+import { asCredentialProposal, printCredentialProposal } from "../lib/credential-proposal.js";
 import { log } from "../utils/logger.js";
 import { matchByName, type NameFields, type NameMatch } from "../lib/name-match.js";
 import { isInteractiveTerminal, pickByName, type PickOptions } from "../lib/name-pick.js";
@@ -833,7 +834,18 @@ async function rotateLinkedSecret(
   }
   const spinner = ora({ text: `Replacing the ${chalk.bold(card.name)} key…`, color: "cyan" }).start();
   try {
-    await hubPatch(`/capabilities/${capabilityId}/credentials/${secretId}`, { value }, cfg);
+    const res = await hubPatch(`/capabilities/${capabilityId}/credentials/${secretId}`, { value }, cfg);
+    const proposal = asCredentialProposal(res);
+    if (proposal) {
+      spinner.stop();
+      printCredentialProposal(proposal, {
+        asked: `Asked to replace the ${chalk.bold(card.name)} key.`,
+        keySent: true,
+        podUrl: cfg.podUrl,
+      });
+      // Not replaced: the caller must not go on as if it were connected.
+      return false;
+    }
     spinner.succeed(chalk.green(`Replaced the ${chalk.bold(card.name)} key. Its tools use the new one from the next run.`));
     return true;
   } catch (err) {
