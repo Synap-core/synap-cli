@@ -211,7 +211,7 @@ Every command also accepts `-h, --help`.
 - [`synap surfaces`](#synap-surfaces) — Every surface one object carries: views, documents, bentos, cells and pages anchored to it
 - [`synap doc`](#synap-doc) — Create and update documents on the pod (markdown, or an html page)
   - [`synap doc create`](#synap-doc-create) — Create a new document: markdown, or an html page pod admin runs
-  - [`synap doc update`](#synap-doc-update) — Update a document's content: the whole body, or one section (--section). Governed: an agent's edit is proposed.
+  - [`synap doc update`](#synap-doc-update) — Update a document: one passage (--replace), one section (--section), one block of an HTML page (--block), or the whole body. Passage, section and block edits apply at once when your rules allow; an agent rewriting more than half of the text is reviewed.
   - [`synap doc reference`](#synap-doc-reference) — Create an external reference document (points at a URL — no bytes stored)
 - [`synap cell`](#synap-cell) — Define and bundle frame cells for the Synap runtime
   - [`synap cell define`](#synap-cell-define) — Create or update a frame cell on the pod from ESM source
@@ -3574,7 +3574,7 @@ Examples:
 synap doc update [options] <documentId>
 ```
 
-Update a document's content: the whole body, or one section (--section). Governed: an agent's edit is proposed.
+Update a document: one passage (--replace), one section (--section), one block of an HTML page (--block), or the whole body. Passage, section and block edits apply at once when your rules allow; an agent rewriting more than half of the text is reviewed.
 
 | Argument | Required | Description |
 |---|---|---|
@@ -3582,8 +3582,11 @@ Update a document's content: the whole body, or one section (--section). Governe
 
 | Option | Description | Default |
 |---|---|---|
-| `--content <text>` | New markdown content (inline) |  |
-| `--file <path>` | Read new content from a file |  |
+| `--content <text>` | New content (inline): the whole body, or the section or block |  |
+| `--file <path>` | Read the new content from a file. Without --section or --block it rewrites the whole document |  |
+| `--replace <old>` | Replace this exact passage (must occur once); repeat with --with for more |  |
+| `--with <new>` | The text that replaces the --replace passage |  |
+| `--block <id>` | Write ONE block of an HTML page by its data-block-id (content = the element's outer HTML) |  |
 | `--section <id>` | Write ONE section by id (content = the section body) instead of the whole document |  |
 | `--section-title <title>` | The section heading (required with --section) |  |
 | `--base-revision <n>` | The revision you read; refused if the document changed since |  |
@@ -3594,10 +3597,11 @@ Update a document's content: the whole body, or one section (--section). Governe
 
 ```text
 Examples:
-  synap doc update <id> --content "# Updated"
-  synap doc update <id> --file ./notes.md
-  cat notes.md | synap doc update <id>
+  synap doc update <id> --replace "ships Friday" --with "ships Monday"
   synap doc update <id> --section risks --section-title "Risks" --file ./risks.md
+  synap doc update <id> --block summary --file ./summary.html
+  synap doc update <id> --file ./notes.md        # whole rewrite
+  cat notes.md | synap doc update <id>           # whole rewrite
 ```
 
 ## `synap doc reference`

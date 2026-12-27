@@ -15,11 +15,13 @@
  *   synap doc update <id> --file ./notes.md
  *   echo "updated" | synap doc update <id>
  *   synap doc update <id> --section risks --section-title "Risks" --file ./risks.md
+ *   synap doc update <id> --replace "ships Friday" --with "ships Monday"
+ *   synap doc update <id> --block summary --file ./summary.html
  *
  * API:
  *   POST  /api/hub/documents            — { userId, workspaceId?, title, content?, type? }
  *   PATCH /api/hub/documents/:id        — { userId, content, baseRevision? } (full replace)
- *   POST  /api/hub/documents/:id/patch  — { userId, ops, baseRevision? } (--section: one upsert_section op)
+ *   POST  /api/hub/documents/:id/patch  — { userId, ops, baseRevision? } (--replace, --section, --block: targeted ops)
  */
 
 import { readFileSync } from "fs";
@@ -56,6 +58,11 @@ export interface DocUpdateOpts {
   section?: string;
   /** The section's heading (required with --section). */
   sectionTitle?: string;
+  /** Passages to replace, paired in order with `with`. */
+  replace?: string[];
+  with?: string[];
+  /** Write ONE block (by id) of an HTML page. */
+  block?: string;
   /** The revision you read; the edit is refused if the document moved. */
   baseRevision?: string;
   open?: boolean;
@@ -270,6 +277,57 @@ export async function docReference(
   }
 }
 
+/**
+ * The targeted ops the flags ask for, or null for a whole-body replace. Throws
+ * on a combination that would silently drop part of what was asked.
+ */
+export function docUpdateOps(
+  opts: Pick<
+    DocUpdateOpts,
+    "content" | "file" | "section" | "sectionTitle" | "replace" | "with" | "block"
+  >,
+  content: string | undefined
+): Array<Record<string, unknown>> | null {
+  const olds = opts.replace ?? [];
+  const news = opts.with ?? [];
+  if (olds.length || news.length) {
+    if (olds.length !== news.length) {
+      throw new Error("Give one --with for every --replace.");
+    }
+    if (
+      opts.content !== undefined ||
+      opts.file !== undefined ||
+      opts.section !== undefined ||
+      opts.block !== undefined
+    ) {
+      throw new Error(
+        "--replace takes its text from --with: drop --content, --file, --section and --block."
+      );
+    }
+    return olds.map((old, i) => ({ op: "replace_text", old, new: news[i] }));
+  }
+  if (opts.section !== undefined && opts.block !== undefined) {
+    throw new Error("Use --section or --block, not both.");
+  }
+  if (opts.section !== undefined) {
+    if (!opts.sectionTitle) {
+      throw new Error("--section needs --section-title (the section's heading).");
+    }
+    return [
+      {
+        op: "upsert_section",
+        id: opts.section,
+        title: opts.sectionTitle,
+        body: content,
+      },
+    ];
+  }
+  if (opts.block !== undefined) {
+    return [{ op: "replace_block", blockId: opts.block, html: content }];
+  }
+  return null;
+}
+
 export async function docUpdate(
   documentId: string,
   opts: DocUpdateOpts
@@ -278,9 +336,13 @@ export async function docUpdate(
     const cfg = await resolveHubConfig(opts);
     const userId = await resolveUserId(cfg);
 
-    const content = await resolveContent(opts.content, opts.file);
+    // --replace carries its own text: never wait on stdin for it.
+    const passages = Boolean(opts.replace?.length || opts.with?.length);
+    const content = passages
+      ? undefined
+      : await resolveContent(opts.content, opts.file);
 
-    if (content === undefined) {
+    if (!passages && content === undefined) {
       log.error(
         "Provide --content, --file, or pipe stdin to supply new content."
       );
@@ -295,38 +357,21 @@ export async function docUpdate(
         process.exit(1);
       }
     }
-    if (opts.section !== undefined && !opts.sectionTitle) {
-      log.error("--section needs --section-title (the section's heading).");
-      process.exit(1);
-    }
 
-    // --section writes ONE section through the patch door; otherwise the
-    // content replaces the whole body (PATCH, an alias of the same door).
+    // Targeted ops go to the patch door; otherwise the content replaces the
+    // whole body (PATCH, an alias of the same door).
+    const ops = docUpdateOps(opts, content);
+    const base = baseRevision !== undefined ? { baseRevision } : {};
     const res = (
-      opts.section !== undefined
+      ops
         ? await hubPost(
             `/documents/${documentId}/patch`,
-            {
-              userId,
-              ops: [
-                {
-                  op: "upsert_section",
-                  id: opts.section,
-                  title: opts.sectionTitle,
-                  body: content,
-                },
-              ],
-              ...(baseRevision !== undefined ? { baseRevision } : {}),
-            },
+            { userId, ops, ...base },
             cfg
           )
         : await hubPatch(
             `/documents/${documentId}`,
-            {
-              userId,
-              content,
-              ...(baseRevision !== undefined ? { baseRevision } : {}),
-            },
+            { userId, content, ...base },
             cfg
           )
     ) as Record<string, unknown>;
@@ -343,6 +388,13 @@ export async function docUpdate(
       const proposalId = String(res.proposalId ?? "");
       if (proposalId) log.dim(`  proposal: ${proposalId}`);
       if (res.reviewUrl) log.dim(`  review: ${String(res.reviewUrl)}`);
+      if (!ops) {
+        log.dim(
+          "  To update without a review, send only what changed: --replace <old> --with <new>, --section, or --block."
+        );
+      } else if (res.hint) {
+        log.dim(`  ${String(res.hint)}`);
+      }
       return;
     }
 
