@@ -390,7 +390,7 @@ export async function docUpdate(
       if (res.reviewUrl) log.dim(`  review: ${String(res.reviewUrl)}`);
       if (!ops) {
         log.dim(
-          "  To update without a review, send only what changed: --replace <old> --with <new>, --section, or --block."
+          "  Targeted edits may apply at once when your rules allow: send only what changed with --replace <old> --with <new>, --section, or --block."
         );
       } else if (res.hint) {
         log.dim(`  ${String(res.hint)}`);
