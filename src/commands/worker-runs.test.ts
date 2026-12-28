@@ -168,7 +168,7 @@ describe("a code run gets a tree folder of its own", () => {
   });
 
   const codeSession = JSON.stringify({ session: { id: SIDS.aaaaaaaa, goal: "g", channelId: "room-1", work: "code" }, outcomes: { status: "ok", outcomes: [] } });
-  /** The pod's github-pass door, answering `answer()` (status, body); every ask is kept. */
+  /** The pod's code-pass door, answering `answer()` (status, body); every ask is kept. */
   const passDoor = (answer: () => [number, unknown], asked: Array<{ url: string; body: unknown }> = []) =>
     (async (url: string, init: { body: string }) => {
       asked.push({ url, body: JSON.parse(init.body) });
@@ -203,7 +203,7 @@ describe("a code run gets a tree folder of its own", () => {
     // Asked once, for the claim's own process and epoch.
     expect(claims).toHaveLength(1);
     const proc = claims[0].split("|")[1];
-    expect(asked).toEqual([{ url: `http://pod.test/api/hub/focus-sessions/${SIDS.aaaaaaaa}/github-pass`, body: { process: proc, epoch: 7 } }]);
+    expect(asked).toEqual([{ url: `http://pod.test/api/hub/focus-sessions/${SIDS.aaaaaaaa}/code-pass`, body: { process: proc, epoch: 7 } }]);
     // The claim is ended: its process reported ended, no verdict line.
     expect(ended(calls)).toEqual([`synap_get_session|${proc}`]);
     expect(posts).toHaveLength(1);
@@ -306,7 +306,7 @@ describe("a code run gets a tree folder of its own", () => {
     expect(asked).toHaveLength(3);
     expect(worker.state.refused?.[sid]).toMatchObject({ code: "GITHUB_REPOS_NOT_GRANTED", tries: 1 }); // another code: starts over
     t += REWAKE_MS + 1_000;
-    answer = [200, { token: "ghs_x", expiresAt: new Date(t + 3600_000).toISOString() }];
+    answer = [200, { host: "github.com", secret: "ghs_x", expiresAt: new Date(t + 3600_000).toISOString() }];
     await worker.tick();
     await worker.waitForChildren();
     await worker.waitForChildren();
@@ -322,7 +322,7 @@ describe("a code run gets a tree folder of its own", () => {
       {
         now: () => t,
         fetchImpl: passDoor(() =>
-          granted ? [200, { token: "ghs_from_pod", expiresAt: new Date(t + 3600_000).toISOString() }] : [403, { code: "GITHUB_PUSH_NOT_GRANTED", error: "x" }]
+          granted ? [200, { host: "github.com", secret: "ghs_from_pod", expiresAt: new Date(t + 3600_000).toISOString() }] : [403, { code: "GITHUB_PUSH_NOT_GRANTED", error: "x" }]
         ),
       },
       { session: codeSession, posts, claim: { kind: "claimed", epoch: 1 } }
@@ -349,7 +349,7 @@ describe("a code run gets a tree folder of its own", () => {
       {
         now: () => t,
         fetchImpl: passDoor(() =>
-          fails-- > 0 ? [429, { code: "GITHUB_PASS_RATE_LIMITED", error: "x" }] : [200, { token: "ghs_later", expiresAt: new Date(t + 3600_000).toISOString() }]
+          fails-- > 0 ? [429, { code: "GITHUB_PASS_RATE_LIMITED", error: "x" }] : [200, { host: "github.com", secret: "ghs_later", expiresAt: new Date(t + 3600_000).toISOString() }]
         ),
       },
       { session: codeSession, posts, calls, claims, claim: { kind: "claimed", epoch: 1 } }

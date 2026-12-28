@@ -9,7 +9,7 @@ interface Asked {
   init: { method: string; headers: Record<string, string>; body: string };
 }
 
-/** The pod's github-pass door: each ask answers the next of `answers` (status, body); the last one repeats. */
+/** The pod's pass door: each ask answers the next of `answers` (status, body); the last one repeats. */
 const pod = (answers: Array<[number, unknown]>, asked: Asked[] = []) =>
   (async (url: string, init: Asked["init"]) => {
     asked.push({ url, init });
@@ -17,7 +17,7 @@ const pod = (answers: Array<[number, unknown]>, asked: Asked[] = []) =>
     return { ok: status < 400, status, text: async () => JSON.stringify(body) };
   }) as unknown as typeof fetch;
 
-const pass = (token: string, at: number) => [200, { token, expiresAt: new Date(at + 3600_000).toISOString(), repositories: ["o/r"], permissions: {} }] as [number, unknown];
+const pass = (token: string, at: number) => [200, { host: "github.com", username: "x-access-token", secret: token, expiresAt: new Date(at + 3600_000).toISOString(), repos: ["o/r"] }] as [number, unknown];
 
 const source = (fetchImpl: typeof fetch, o: { now?: () => number; epoch?: number; onSuperseded?: () => void } = {}) =>
   podPassSource({ podUrl: "https://pod.test/", apiKey: "synap_hub_k", sessionId: S, process: "box:1:2", epoch: "epoch" in o ? o.epoch : 3, fetchImpl, now: o.now ?? (() => T0), onSuperseded: o.onSuperseded });
@@ -27,7 +27,7 @@ describe("podPassSource: a run's GitHub pass, from the pod", () => {
     const asked: Asked[] = [];
     expect(await source(pod([pass("ghs_a", T0)], asked)).get()).toBe("ghs_a");
     expect(asked).toHaveLength(1);
-    expect(asked[0].url).toBe(`https://pod.test/api/hub/focus-sessions/${S}/github-pass`);
+    expect(asked[0].url).toBe(`https://pod.test/api/hub/focus-sessions/${S}/code-pass`);
     expect(asked[0].init.method).toBe("POST");
     expect(asked[0].init.headers.Authorization).toBe("Bearer synap_hub_k");
     expect(JSON.parse(asked[0].init.body)).toEqual({ process: "box:1:2", epoch: 3 });
@@ -101,6 +101,26 @@ describe("podPassSource: a run's GitHub pass, from the pod", () => {
     expect(e.personLifts).toBeUndefined();
     expect(e.message).not.toContain("ghs_1");
     expect(superseded).toBe(1);
+  });
+
+  it("a pod with no code-pass door (404) is asked at github-pass, in its older words, then only there", async () => {
+    const asked: Asked[] = [];
+    const old = (token: string, at: number) => [200, { token, expiresAt: new Date(at + 3600_000).toISOString(), repositories: ["o/r"], permissions: {} }] as [number, unknown];
+    let t = T0;
+    const src = source(pod([[404, {}], old("ghs_1", T0), old("ghs_2", T0 + 56 * 60_000)], asked), { now: () => t });
+    expect(await src.get()).toBe("ghs_1");
+    t = T0 + 56 * 60_000;
+    expect(await src.get()).toBe("ghs_2");
+    expect(asked.map((a) => a.url.split("/").pop())).toEqual(["code-pass", "github-pass", "github-pass"]);
+    expect(JSON.parse(asked[1].init.body)).toEqual({ process: "box:1:2", epoch: 3 });
+  });
+
+  it("a pass for another code host is never handed to the run, and the error does not carry its secret", async () => {
+    const other = { host: "gitlab.com", username: "oauth2", secret: "glpat_1", expiresAt: new Date(T0 + 3600_000).toISOString(), repos: ["o/r"] };
+    const e = (await source(pod([[200, other]])).get().catch((x: unknown) => x)) as GithubPassError;
+    expect(e).toBeInstanceOf(GithubPassError);
+    expect(e.message).toContain("not for github.com");
+    expect(e.message).not.toContain("glpat_1");
   });
 
   it("a claim with no epoch (an older pod) gets no pass, and the pod is not asked", async () => {

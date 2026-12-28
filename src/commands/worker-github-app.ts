@@ -6,7 +6,8 @@
  * can `gh pr merge --admin` past the ruleset), so a run never gets it.
  *
  * A code run's token comes from the POD (design 2763e190 G2b, plan ee2121e6
- * item C): `POST /api/hub/focus-sessions/:id/github-pass {process, epoch}` on
+ * item C): `POST /api/hub/focus-sessions/:id/code-pass {process, epoch}` (on a
+ * pod older than that name, `github-pass`, the same pass in GitHub's words) on
  * the agent's key, for the live claimed run only (its run-claim's process and
  * epoch). The pod mints, through its Control Plane, an installation token
  * narrowed to the repositories the person allowed agents to push to, valid at
@@ -18,6 +19,7 @@
 
 import path from "node:path";
 import { clientHeader, workerRunnerHeader } from "../lib/conversation-headers.js";
+import { GITHUB_PASS_HOST } from "./worker-github-broker.js";
 
 const REFRESH_BEFORE_MS = 5 * 60_000;
 
@@ -88,7 +90,9 @@ export function podPassSource(o: {
   now?: () => number;
 }): InstallationTokenSource {
   const now = o.now ?? Date.now;
-  const url = `${o.podUrl.replace(/\/+$/, "")}/api/hub/focus-sessions/${encodeURIComponent(o.sessionId)}/github-pass`;
+  const url = (d: string) => `${o.podUrl.replace(/\/+$/, "")}/api/hub/focus-sessions/${encodeURIComponent(o.sessionId)}/${d}`;
+  /** `github-pass` once this pod answered that it has no `code-pass` (404): an older pod. */
+  let door: "code-pass" | "github-pass" = "code-pass";
   let held: { token: string; expiresAt: number } | undefined;
   let asking: Promise<string> | undefined;
 
@@ -98,7 +102,7 @@ export function podPassSource(o: {
     }
     let res: Response;
     try {
-      res = await (o.fetchImpl ?? fetch)(url, {
+      res = await (o.fetchImpl ?? fetch)(url(door), {
         method: "POST",
         headers: {
           Authorization: `Bearer ${o.apiKey}`,
@@ -112,8 +116,12 @@ export function podPassSource(o: {
     } catch (err) {
       throw new GithubPassError(`the pod's GitHub pass door did not answer (${(err as Error).message})`);
     }
+    if (res.status === 404 && door === "code-pass") {
+      door = "github-pass";
+      return ask();
+    }
     const text = await res.text();
-    let body: { token?: unknown; expiresAt?: unknown; code?: unknown; cpCode?: unknown; error?: unknown; message?: unknown } | null = null;
+    let body: { host?: unknown; secret?: unknown; token?: unknown; expiresAt?: unknown; code?: unknown; cpCode?: unknown; error?: unknown; message?: unknown } | null = null;
     try {
       body = JSON.parse(text);
     } catch {
@@ -121,11 +129,16 @@ export function podPassSource(o: {
     }
     if (res.ok) {
       const expiresAt = typeof body?.expiresAt === "string" ? Date.parse(body.expiresAt) : NaN;
-      if (typeof body?.token !== "string" || !body.token || !Number.isFinite(expiresAt)) {
+      // The run's helpers sign in to one host: a pass for another is never handed to them.
+      if (door === "code-pass" && body?.host !== GITHUB_PASS_HOST) {
+        throw new GithubPassError(`the pod's pass is not for ${GITHUB_PASS_HOST}, the only code host this worker pushes to`);
+      }
+      const token = door === "code-pass" ? body?.secret : body?.token;
+      if (typeof token !== "string" || !token || !Number.isFinite(expiresAt)) {
         throw new GithubPassError("the pod's GitHub pass carries no token");
       }
-      held = { token: body.token, expiresAt };
-      return body.token;
+      held = { token, expiresAt };
+      return token;
     }
     const code = typeof body?.code === "string" ? body.code : res.status === 404 ? "GITHUB_PASS_UNSUPPORTED" : undefined;
     const cpCode = typeof body?.cpCode === "string" ? body.cpCode : undefined;
