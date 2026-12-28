@@ -44,6 +44,35 @@ describe("agent context per pod", () => {
     expect(aggregate.match(new RegExp(`^Pod: ${A}$`, "gm"))).toHaveLength(1);
   });
 
+  it("upgrade: the old single file's pod survives the first write of a second pod", () => {
+    fs.mkdirSync(dir(), { recursive: true });
+    fs.writeFileSync(path.join(dir(), "codex.md"), ctx(A));
+    const { aggregate } = writePodContext("codex", B, ctx(B));
+
+    expect(aggregate).toContain(`rules for ${A}`);
+    expect(aggregate).toContain(`rules for ${B}`);
+    expect(fs.readFileSync(path.join(dir(), "codex", `${podContextKey(A)}.md`), "utf8")).toBe(ctx(A));
+    expect(fs.readFileSync(path.join(dir(), "codex.md.legacy"), "utf8")).toBe(ctx(A));
+  });
+
+  it("upgrade is idempotent: a later write neither duplicates nor resurrects the old file", () => {
+    fs.mkdirSync(dir(), { recursive: true });
+    fs.writeFileSync(path.join(dir(), "codex.md"), ctx(A));
+    writePodContext("codex", B, ctx(B));
+    const { aggregate } = writePodContext("codex", B, ctx(B) + "v2\n");
+    expect(aggregate.match(new RegExp(`^Pod: ${A}$`, "gm"))).toHaveLength(1);
+    expect(aggregate).toContain("v2");
+    expect(fs.readFileSync(path.join(dir(), "codex.md.legacy"), "utf8")).toBe(ctx(A));
+  });
+
+  it("upgrade: an old file naming no pod is kept as a backup, not guessed", () => {
+    fs.mkdirSync(dir(), { recursive: true });
+    fs.writeFileSync(path.join(dir(), "codex.md"), "old text without a pod line\n");
+    writePodContext("codex", B, ctx(B));
+    expect(fs.readFileSync(path.join(dir(), "codex.md.legacy"), "utf8")).toBe("old text without a pod line\n");
+    expect(fs.readdirSync(path.join(dir(), "codex"))).toEqual([`${podContextKey(B)}.md`]);
+  });
+
   it("different agent types never share a file", () => {
     writePodContext("codex", A, ctx(A));
     writePodContext("claude-code", B, ctx(B));

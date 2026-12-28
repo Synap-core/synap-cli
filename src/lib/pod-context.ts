@@ -47,6 +47,32 @@ export function renderAggregate(sections: Array<{ podUrl: string; content: strin
 }
 
 /**
+ * Before the per-pod store, `<agentType>.md` held ONE pod's context verbatim.
+ * The first write after the upgrade would overwrite it with an aggregate of the
+ * new pod alone, losing the first pod. So when this agent type has no per-pod
+ * files yet, file the old single file under its own pod (read from its `Pod:`
+ * line) first. A copy stays beside it as `<agentType>.md.legacy` (never
+ * overwritten), so nothing is lost even if the old text names no pod. Once any
+ * per-pod file exists this does nothing, so it is safe to call on every write.
+ */
+export function migrateLegacyContext(agentType: string): void {
+  const root = contextsDir();
+  const podDir = path.join(root, agentType);
+  const legacyPath = path.join(root, `${agentType}.md`);
+  if (!fs.existsSync(legacyPath)) return;
+  const hasPodFiles = fs.existsSync(podDir) && fs.readdirSync(podDir).some((n) => n.endsWith(".md"));
+  if (hasPodFiles) return;
+
+  const text = fs.readFileSync(legacyPath, "utf-8");
+  const backup = `${legacyPath}.legacy`;
+  if (!fs.existsSync(backup)) writeSecretFile(backup, text, { mode: 0o600 });
+  const pod = /^Pod:\s*(\S+)/m.exec(text)?.[1];
+  if (!pod) return;
+  ensureSecretDir(podDir);
+  writeSecretFile(path.join(podDir, `${podContextKey(pod)}.md`), text, { mode: 0o600 });
+}
+
+/**
  * Record `content` as this pod's context for `agentType` and rewrite the
  * aggregate. Returns the aggregate path and text; other pods are untouched.
  */
@@ -57,6 +83,7 @@ export function writePodContext(
 ): { aggregatePath: string; aggregate: string } {
   const root = contextsDir();
   const podDir = path.join(root, agentType);
+  migrateLegacyContext(agentType);
   ensureSecretDir(podDir);
   writeSecretFile(path.join(podDir, `${podContextKey(podUrl)}.md`), content, { mode: 0o600 });
 
