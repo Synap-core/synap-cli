@@ -36,12 +36,13 @@ vi.mock("../src/lib/approval-poll.js", () => ({
   }),
 }));
 
-import { importData, validateEngine, IMPORT_ENGINES } from "../src/commands/import.js";
+import { importData, validateEngine, corpusOutcomeLines, IMPORT_ENGINES } from "../src/commands/import.js";
 
 class ExitSignal extends Error {}
 let root: string;
 let stdout: string[];
 let exitCode: number | undefined;
+let stderr: string[];
 
 function folder(name: string, n: number): string {
   const d = join(root, name);
@@ -68,8 +69,9 @@ beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "synap-engine-"));
   hubPost.mockClear();
   exitCode = undefined;
+  stderr = [];
   vi.spyOn(console, "log").mockImplementation((...a: unknown[]) => void stdout.push(a.map(String).join(" ")));
-  vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation((...a: unknown[]) => void stderr.push(a.map(String).join(" ")));
   vi.spyOn(process, "exit").mockImplementation(((c?: number) => {
     exitCode = c;
     throw new ExitSignal("exit");
@@ -108,6 +110,13 @@ describe("--engine", () => {
     expect("engine" in body).toBe(false);
   });
 
+  it("says on stderr that it is ignored with --no-ai", async () => {
+    await run(folder("a", 3), { engine: "units", ai: false });
+    const said = stderr.filter((l) => l.includes("--engine is ignored here:"));
+    expect(said).toHaveLength(1);
+    expect(said[0]).toContain("--no-ai");
+  });
+
   it("an unknown engine exits 1 before any request", async () => {
     await run(folder("a", 2), { engine: "segment" });
     expect(exitCode).toBe(1);
@@ -118,5 +127,20 @@ describe("--engine", () => {
     expect([...IMPORT_ENGINES]).toEqual(["draw", "units"]);
     expect(validateEngine("draw")).toBe("draw");
     expect(() => validateEngine("Units")).toThrow(/Invalid --engine/);
+  });
+});
+
+describe("printed findings", () => {
+  it("shows the gravest first and clips a long message", () => {
+    const findings = [
+      { severity: "info", message: "x".repeat(2000) },
+      ...Array.from({ length: 8 }, (_, i) => ({ severity: "info", message: `info ${i}` })),
+      { severity: "warn", message: "late warning" },
+      { severity: "blocker", message: "late blocker" },
+    ];
+    const lines = corpusOutcomeLines({ filesProcessed: 3, filesFailed: 0, findings }).slice(1);
+    expect(lines).toHaveLength(8);
+    expect(lines.slice(0, 2)).toEqual(["[BLOCKER] late blocker", "[WARN] late warning"]);
+    expect(lines[2]).toBe(`[INFO] ${"x".repeat(299)}…`);
   });
 });
