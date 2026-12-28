@@ -9,10 +9,10 @@ import { findOnPath, GITHUB_PASS_HOST, startTokenBroker, writeGithubHelpers } fr
 const T0 = Date.parse("2026-10-28T12:00:00Z");
 let t = T0;
 let minted = 0;
-/** The pod's github-pass door: a new token, valid one hour, at each ask. */
+/** The pod's code-pass door: a new token, valid one hour, at each ask. */
 const fakePod = (async () => {
   minted++;
-  return { ok: true, status: 200, text: async () => JSON.stringify({ token: `ghs_${minted}`, expiresAt: new Date(t + 3600_000).toISOString() }) };
+  return { ok: true, status: 200, text: async () => JSON.stringify({ host: "github.com", secret: `ghs_${minted}`, expiresAt: new Date(t + 3600_000).toISOString() }) };
 }) as unknown as typeof fetch;
 const podSource = () =>
   podPassSource({ podUrl: "https://pod.test", apiKey: "k", sessionId: "s1", process: "box:1:1", epoch: 1, fetchImpl: fakePod, now: () => t });
@@ -130,7 +130,7 @@ describe("the GitHub helpers a run uses", () => {
       asks++;
       return superseded
         ? { ok: false, status: 409, text: async () => JSON.stringify({ code: "RUN_SUPERSEDED", by: "other:1:1", epoch: 2, message: "This run was replaced" }) }
-        : { ok: true, status: 200, text: async () => JSON.stringify({ token: "ghs_live", expiresAt: new Date(t + 3600_000).toISOString() }) };
+        : { ok: true, status: 200, text: async () => JSON.stringify({ host: "github.com", secret: "ghs_live", expiresAt: new Date(t + 3600_000).toISOString() }) };
     }) as unknown as typeof fetch;
     t = T0;
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bk-"));
