@@ -153,6 +153,11 @@ export interface ImportOpts {
   resume?: boolean;
   /** `--no-ai` sets false: each file is one note, nothing drawn out of it. */
   ai?: boolean;
+  /**
+   * `--engine draw|units`: how the pod draws records out of the notes (plan
+   * 4ad38d8f). Absent: the pod's default. Sent only when the AI reads them.
+   */
+  engine?: string;
   /** `--job-status <uuid>`: re-poll a background corpus job instead of importing. */
   jobStatus?: string;
 }
@@ -271,6 +276,17 @@ const CORPUS_MAX_WAIT_MS = 2 * 60 * 60_000;
 
 /** The pod's `sourceRootId` shape (analyze + enqueue-corpus). */
 export const SOURCE_ROOT_ID_RE = /^[A-Za-z0-9._:-]{1,200}$/;
+
+/** The pod's import engines (`engine` on analyze + enqueue-corpus). */
+export const IMPORT_ENGINES = ["draw", "units"] as const;
+export type ImportEngine = (typeof IMPORT_ENGINES)[number];
+
+/** Throws a person-readable error when `--engine` names no engine of the pod. */
+export function validateEngine(name: string): ImportEngine {
+  const found = IMPORT_ENGINES.find((e) => e === name);
+  if (!found) throw new Error(`Invalid --engine '${name}'. Use one of: ${IMPORT_ENGINES.join(", ")}.`);
+  return found;
+}
 
 /** Throws a person-readable error when `--source-id` is not a valid id. */
 export function validateSourceId(id: string): string {
@@ -2122,11 +2138,13 @@ async function processCorpusImport(
     );
   }
 
+  const corpusWithAi = batchReadsWithAi({ ai: opts.ai, source, fileCount: itemCount });
   const enqueueBody = {
     userId,
     source,
     items: wireItems(mappedItems),
-    aiStructure: batchReadsWithAi({ ai: opts.ai, source, fileCount: itemCount }),
+    aiStructure: corpusWithAi,
+    ...(corpusWithAi && opts.engine ? { engine: opts.engine } : {}),
     ...(workspaceId ? { workspaceId } : {}),
     ...(sourceRootId ? { sourceRootId } : {}),
   };
@@ -2353,6 +2371,7 @@ async function processBatchImport(
     source,
     items: wireItems(mappedItems),
     aiStructure: withAi,
+    ...(withAi && opts.engine ? { engine: opts.engine } : {}),
     // --dry-run must not file a durable import.graph proposal (inbox spam).
     // Interactive / --yes still create a real proposal for HITL apply.
     ...(opts.dryRun ? { previewOnly: true } : {}),
@@ -2934,6 +2953,14 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
         )
       );
       process.exit(1);
+    }
+    if (opts.engine !== undefined) {
+      try {
+        validateEngine(opts.engine);
+      } catch (e) {
+        console.error(chalk.red((e as Error).message));
+        process.exit(1);
+      }
     }
 
     // No --source: a folder in the Superwhisper layout is imported as one, so the

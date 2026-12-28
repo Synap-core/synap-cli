@@ -823,6 +823,10 @@ program
     "Read each file as one note, nothing drawn out of it (default: the AI structures the notes into records, documents and links)"
   )
   .option(
+    "--engine <draw|units>",
+    "How the AI draws records out of the notes: draw (the pod's default) or units (each note is cut into passages first, then the AI labels each one)"
+  )
+  .option(
     "--remove",
     "Take back what an earlier import stored, listed by this computer's import ledger (only with --source superwhisper). Needs your own key and a typed confirmation; the notes are hidden, not erased. Add --dry-run to count first"
   )
