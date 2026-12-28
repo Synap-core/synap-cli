@@ -288,30 +288,6 @@ export function validateEngine(name: string): ImportEngine {
   return found;
 }
 
-/** Says once, on stderr (so `--json` stays clean), why `--engine` does nothing. */
-function sayEngineIgnored(why: string): void {
-  console.error(chalk.yellow(`--engine is ignored here: ${why}`));
-}
-
-type Finding = { id?: string; severity?: string; message?: string };
-
-const SEVERITY_RANK: Record<string, number> = { blocker: 0, error: 0, warn: 1, info: 2 };
-const FINDINGS_SHOWN = 8;
-const FINDING_MESSAGE_CAP = 300;
-
-/** The findings a person reads: the gravest first, long messages clipped (`--json` keeps all). */
-function shownFindings(findings: Finding[]): Finding[] {
-  const rank = (f: Finding) => SEVERITY_RANK[f.severity ?? "info"] ?? SEVERITY_RANK.info;
-  return [...findings]
-    .sort((a, b) => rank(a) - rank(b))
-    .slice(0, FINDINGS_SHOWN)
-    .map((f) =>
-      f.message && f.message.length > FINDING_MESSAGE_CAP
-        ? { ...f, message: `${f.message.slice(0, FINDING_MESSAGE_CAP - 1)}…` }
-        : f
-    );
-}
-
 /** Throws a person-readable error when `--source-id` is not a valid id. */
 export function validateSourceId(id: string): string {
   if (!SOURCE_ROOT_ID_RE.test(id)) {
@@ -1009,7 +985,7 @@ function renderBatchAnalyze(result: ImportAnalyzeResult, fileCount: number, sour
   if (q && typeof q.score === "number") {
     log.info(`  ${q.summary ?? `quality ${q.score}/100`}`);
     const findings = q.findings ?? [];
-    for (const f of shownFindings(findings)) {
+    for (const f of findings.slice(0, 8)) {
       const tag = (f.severity ?? "info").toUpperCase();
       log.dim(`    [${tag}] ${f.message ?? f.id}`);
     }
@@ -1743,7 +1719,7 @@ export function corpusOutcomeLines(
         `Re-import ${n !== 1 ? "them" : "it"} alone once the cause below is fixed.`
     );
   }
-  for (const f of shownFindings(output?.findings ?? [])) {
+  for (const f of (output?.findings ?? []).slice(0, 8)) {
     if (!f?.message) continue;
     lines.push(`[${(f.severity ?? "info").toUpperCase()}] ${f.message}`);
   }
@@ -2434,14 +2410,6 @@ async function processBatchImport(
   )) as ImportAnalyzeResult;
 
   const ops = analyzeRes.operations ?? [];
-  // The pod names the units model in its quality counts only when that engine
-  // ran. No counts (or nothing drawn) tells nothing, so nothing is said.
-  const counts = analyzeRes.quality?.counts;
-  if (withAi && opts.engine === "units" && ops.length > 0 && counts && !("unitsModel" in counts)) {
-    console.error(
-      chalk.yellow("--engine units: the pod's answer shows no units run; this pod may not support it.")
-    );
-  }
   const reimport = readReimport(analyzeRes.reimport);
   const reimportField = reimport ? { reimport } : {};
   const batchMeta = {
@@ -2883,9 +2851,8 @@ export function importSummaryLines(
     // the AI): said even on a clean run, so "66 brought in · 62 read" has
     // its 4 (dogfood S2, 15 Dec 2026).
     if (!corpusLost) {
-      const warnings = (corpus.findings ?? []).filter((f) => f?.severity === "warn");
-      for (const f of shownFindings(warnings)) {
-        if (f.message) warn(f.message);
+      for (const f of (corpus.findings ?? []).slice(0, 8)) {
+        if (f?.severity === "warn" && f.message) warn(f.message);
       }
     }
     if (corpusLost) {
@@ -2994,7 +2961,6 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
         console.error(chalk.red((e as Error).message));
         process.exit(1);
       }
-      if (opts.ai === false) sayEngineIgnored("with --no-ai nothing is drawn out of the notes.");
     }
 
     // No --source: a folder in the Superwhisper layout is imported as one, so the
@@ -3013,9 +2979,6 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
       opts.source === "superwhisper" ||
       (opts.storeFirst && opts.source === "superwhisper")
     ) {
-      if (opts.engine !== undefined && opts.ai !== false) {
-        sayEngineIgnored("recordings are stored as notes, without the AI drawing records.");
-      }
       const { importSuperwhisperStoreFirst } = await import(
         "../lib/superwhisper-import.js"
       );
@@ -3146,23 +3109,6 @@ export async function importData(inputs: string[], opts: ImportOpts): Promise<vo
     const otherCapture = attachmentMode
       ? captureItems.filter((i) => !(i.kind === "file" && i.file.encoding === "base64"))
       : captureItems;
-
-    if (opts.engine !== undefined && opts.ai !== false) {
-      const why: string[] = [];
-      for (const group of batchGroups) {
-        const source = sourceForBatchItems(group);
-        if (batchReadsWithAi({ ai: opts.ai, source, dryRun: opts.dryRun, fileCount: group.length })) continue;
-        why.push(
-          source === "csv"
-            ? "a CSV is read as a table"
-            : `a preview of more than ${DRY_RUN_AI_MAX_NOTES} notes reads without the AI`
-        );
-      }
-      if (captureItems.length + storeFirstItems.length > 0) {
-        why.push("a lone file, URL, attachment or --keep-raw file is imported on its own, with no engine");
-      }
-      if (why.length > 0) sayEngineIgnored(`${why.join("; ")}.`);
-    }
 
     if (!opts.json) {
       const parts: string[] = [];
