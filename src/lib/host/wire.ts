@@ -111,6 +111,44 @@ export interface LeasedCliUpdateJob {
   parameters: Record<string, unknown>;
 }
 
+/**
+ * `script_once`: a short script an agent filed, that a person approved with a
+ * key the agent never reads. No installation; the pod hands one only to a
+ * runner whose lease names it in `jobKinds` (`script-once.ts` runs it).
+ * Mirrors `@synap-core/types/host-jobs` (host-wire parity test).
+ */
+export const SCRIPT_ONCE_JOB_KIND = "script_once";
+
+/** A leased `script_once`: its spec is what the person was shown. It carries no key. Mirrors `LeasedScriptOnceJob`. */
+export interface LeasedScriptOnceJob {
+  id: string;
+  kind: typeof SCRIPT_ONCE_JOB_KIND;
+  leaseId: string;
+  leaseExpiresAt: string;
+  heartbeatIntervalSeconds: number;
+  attempt: number;
+  queuedAt: string;
+  installation: null;
+  spec: {
+    op: "script_once";
+    interpreter: string;
+    script: string;
+    scriptSha256: string;
+    envName: string;
+    timeoutSeconds: number;
+    purpose: string;
+    whereToFind: string | null;
+    touches: string[];
+    returnOutput: boolean;
+    machineUserId: string;
+    machineName: string | null;
+    seat: string | null;
+  };
+  /** sha256 of what the person approved (`scriptOnceBinding`). */
+  approvedBinding: string;
+  parameters: Record<string, unknown>;
+}
+
 /** What an `agent_add` finish sends in `output`. Mirrors `AgentAddJobOutput`. */
 export interface AgentAddJobOutput {
   detect: { found: boolean; version?: string | null; path?: string | null };
@@ -232,7 +270,7 @@ export interface LeasedHostJob {
 }
 
 /** What a lease answers in `job`: an installation's job, an `agent_add` or a `cli_update` (told apart by `kind`). */
-export type LeasedJob = LeasedHostJob | LeasedAgentAddJob | LeasedCliUpdateJob;
+export type LeasedJob = LeasedHostJob | LeasedAgentAddJob | LeasedCliUpdateJob | LeasedScriptOnceJob;
 
 /** What a heartbeat and a finish name: the job and the lease held on it. */
 export type HeldJob = Pick<LeasedHostJob, "id" | "leaseId">;

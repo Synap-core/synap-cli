@@ -24,6 +24,7 @@ import {
   HOST_JOB_KINDS,
   AGENT_ADD_JOB_KIND,
   CLI_UPDATE_JOB_KIND,
+  SCRIPT_ONCE_JOB_KIND,
   type AgentAddJobOutput,
   type AgentAddJobSpec,
   type HostJobAgentKeyAnswer,
@@ -59,7 +60,7 @@ describe.skipIf(!present)("host-job wire mirror = @synap-core/types/host-jobs", 
   it("job kinds (as a set: the order is the backend's); agent_add (backend#1764) and cli_update (plan d8d386c6) once the backend has them", () => {
     const kinds = list(text, /HOST_JOB_WIRE_KINDS = \[([^\]]+)\]/);
     expect(kinds.length).toBeGreaterThan(0);
-    const ours = [...HOST_JOB_KINDS, ...[AGENT_ADD_JOB_KIND, CLI_UPDATE_JOB_KIND].filter((k) => kinds.includes(k))];
+    const ours = [...HOST_JOB_KINDS, ...[AGENT_ADD_JOB_KIND, CLI_UPDATE_JOB_KIND, SCRIPT_ONCE_JOB_KIND].filter((k) => kinds.includes(k))];
     expect([...kinds].sort()).toEqual(ours.sort());
   });
 
