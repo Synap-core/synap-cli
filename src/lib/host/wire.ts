@@ -139,7 +139,6 @@ export interface LeasedScriptOnceJob {
     purpose: string;
     whereToFind: string | null;
     touches: string[];
-    returnOutput: boolean;
     machineUserId: string;
     machineName: string | null;
     seat: string | null;

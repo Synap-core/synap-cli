@@ -6,15 +6,16 @@
  * (`sh`), so what the script receives is what it receives:
  *   - only a runner with the script context names `script_once` in its lease;
  *   - the `running` heartbeat comes before the key, the key is collected ONCE,
- *     reaches the script on its stdin and as the one variable of the child
- *     (nothing else of this process's environment), and never reaches an
- *     argument, a log line, a step or the finish;
+ *     reaches the script as the ONE variable of the child (not on stdin, not
+ *     as an argument), the child's environment is a short allow-list with a
+ *     FIXED `PATH`, and it runs in an empty private folder that is removed;
+ *   - the interpreter is found at a fixed system path, never on the user's PATH;
  *   - a script that differs from its fingerprint or from what was approved, an
- *     interpreter that is not here, a stop asked: no key is collected;
- *   - by default only the exit code and the duration are sent; output asked
- *     for is masked (the key and its base64, URL, JSON and hex forms);
- *   - a refusal of the key (already collected) runs nothing; a script past
- *     its time limit is killed.
+ *     interpreter that is not here, a stop asked (also right before the
+ *     spawn), a lost lease: nothing runs;
+ *   - only the exit code and the duration are sent, never what was printed;
+ *   - a refusal of the key (already collected, too late) runs nothing; a
+ *     script past its time limit is killed; a child left behind is ended.
  */
 
 import fs from "node:fs";
@@ -28,6 +29,7 @@ import {
   maskKey,
   runScriptOnce,
   runScriptOnceJob,
+  findInterpreter,
   scriptArgv,
   scriptOnceBinding,
   secretForms,
@@ -44,7 +46,7 @@ const JOB_ID = "0f0e0d0c-0b0a-4908-8706-050403020100";
 const sha = (t: string) => createHash("sha256").update(t, "utf8").digest("hex");
 
 function job(over: { spec?: Partial<LeasedScriptOnceJob["spec"]>; approvedBinding?: string; script?: string } = {}): LeasedScriptOnceJob {
-  const script = over.script ?? 'read -r K; test "$K" = "$CF_API_TOKEN" && echo same';
+  const script = over.script ?? 'test -n "$CF_API_TOKEN"';
   const spec: LeasedScriptOnceJob["spec"] = {
     op: "script_once",
     interpreter: "sh",
@@ -55,7 +57,6 @@ function job(over: { spec?: Partial<LeasedScriptOnceJob["spec"]>; approvedBindin
     purpose: "open a tunnel",
     whereToFind: null,
     touches: [],
-    returnOutput: false,
     machineUserId: "machine-devbox",
     machineName: "devbox",
     seat: null,
@@ -82,9 +83,22 @@ interface Pod {
   fetchImpl: (url: string, init: RequestInit) => Promise<Response>;
 }
 
-function fakePod(o: { leased?: LeasedScriptOnceJob | null; secret?: { status: number; body: unknown }; stopRequested?: boolean } = {}): Pod {
+function fakePod(
+  o: {
+    leased?: LeasedScriptOnceJob | null;
+    secret?: { status: number; body: unknown };
+    stopRequested?: boolean;
+    /** The n-th heartbeat (1 = the first) answers `stopRequested`. */
+    stopAtBeat?: number;
+    /** The n-th heartbeat answers that the lease went elsewhere. */
+    lostAtBeat?: number;
+    /** Called when the key is asked for. */
+    onSecret?: () => void;
+  } = {}
+): Pod {
   const pod: Pod = { calls: [], finishes: [], fetchImpl: async () => new Response("{}") };
   let leased = o.leased === undefined ? job() : o.leased;
+  let beats = 0;
   pod.fetchImpl = async (url, init) => {
     const u = new URL(url);
     const body = init.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : null;
@@ -96,9 +110,19 @@ function fakePod(o: { leased?: LeasedScriptOnceJob | null; secret?: { status: nu
       leased = null;
       return json(200, { job: j });
     }
-    if (u.pathname.endsWith("/heartbeat"))
-      return json(200, { leaseExpiresAt: new Date(Date.now() + 120_000).toISOString(), stopRequested: o.stopRequested === true, logsRequested: false });
-    if (u.pathname.endsWith("/script-secret")) return o.secret ? json(o.secret.status, o.secret.body) : json(200, { value: KEY });
+    if (u.pathname.endsWith("/heartbeat")) {
+      beats += 1;
+      if (o.lostAtBeat === beats) return json(409, { code: "LEASE_LOST", error: "lost" });
+      return json(200, {
+        leaseExpiresAt: new Date(Date.now() + 120_000).toISOString(),
+        stopRequested: o.stopRequested === true || o.stopAtBeat === beats,
+        logsRequested: false,
+      });
+    }
+    if (u.pathname.endsWith("/script-secret")) {
+      o.onSecret?.();
+      return o.secret ? json(o.secret.status, o.secret.body) : json(200, { value: KEY });
+    }
     if (u.pathname.endsWith("/finish")) {
       pod.finishes.push(body as unknown as FinishBody);
       return json(200, { id: JOB_ID, status: (body as { status: string }).status, installationStatus: null });
@@ -121,15 +145,17 @@ function computer(programs: string[] = ["sh"]) {
 }
 
 function context(pod: Pod, c: { bin: string }, over: Partial<ScriptOnceContext> = {}) {
-  const spawned: Array<{ argv: string[]; stdin: string; env: Record<string, string> }> = [];
+  const spawned: Array<{ argv: string[]; env: Record<string, string>; cwd: string; cwdWasEmpty: boolean }> = [];
   const ctx: ScriptOnceContext = {
     podUrl: POD,
     computerKey: COMPUTER_KEY,
-    pathEnv: c.bin,
+    interpreterDirs: [c.bin],
+    childPath: "/usr/bin:/bin",
     platform: "linux",
     fetchImpl: pod.fetchImpl,
-    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: "/home/someone", SYNAP_HUB_API_KEY: "synap_live_RUNNER_ENV_SECRET", AWS_SECRET_ACCESS_KEY: "aws-secret-in-parent-env" },
-    run: async (argv, o) => (spawned.push({ argv, stdin: o.stdin, env: o.env }), spawnScript(argv, o)),
+    // The parent's PATH leads with a user folder: it must never reach the child.
+    env: { PATH: "/home/someone/bin:/usr/bin:/bin", HOME: "/home/someone", SYNAP_HUB_API_KEY: "synap_live_RUNNER_ENV_SECRET", AWS_SECRET_ACCESS_KEY: "aws-secret-in-parent-env", TMPDIR: "/not/this" },
+    run: async (argv, o) => (spawned.push({ argv, env: o.env, cwd: o.cwd, cwdWasEmpty: fs.readdirSync(o.cwd).length === 0 }), spawnScript(argv, o)),
     ...over,
   };
   return { ctx, spawned };
@@ -171,38 +197,76 @@ describe("script_once: the lease names it only on a runner that runs scripts", (
   });
 });
 
+const HB = "POST /api/hub/host-jobs/:id/heartbeat";
+const SECRET = "POST /api/hub/host-jobs/:id/script-secret";
+const FINISH = "POST /api/hub/host-jobs/:id/finish";
+
 describe("script_once: the key reaches the script and nothing else", () => {
-  it("heartbeat running, then the key ONCE, the script gets it on stdin and as the one variable, the finish holds only the exit code", async () => {
+  // Exit 0 only if nothing was fed on stdin AND the variable is set: one channel.
+  const ONE_CHANNEL = 'if read -r K; then exit 7; fi; test -n "$CF_API_TOKEN"';
+
+  it("heartbeat running, the key ONCE, a second heartbeat right before the spawn; the script gets it as the one variable only; the finish holds only the exit code", async () => {
     const pod = fakePod();
     const { ctx, spawned } = context(pod, computer());
     const logs: string[] = [];
-    const out = await run(pod, ctx, job(), logs);
-    expect(out?.status).toBe("done");
-    expect(order(pod)).toEqual(["POST /api/hub/host-jobs/:id/heartbeat", "POST /api/hub/host-jobs/:id/script-secret", "POST /api/hub/host-jobs/:id/finish"]);
+    const out = await run(pod, ctx, job({ script: ONE_CHANNEL }), logs);
+    expect(out).toMatchObject({ status: "done", output: { exitCode: 0 } });
+    expect(order(pod)).toEqual([HB, SECRET, HB, FINISH]);
     expect(pod.calls[0]?.body).toMatchObject({ phase: "running" });
     expect(pod.calls[1]?.auth).toBe(`Bearer ${COMPUTER_KEY}`);
     // What ran: the script is the program's own text, never the key.
     expect(spawned).toHaveLength(1);
     expect(spawned[0]!.argv.some((a) => a.includes(KEY))).toBe(false);
-    expect(spawned[0]!.argv.slice(1)).toEqual(["-c", job().spec.script]);
-    expect(spawned[0]!.stdin).toBe(`${KEY}\n`);
+    expect(spawned[0]!.argv.slice(1)).toEqual(["-c", ONE_CHANNEL]);
     expect(spawned[0]!.env.CF_API_TOKEN).toBe(KEY);
     const finish = pod.finishes[0]!;
-    expect(finish).toMatchObject({ status: "done", output: { exitCode: 0 } });
     expect(finish.output).not.toHaveProperty("stdout");
     expect(finish.output).not.toHaveProperty("stderr");
     expect(finish.log).toBeUndefined();
     nothingHoldsTheKey(pod, logs);
   });
 
-  it("the child's environment is a short allow-list plus the one variable: the runner's own secrets never reach it", async () => {
+  it("the child's environment is a short allow-list, a FIXED PATH and its own TMPDIR plus the one variable: the runner's secrets and the user's PATH never reach it", async () => {
     const pod = fakePod();
     const { ctx, spawned } = context(pod, computer());
     await run(pod, ctx);
-    expect(Object.keys(spawned[0]!.env).sort()).toEqual(["CF_API_TOKEN", "HOME", "PATH"]);
-    expect(JSON.stringify(spawned[0]!.env)).not.toContain("RUNNER_ENV_SECRET");
-    expect(JSON.stringify(spawned[0]!.env)).not.toContain("aws-secret");
-    expect(childEnv({ PATH: "/p", FOO: "x" }, "K", "v")).toEqual({ PATH: "/p", K: "v" });
+    const env = spawned[0]!.env;
+    expect(Object.keys(env).sort()).toEqual(["CF_API_TOKEN", "HOME", "PATH", "TMPDIR"]);
+    expect(env.PATH).toBe("/usr/bin:/bin");
+    expect(env.PATH).not.toContain("/home/someone");
+    expect(env.TMPDIR).toBe(spawned[0]!.cwd);
+    expect(JSON.stringify(env)).not.toContain("RUNNER_ENV_SECRET");
+    expect(JSON.stringify(env)).not.toContain("aws-secret");
+    expect(childEnv({ PATH: "/p", FOO: "x", HOME: "/h" }, "K", "v", { childPath: "/usr/bin" })).toEqual({ HOME: "/h", PATH: "/usr/bin", K: "v" });
+  });
+
+  it("the interpreter is at an absolute path of a fixed system folder, never looked up on the user's PATH", async () => {
+    const pod = fakePod();
+    const c = computer();
+    const { ctx, spawned } = context(pod, c);
+    await run(pod, ctx);
+    expect(spawned[0]!.argv[0]).toBe(path.join(c.bin, "sh"));
+    // A `sh` a user folder holds is never used: the folder is not in the list.
+    const user = fs.mkdtempSync(path.join(os.tmpdir(), "synap-user-bin-"));
+    fs.writeFileSync(path.join(user, "sh"), "#!/bin/sh\necho shadowed\n", { mode: 0o755 });
+    expect(findInterpreter("sh", [c.bin, user])).toBe(path.join(c.bin, "sh"));
+    expect(findInterpreter("sh", [path.join(os.tmpdir(), "nowhere")])).toBeNull();
+    const none = fakePod();
+    const { ctx: bare, spawned: s2 } = context(none, { bin: user }, { interpreterDirs: [path.join(os.tmpdir(), "nowhere")] });
+    const out = await run(none, bare);
+    expect(out?.status).toBe("failed");
+    expect(JSON.stringify(out)).toContain("not installed in a system folder");
+    expect(s2).toHaveLength(0);
+    expect(order(none).some((l) => l.endsWith("/script-secret"))).toBe(false);
+  });
+
+  it("the script runs in an empty private folder that is removed afterwards", async () => {
+    const pod = fakePod();
+    const { ctx, spawned } = context(pod, computer());
+    const out = await run(pod, ctx, job({ script: 'test -z "$(ls -A)" && test "$PWD" = "$TMPDIR"' }));
+    expect(out?.status).toBe("done");
+    expect(spawned[0]!.cwdWasEmpty).toBe(true);
+    expect(fs.existsSync(spawned[0]!.cwd)).toBe(false);
   });
 
   it("a script that fails reports failed with its exit code", async () => {
@@ -210,6 +274,15 @@ describe("script_once: the key reaches the script and nothing else", () => {
     const { ctx } = context(pod, computer());
     const out = await run(pod, ctx, job({ script: "exit 3" }));
     expect(out).toMatchObject({ status: "failed", output: { exitCode: 3 } });
+  });
+
+  it("a computer that is not macOS or Linux runs nothing and collects no key", async () => {
+    const pod = fakePod();
+    const { ctx, spawned } = context(pod, computer(), { platform: "win32" });
+    const out = await run(pod, ctx);
+    expect(out?.status).toBe("failed");
+    expect(spawned).toHaveLength(0);
+    expect(order(pod)).toEqual([HB, FINISH]);
   });
 });
 
@@ -219,7 +292,7 @@ describe("script_once: nothing is collected for a script that is not what was ap
     const { ctx, spawned } = context(pod, computer(programs));
     const out = await run(pod, ctx, j);
     expect(out?.status).toBe("failed");
-    expect(order(pod)).toEqual(["POST /api/hub/host-jobs/:id/heartbeat", "POST /api/hub/host-jobs/:id/finish"]);
+    expect(order(pod)).toEqual([HB, FINISH]);
     expect(spawned).toHaveLength(0);
     return out;
   };
@@ -230,8 +303,8 @@ describe("script_once: nothing is collected for a script that is not what was ap
     await refused(j);
   });
 
-  it("a computer, variable, limit, output flag or interpreter that differs from the approval", async () => {
-    for (const patch of [{ machineUserId: "machine-other" }, { envName: "OTHER_NAME" }, { timeoutSeconds: 900 }, { returnOutput: true }, { interpreter: "bash" }]) {
+  it("a computer, variable, limit or interpreter that differs from the approval", async () => {
+    for (const patch of [{ machineUserId: "machine-other" }, { envName: "OTHER_NAME" }, { timeoutSeconds: 900 }, { interpreter: "bash" }]) {
       const j = job();
       Object.assign(j.spec, patch);
       await refused(j, ["sh", "bash"]);
@@ -278,11 +351,44 @@ describe("script_once: nothing is collected for a script that is not what was ap
   });
 });
 
+describe("script_once: stop and lease are checked again right before the spawn", () => {
+  it("a stop asked while the key was on its way: stopped, nothing runs, the key is not used", async () => {
+    const pod = fakePod({ stopAtBeat: 2 });
+    const { ctx, spawned } = context(pod, computer());
+    const logs: string[] = [];
+    const out = await run(pod, ctx, job(), logs);
+    expect(out?.status).toBe("stopped");
+    expect(order(pod)).toEqual([HB, SECRET, HB, FINISH]);
+    expect(spawned).toHaveLength(0);
+    nothingHoldsTheKey(pod, logs);
+  });
+
+  it("the lease gone elsewhere at that second heartbeat: nothing runs and nothing is reported", async () => {
+    const pod = fakePod({ lostAtBeat: 2 });
+    const { ctx, spawned } = context(pod, computer());
+    expect(await run(pod, ctx)).toBeNull();
+    expect(spawned).toHaveLength(0);
+    expect(pod.finishes).toHaveLength(0);
+  });
+
+  it("an abort that lands while the key is fetched (stop, lease lost) runs nothing", async () => {
+    for (const [reason, expected] of [[ABORT_STOPPED, "stopped"], ["lease-lost", null]] as const) {
+      const ac = new AbortController();
+      const pod = fakePod({ onSecret: () => ac.abort(reason) });
+      const { ctx, spawned } = context(pod, computer());
+      const out = await run(pod, ctx, job(), [], ac.signal);
+      expect(out === null ? null : out.status).toBe(expected);
+      expect(spawned).toHaveLength(0);
+    }
+  });
+});
+
 describe("script_once: the pod's refusal of the key runs nothing", () => {
   for (const [status, code] of [
     [409, "ALREADY_COLLECTED"],
     [409, "APPROVAL_CHANGED"],
     [409, "NOT_STARTED"],
+    [409, "EXPIRED"],
     [403, "NOT_A_COMPUTER"],
   ] as const) {
     it(`${status} ${code}: finished failed, the script never started`, async () => {
@@ -307,34 +413,14 @@ describe("script_once: the pod's refusal of the key runs nothing", () => {
 });
 
 describe("script_once: what comes back", () => {
-  const printing = (extra: string) => `read -r K; ${extra}`;
-
-  it("by default the output is not sent at all, even when the script prints the key", async () => {
+  it("only the exit code and the duration: what the script prints is never captured, even when it prints the key", async () => {
     const pod = fakePod();
     const { ctx } = context(pod, computer());
     const logs: string[] = [];
-    const out = await run(pod, ctx, job({ script: printing('echo "token=$CF_API_TOKEN"; echo "$K" >&2') }), logs);
+    const out = await run(pod, ctx, job({ script: 'echo "token=$CF_API_TOKEN"; echo "$CF_API_TOKEN" >&2' }), logs);
     expect(out?.status).toBe("done");
-    expect(out?.output).not.toHaveProperty("stdout");
-    expect(out?.output).not.toHaveProperty("stderr");
+    expect(Object.keys(out!.output as object).sort()).toEqual(["durationMs", "exitCode"]);
     nothingHoldsTheKey(pod, logs);
-  });
-
-  it("output asked for is masked in every form of the key", async () => {
-    const b64 = Buffer.from(KEY).toString("base64");
-    const script = printing(`echo "raw $CF_API_TOKEN"; printf %s "$K" | base64; echo; printf %s "$K" | od -An -tx1 | tr -d ' \\n'; echo; echo "err $K" >&2`);
-    const pod = fakePod();
-    const { ctx } = context(pod, computer());
-    const out = await run(pod, ctx, job({ script, spec: { returnOutput: true } }));
-    expect(out?.status).toBe("done");
-    const { stdout, stderr } = out!.output as { stdout: string; stderr: string };
-    expect(stdout).toContain("[hidden]");
-    for (const f of [KEY, b64, Buffer.from(KEY).toString("hex")]) {
-      expect(stdout).not.toContain(f);
-      expect(stderr).not.toContain(f);
-    }
-    expect(stderr).toContain("[hidden]");
-    nothingHoldsTheKey(pod, []);
   });
 
   it("a script past its time limit is killed and finished as a timeout", async () => {
@@ -346,22 +432,55 @@ describe("script_once: what comes back", () => {
     expect(out?.output).toMatchObject({ timedOut: true });
     expect(Date.now() - t0).toBeLessThan(15_000);
   }, 30_000);
+
+  it("a child left behind cannot hang the runner: the run settles on exit, then the process group is ended", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "synap-orphan-"));
+    const pidFile = path.join(dir, "pid");
+    const t0 = Date.now();
+    const result = await spawnScript(["/bin/sh", "-c", `sleep 30 & echo $! > ${pidFile}`], { env: { PATH: "/usr/bin:/bin" }, cwd: dir, timeoutMs: 60_000, graceMs: 100 });
+    expect(result.exitCode).toBe(0);
+    expect(Date.now() - t0).toBeLessThan(10_000);
+    const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
+    expect(pid).toBeGreaterThan(1);
+    // Ended with its group (poll a moment: the signal is delivered, the reaping is the OS's;
+    // a zombie nobody reaped is dead too).
+    const isAlive = (): boolean => {
+      try {
+        process.kill(pid, 0);
+      } catch {
+        return false;
+      }
+      try {
+        return !/^\d+ \(.*\) Z/.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8"));
+      } catch {
+        return true;
+      }
+    };
+    let alive = true;
+    for (let i = 0; i < 40 && alive; i++) {
+      alive = isAlive();
+      if (alive) await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(alive).toBe(false);
+  }, 30_000);
 });
 
 describe("script_once: the helpers", () => {
   it("the binding is the backend's: the same list, the same hash", () => {
     const spec = job().spec;
-    const expected = sha(JSON.stringify(["script_once/v1", spec.scriptSha256, spec.interpreter, spec.machineUserId, spec.envName, spec.timeoutSeconds, spec.returnOutput]));
+    const expected = sha(JSON.stringify(["script_once/v2", spec.scriptSha256, spec.interpreter, spec.machineUserId, spec.envName, spec.timeoutSeconds]));
     expect(scriptOnceBinding(spec)).toBe(expected);
   });
 
-  it("the script is the program's own -c/-e text, so stdin stays free for the key", () => {
+  it("the script is the program's own -c/-e text, started without the user's startup files (zsh -f, python3 -I, bash --noprofile --norc)", () => {
     expect(scriptArgv("/bin/sh", "sh", "echo 1")).toEqual(["/bin/sh", "-c", "echo 1"]);
     expect(scriptArgv("/usr/bin/node", "node", "1")).toEqual(["/usr/bin/node", "-e", "1"]);
-    expect(scriptArgv("/usr/bin/python3", "python3", "1")).toEqual(["/usr/bin/python3", "-c", "1"]);
+    expect(scriptArgv("/usr/bin/python3", "python3", "1")).toEqual(["/usr/bin/python3", "-I", "-c", "1"]);
+    expect(scriptArgv("/bin/zsh", "zsh", "1")).toEqual(["/bin/zsh", "-f", "-c", "1"]);
+    expect(scriptArgv("/bin/bash", "bash", "1")).toEqual(["/bin/bash", "--noprofile", "--norc", "-c", "1"]);
   });
 
-  it("masking hides the key in every form, also inside a longer base64 text", () => {
+  it("log masking hides the key in every form, also inside a longer base64 text", () => {
     for (const key of [KEY, "abcdefgh", "p@ss w/rd&x=1?é"]) {
       for (let lead = 0; lead < 4; lead++) {
         const longer = Buffer.from(`${"L".repeat(lead)}${key}TT`).toString("base64");

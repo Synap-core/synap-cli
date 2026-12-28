@@ -3,29 +3,40 @@
  * and gave a key for in the room. This computer's runner runs it ONCE:
  *
  *   lease (jobKinds ["script_once"]) ─▶ heartbeat running ─▶ check the script
- *   against the fingerprint and the approval ─▶ look for its interpreter ─▶
- *   collect the key ONCE ─▶ run the script with the key on its stdin and as
- *   the one variable of the child process ─▶ finish with the exit code
+ *   against the fingerprint and the approval ─▶ find its interpreter at a
+ *   FIXED system path ─▶ collect the key ONCE ─▶ re-check stop and lease right
+ *   before the spawn ─▶ run the script with the key as the ONE variable of the
+ *   child ─▶ finish with the exit code and the duration
  *
  * Checks come BEFORE the key is collected: a script that does not match what
  * was approved, or an interpreter that is not here, never gets the key.
  *
- * The key is never an argument (the script is `-c`/`-e` text, the key is not),
- * never written to disk, never in the runner's environment (the child gets a
- * short allow-list of variables plus the one named), never in a log line, a
- * step, an error or the finish. What the script prints is dropped unless the
- * job asked for it; then it is masked (the key and its base64, URL, JSON and
- * hex forms) and capped.
+ * The key travels in ONE channel: the child's environment variable. Never an
+ * argument (the script is `-c`/`-e` text), never stdin, never written to disk,
+ * never in the runner's environment, never in a log line, a step, an error or
+ * the finish. The child gets a short allow-list of variables, a FIXED `PATH`
+ * of system folders (no user folder first or at all), an empty private working
+ * folder that is removed afterwards, and `zsh -f` / `python3 -I` / `bash
+ * --noprofile --norc`. What the script prints is not captured and never sent:
+ * only the exit code and the duration go back (v1 has no output).
  *
- * HONEST LIMIT: an agent working with the same account on this computer can
- * read back what the script wrote (files, shell history). Only a separate
- * account on this computer closes that.
+ * The child's process group is ended some moments after it exits, so a child
+ * that outlives the script cannot hang the runner or keep the key in its
+ * environment. A script that must leave a daemon behind has to leave its
+ * process group (`setsid`); it is not a sandbox.
+ *
+ * HONEST LIMIT: the pod never shows the agent the key, but an agent working
+ * with the same account on this computer is not walled off from it: the CLI
+ * profile holds this computer's own key (it can lease this job and collect the
+ * key itself), and it can read the script's environment while it runs and
+ * what the script wrote. Only a separate account on this computer closes that.
  */
 
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { onPath } from "../agent-detect.js";
 import type { RunnerDeps } from "./lease.js";
 import {
   ABORT_LOST,
@@ -41,21 +52,30 @@ import {
 } from "./wire.js";
 
 export const SCRIPT_ONCE_INTERPRETERS = ["sh", "bash", "zsh", "node", "python3"] as const;
-/** Output a job asked for is cut to this many UTF-8 bytes. Mirrors `SCRIPT_ONCE_OUTPUT_CAP`. */
-export const SCRIPT_ONCE_OUTPUT_CAP = 16 * 1024;
 export const SCRIPT_ONCE_MASK = "[hidden]";
+/**
+ * Where an interpreter is looked for, in this order, and only here: system
+ * folders an administrator owns. Never a folder of the user's own (`~/bin`,
+ * `~/.local/bin`, a version manager's shims), so a script's author cannot put
+ * a program of that name first.
+ */
+export const INTERPRETER_DIRS = ["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"];
+/** The child's whole `PATH`: the same system folders, nothing of the user's. */
+export const CHILD_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin";
+/** After the child exits, how long before its process group is ended. */
+export const EXIT_GRACE_MS = 500;
 /** Variables no script may take: they steer the program that runs it. Mirrors `SCRIPT_ONCE_ENV_DENIED`. */
 const ENV_DENIED = ["PATH", "HOME", "SHELL", "IFS", "ENV", "BASH_ENV", "NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH"];
 const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,63}$/;
-/** What the child inherits of this process's environment, beside the one variable named. */
-const CHILD_ENV_ALLOW = ["PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TZ"];
+/** What the child inherits of this process's environment, beside the one variable named. `PATH` and `TMPDIR` are set, not inherited. */
+const CHILD_ENV_ALLOW = ["HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TZ"];
 
 const sha256Hex = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
 
 /** What the person's approval covers, hashed. Mirrors `scriptOnceBindingInput`. */
 export function scriptOnceBinding(spec: LeasedScriptOnceJob["spec"]): string {
   return sha256Hex(
-    JSON.stringify(["script_once/v1", spec.scriptSha256, spec.interpreter, spec.machineUserId, spec.envName, spec.timeoutSeconds, spec.returnOutput])
+    JSON.stringify(["script_once/v2", spec.scriptSha256, spec.interpreter, spec.machineUserId, spec.envName, spec.timeoutSeconds])
   );
 }
 
@@ -112,40 +132,34 @@ export function maskKey(text: string, value: string): string {
   return out;
 }
 
-/** What one run of the child gave back. */
+/** What one run of the child gave back: no output, only how it ended. */
 export interface ScriptRun {
   exitCode: number | null;
   signal: string | null;
   timedOut: boolean;
-  stdout: string;
-  stderr: string;
 }
 
-/** Spawn the program with `stdin` as its input; `env` is its WHOLE environment. */
+/** Spawn the program; `env` is its WHOLE environment, `cwd` its working folder. */
 export type SpawnScript = (
   argv: string[],
-  o: { stdin: string; env: Record<string, string>; timeoutMs: number; signal?: AbortSignal; capture: boolean }
+  o: { env: Record<string, string>; cwd: string; timeoutMs: number; signal?: AbortSignal; graceMs?: number }
 ) => Promise<ScriptRun>;
-
-const CAPTURE_CAP = 4 * SCRIPT_ONCE_OUTPUT_CAP;
 
 export const spawnScript: SpawnScript = (argv, o) =>
   new Promise((resolve) => {
     const [program, ...args] = argv;
     const child = spawn(program!, args, {
       env: o.env,
-      stdio: ["pipe", "pipe", "pipe"],
-      // Its own process group, so a timeout takes the script's children with it.
+      cwd: o.cwd,
+      // Nothing is fed to it and nothing is read from it: the key is in its environment only.
+      stdio: ["ignore", "ignore", "ignore"],
+      // Its own process group, so a timeout, a stop and the end of the run take its children with it.
       detached: process.platform !== "win32",
       windowsHide: true,
     });
-    let stdout = "";
-    let stderr = "";
     let timedOut = false;
-    const take = (cur: string, chunk: Buffer) => (!o.capture || cur.length >= CAPTURE_CAP ? cur : cur + chunk.toString("utf8"));
-    child.stdout.on("data", (c: Buffer) => void (stdout = take(stdout, c)));
-    child.stderr.on("data", (c: Buffer) => void (stderr = take(stderr, c)));
-    const kill = (sig: NodeJS.Signals) => {
+    let settled = false;
+    const killGroup = (sig: NodeJS.Signals) => {
       try {
         if (process.platform !== "win32" && child.pid) process.kill(-child.pid, sig);
         else child.kill(sig);
@@ -155,27 +169,31 @@ export const spawnScript: SpawnScript = (argv, o) =>
     };
     const timer = setTimeout(() => {
       timedOut = true;
-      kill("SIGTERM");
-      setTimeout(() => kill("SIGKILL"), 5_000).unref();
+      killGroup("SIGTERM");
+      setTimeout(() => killGroup("SIGKILL"), 5_000).unref();
     }, o.timeoutMs);
     const onAbort = () => {
-      kill("SIGTERM");
-      setTimeout(() => kill("SIGKILL"), 5_000).unref();
+      killGroup("SIGTERM");
+      setTimeout(() => killGroup("SIGKILL"), 5_000).unref();
     };
     o.signal?.addEventListener("abort", onAbort);
-    // A script that never reads its input closes the pipe: not an error here.
-    child.stdin.on("error", () => {});
-    child.stdin.end(o.stdin);
     const done = (exitCode: number | null, signal: string | null) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       o.signal?.removeEventListener("abort", onAbort);
-      resolve({ exitCode, signal, timedOut, stdout, stderr });
+      resolve({ exitCode, signal, timedOut });
     };
-    child.on("error", (err) => {
-      stderr += `could not start: ${err.message}`;
-      done(null, null);
+    child.on("error", () => done(null, null));
+    // Settled on `exit`, never on the streams (there are none). A short grace,
+    // then the child's process group only is ended, so nothing it left behind
+    // outlives the run holding the key in its environment.
+    child.on("exit", (code, signal) => {
+      setTimeout(() => {
+        killGroup("SIGKILL");
+        done(code, signal);
+      }, o.graceMs ?? EXIT_GRACE_MS);
     });
-    child.on("close", (code, signal) => done(code, signal));
   });
 
 /** What a `script_once` needs on this computer (`liveScriptOnceContext`; fakes in tests). */
@@ -183,7 +201,10 @@ export interface ScriptOnceContext {
   podUrl: string;
   /** This computer's own key: collects the script's key. */
   computerKey: string;
-  pathEnv: string;
+  /** Where interpreters are looked for (fixed system folders). */
+  interpreterDirs: string[];
+  /** The child's whole `PATH`. */
+  childPath: string;
   platform: NodeJS.Platform;
   fetchImpl: FetchLike;
   /** This process's environment: the child inherits a short allow-list of it. */
@@ -227,15 +248,51 @@ export async function collectScriptKey(c: Pick<ScriptOnceContext, "podUrl" | "co
   return a.value;
 }
 
-/** The argv that runs `script` under `interpreter`: the script is the program's own `-c`/`-e` text, so stdin stays free for the key. */
-export function scriptArgv(interpreterPath: string, interpreter: string, script: string): string[] {
-  return [interpreterPath, interpreter === "node" ? "-e" : "-c", script];
+/**
+ * The interpreter, at a fixed absolute path: the first of `dirs` (system
+ * folders) that holds an executable file of that name. Never searched on the
+ * user's own `PATH`.
+ */
+export function findInterpreter(name: string, dirs: readonly string[]): string | null {
+  for (const dir of dirs) {
+    const file = path.join(dir, name);
+    try {
+      if (!fs.statSync(file).isFile()) continue;
+      fs.accessSync(file, fs.constants.X_OK);
+      return file;
+    } catch {
+      // not here
+    }
+  }
+  return null;
 }
 
-/** The child's whole environment: an allow-list of this process's, then the one variable. */
-export function childEnv(base: NodeJS.ProcessEnv, name: string, value: string): Record<string, string> {
+/**
+ * The argv that runs `script` under `interpreter` at its absolute path: the
+ * script is the program's own `-c`/`-e` text, started with the flags that keep
+ * the program from reading the user's own startup files.
+ */
+export function scriptArgv(interpreterPath: string, interpreter: string, script: string): string[] {
+  switch (interpreter) {
+    case "node":
+      return [interpreterPath, "-e", script];
+    case "python3":
+      return [interpreterPath, "-I", "-c", script];
+    case "zsh":
+      return [interpreterPath, "-f", "-c", script];
+    case "bash":
+      return [interpreterPath, "--noprofile", "--norc", "-c", script];
+    default:
+      return [interpreterPath, "-c", script];
+  }
+}
+
+/** The child's whole environment: an allow-list of this process's, a fixed `PATH`, its own `TMPDIR`, then the one variable. */
+export function childEnv(base: NodeJS.ProcessEnv, name: string, value: string, o: { childPath: string; tmpdir?: string } = { childPath: CHILD_PATH }): Record<string, string> {
   const env: Record<string, string> = {};
   for (const k of CHILD_ENV_ALLOW) if (typeof base[k] === "string") env[k] = base[k]!;
+  env.PATH = o.childPath;
+  if (o.tmpdir) env.TMPDIR = o.tmpdir;
   env[name] = value;
   return env;
 }
@@ -284,18 +341,23 @@ export async function runScriptOnce(
     if (scriptOnceBinding(spec) !== job.approvedBinding) return await finish("failed", "the script does not match what was approved: it was not run");
     if (!ENV_NAME.test(spec.envName) || ENV_DENIED.includes(spec.envName)) return await finish("failed", "that variable name is not allowed: it was not run");
     if (!(SCRIPT_ONCE_INTERPRETERS as readonly string[]).includes(spec.interpreter)) return await finish("failed", `${spec.interpreter} is not an interpreter this runner runs`);
-    const interpreterPath = onPath(spec.interpreter, d.pathEnv, d.platform);
-    if (!interpreterPath) return await finish("failed", `${spec.interpreter} is not installed on this computer: nothing was run and no key was collected`);
-    steps.push({ name: "check the script", ok: true, detail: `sha256 ${spec.scriptSha256.slice(0, 12)}…, ${spec.interpreter} at ${path.basename(interpreterPath)}` });
+    if (d.platform === "win32") return await finish("failed", "scripts run on macOS and Linux computers only: nothing was run and no key was collected");
+    const interpreterPath = findInterpreter(spec.interpreter, d.interpreterDirs);
+    if (!interpreterPath) return await finish("failed", `${spec.interpreter} is not installed in a system folder of this computer: nothing was run and no key was collected`);
+    steps.push({ name: "check the script", ok: true, detail: `sha256 ${spec.scriptSha256.slice(0, 12)}…, ${spec.interpreter} at ${interpreterPath}` });
 
-    if (d.signal?.aborted) {
+    /** What an abort or a stop means now: null when there is none, else the outcome to report. */
+    const stopped = async (): Promise<{ done: FinishBody | null } | null> => {
+      if (!d.signal?.aborted) return null;
       if (d.signal.reason === ABORT_LOST) {
         say("the lease was lost; not reported");
-        return null;
+        return { done: null };
       }
-      if (d.signal.reason === ABORT_RUNNER_STOPPED) return await finish("infra", "the host runner was stopped mid-job");
-      return await finish("stopped", "a person asked to stop this job");
-    }
+      if (d.signal.reason === ABORT_RUNNER_STOPPED) return { done: await finish("infra", "the host runner was stopped mid-job") };
+      return { done: await finish("stopped", "a person asked to stop this job") };
+    };
+    const early = await stopped();
+    if (early) return early.done;
 
     try {
       key = await collectScriptKey(d, job);
@@ -305,25 +367,33 @@ export async function runScriptOnce(
     }
     steps.push({ name: "collect the key", ok: true });
 
-    const run = await d.run(scriptArgv(interpreterPath, spec.interpreter, spec.script), {
-      stdin: `${key}\n`,
-      env: childEnv(d.env, spec.envName, key),
-      timeoutMs: spec.timeoutSeconds * 1000,
-      ...(d.signal ? { signal: d.signal } : {}),
-      capture: spec.returnOutput,
-    });
+    // Stop and lease, checked once more right before the spawn: a stop asked
+    // while the key was on its way, or a lease that went elsewhere, runs nothing.
+    // (A lost lease throws `HostLeaseLostError`: not reported.)
+    const again = await d.hub.heartbeat(job, "running");
+    if (again.stopRequested) return await finish("stopped", "a person asked to stop this job");
+    const late = await stopped();
+    if (late) return late.done;
+
+    // An empty folder of its own as the working folder and as TMPDIR, removed afterwards.
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), "synap-script-"));
+    let run: ScriptRun;
+    try {
+      run = await d.run(scriptArgv(interpreterPath, spec.interpreter, spec.script), {
+        env: childEnv(d.env, spec.envName, key, { childPath: d.childPath, tmpdir: work }),
+        cwd: work,
+        timeoutMs: spec.timeoutSeconds * 1000,
+        ...(d.signal ? { signal: d.signal } : {}),
+      });
+    } finally {
+      fs.rmSync(work, { recursive: true, force: true });
+    }
     const durationMs = Date.now() - startedAt;
-    const cap = (s: string) => {
-      const masked = maskKey(s, key!);
-      const buf = Buffer.from(masked, "utf8");
-      return buf.length > SCRIPT_ONCE_OUTPUT_CAP ? buf.subarray(0, SCRIPT_ONCE_OUTPUT_CAP).toString("utf8") : masked;
-    };
     const output: Record<string, unknown> = {
       exitCode: run.exitCode,
       durationMs,
       ...(run.signal ? { signal: run.signal } : {}),
       ...(run.timedOut ? { timedOut: true } : {}),
-      ...(spec.returnOutput ? { stdout: cap(run.stdout), stderr: cap(run.stderr) } : {}),
     };
     const ok = run.exitCode === 0 && !run.timedOut;
     steps.push({ name: "run the script", ok, detail: run.timedOut ? "timed out" : `exit code ${run.exitCode ?? "none"}` });
@@ -336,7 +406,7 @@ export async function runScriptOnce(
     }
     throw err;
   } finally {
-    // The reference goes; the child's stdin was the only place it was written.
+    // The reference goes; the child's environment was the only place it was written.
     key = null;
   }
 }
@@ -359,5 +429,5 @@ export async function runScriptOnceJob(job: LeasedScriptOnceJob, deps: Pick<Runn
 
 /** The real context on this computer (the waker's runner). */
 export function liveScriptOnceContext(podUrl: string, computerKey: string): ScriptOnceContext {
-  return { podUrl, computerKey, pathEnv: process.env.PATH ?? "", platform: process.platform, fetchImpl: fetch, env: process.env, run: spawnScript };
+  return { podUrl, computerKey, interpreterDirs: INTERPRETER_DIRS, childPath: CHILD_PATH, platform: process.platform, fetchImpl: fetch, env: process.env, run: spawnScript };
 }
