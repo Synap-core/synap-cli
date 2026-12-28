@@ -2861,9 +2861,12 @@ Examples:
 
 doc
   .command("update <documentId>")
-  .description("Update a document's content: the whole body, or one section (--section). Governed: an agent's edit is proposed.")
-  .option("--content <text>", "New markdown content (inline)")
-  .option("--file <path>", "Read new content from a file")
+  .description("Update a document: one passage (--replace), one section (--section), one block of an HTML page (--block), or the whole body. Passage, section and block edits apply at once when your rules allow; an agent rewriting more than half of the text is reviewed.")
+  .option("--content <text>", "New content (inline): the whole body, or the section or block")
+  .option("--file <path>", "Read the new content from a file. Without --section or --block it rewrites the whole document")
+  .option("--replace <old>", "Replace this exact passage (must occur once); repeat with --with for more", (v: string, all: string[] = []) => [...all, v])
+  .option("--with <new>", "The text that replaces the --replace passage", (v: string, all: string[] = []) => [...all, v])
+  .option("--block <id>", "Write ONE block of an HTML page by its data-block-id (content = the element's outer HTML)")
   .option("--section <id>", "Write ONE section by id (content = the section body) instead of the whole document")
   .option("--section-title <title>", "The section heading (required with --section)")
   .option("--base-revision <n>", "The revision you read; refused if the document changed since")
@@ -2873,10 +2876,11 @@ doc
   .option("--api-key <key>", "API key override")
   .addHelpText("after", `
 Examples:
-  synap doc update <id> --content "# Updated"
-  synap doc update <id> --file ./notes.md
-  cat notes.md | synap doc update <id>
+  synap doc update <id> --replace "ships Friday" --with "ships Monday"
   synap doc update <id> --section risks --section-title "Risks" --file ./risks.md
+  synap doc update <id> --block summary --file ./summary.html
+  synap doc update <id> --file ./notes.md        # whole rewrite
+  cat notes.md | synap doc update <id>           # whole rewrite
   `)
   .action(async (documentId: string, opts) => {
     const { docUpdate } = await import("./commands/doc.js");

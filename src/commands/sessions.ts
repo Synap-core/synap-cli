@@ -57,7 +57,7 @@ function clipAtWordBoundary(line: string, max: number): string {
   // single very long first word is cut mid-word rather than reduced to
   // nothing.
   if (lastSpace >= Math.floor(max / 2)) cut = cut.slice(0, lastSpace);
-  return `${cut.replace(/[\s,;:.\-–—]+$/, "")}…`;
+  return `${cut.replace(/(?<![\s,;:.\-–—])[\s,;:.\-–—]+$/, "")}…`;
 }
 
 export function resolveSessionTitle(
