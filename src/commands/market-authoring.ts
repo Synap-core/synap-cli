@@ -286,6 +286,31 @@ export function parsePriceUsdFlag(raw: string): {
   return { pricingModel: "one_time", priceUsd: cents };
 }
 
+/**
+ * `--public` is a request, not a switch: the CP lists a package publicly only
+ * for the official vendor or after Synap reviewed it. Said BEFORE the send so
+ * the author is not surprised by the outcome. (The CLI cannot tell whether
+ * this package was already reviewed, so it says what happens otherwise.)
+ */
+function announcePublicNeedsReview(opts: { public?: boolean; json?: boolean }): void {
+  if (opts.public !== true || opts.json) return;
+  log.info(
+    "--public: Synap lists a package publicly only after reviewing it. Unless this package was already reviewed, it will be published PRIVATE and a review requested.",
+  );
+}
+
+/** What a recorded listing request means, in plain words (same facts as the CP's message). */
+function reportListingRequested(slug: string): void {
+  log.info(
+    `Not listed publicly: ${chalk.bold(slug)} is ${chalk.dim("private")} and a review by the Synap team is requested. They decide; you are not notified yet.`,
+  );
+  log.hint(`Meanwhile install it by its slug: synap market install ${slug} (you and your pod).`);
+  log.hint(
+    "Anyone who knows the slug can read it during review, though it appears in no list.",
+  );
+  log.hint(`Withdraw the request: synap market unpublish ${slug}`);
+}
+
 /** Surface a publish outcome (created/updated/no-op) uniformly. */
 function reportPublish(
   r: Awaited<ReturnType<typeof publishPackage>>,
@@ -306,6 +331,15 @@ function reportPublish(
       log.info(`${chalk.bold(r.slug)} ${chalk.dim(r.version)} is waiting for your confirmation — nothing is published yet.`);
       if (r.confirmUrl) log.hint(`Confirm it on synap.live: ${r.confirmUrl}`);
       break;
+  }
+  if (r.listing === "requested") {
+    if (r.outcome === "staged") {
+      log.hint(
+        "You asked for --public: once you confirm, it is published PRIVATE and a Synap review of the listing is requested.",
+      );
+    } else {
+      reportListingRequested(r.slug);
+    }
   }
   // Attribution is WRITE-TIME ONLY at the CP: `if (body.vendorId) {…}` with no
   // else, and no back-fill. Silence here is how every CLI-published package
@@ -406,6 +440,7 @@ async function marketPublishStandalone(
     definition = resolvedDefinition;
   }
 
+  announcePublicNeedsReview(opts);
   try {
     const r = await publishPackage(
       { ...definition, description: pkg.description },
@@ -482,6 +517,7 @@ export async function marketPublish(
   // Default PRIVATE; `--public` flips it. `--private` is accepted as the explicit
   // default so a script can state intent.
   const isPublic = opts.public === true;
+  let announcedPublicReview = false;
 
   let pricing:
     | { pricingModel: "one_time"; priceUsd: number }
@@ -539,6 +575,8 @@ export async function marketPublish(
         `Publishing ${suiteConstituents.length} constituent workspace package(s) before the suite…`,
       );
     }
+    announcePublicNeedsReview(opts);
+    announcedPublicReview = true;
     for (const constituent of suiteConstituents) {
       const cSlug = constituent._meta?.slug;
       if (!cSlug) {
@@ -622,6 +660,7 @@ export async function marketPublish(
 
   // 3. Publish.
   const slug = def._meta?.slug;
+  if (!announcedPublicReview) announcePublicNeedsReview(opts);
   try {
     const r = await publishPackage(def, {
       isPublic,

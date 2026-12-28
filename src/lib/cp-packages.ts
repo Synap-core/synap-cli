@@ -488,6 +488,12 @@ export interface PublishResult {
   requestId?: string;
   /** `staged` only: when the version stops waiting. */
   expiresAt?: string;
+  /**
+   * `"requested"`: `--public` was asked by a publisher Synap has not reviewed.
+   * The CP stored the package PRIVATE (`isPublic` is false) and recorded a
+   * review request; it is not listed until Synap approves.
+   */
+  listing?: "requested";
   slug: string;
   displayName: string;
   /** The `h-<hash>` version the CP derived from the definition. */
@@ -792,13 +798,16 @@ export async function publishPackage(
       confirm_url?: string;
       expires_at?: string;
       version?: string;
+      listing?: string;
     };
+    const stagedListing = staged.listing === "requested";
     return {
       outcome: "staged",
       slug,
       displayName,
       version: staged.version ?? "",
-      isPublic: opts.isPublic,
+      isPublic: stagedListing ? false : opts.isPublic,
+      ...(stagedListing ? { listing: "requested" as const } : {}),
       vendorAttached: !!vendorId,
       officialVendorWithheld,
       ...(staged.confirm_url ? { confirmUrl: staged.confirm_url } : {}),
@@ -809,7 +818,9 @@ export async function publishPackage(
 
   const data = (await res.json()) as {
     package?: { version?: string; isPublic?: boolean };
+    listing?: string;
   };
+  const listingRequested = data.listing === "requested";
   const version = data.package?.version ?? "";
   const outcome: PublishResult["outcome"] =
     res.status === 201
@@ -823,7 +834,9 @@ export async function publishPackage(
     slug,
     displayName,
     version,
-    isPublic: data.package?.isPublic ?? opts.isPublic,
+    // A review request is never public, whatever the body asked.
+    isPublic: listingRequested ? false : (data.package?.isPublic ?? opts.isPublic),
+    ...(listingRequested ? { listing: "requested" as const } : {}),
     vendorAttached: !!vendorId,
     officialVendorWithheld,
   };
