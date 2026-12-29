@@ -70,6 +70,60 @@ describe("publishPackage", () => {
     expect(r.isPublic).toBe(false);
   });
 
+  it("a --public ask the CP answers as a listing request is reported PRIVATE with listing 'requested' (never public)", async () => {
+    const fetchImpl = cpDouble([], () =>
+      json(
+        {
+          package: { version: "h-req", isPublic: false },
+          listing: "requested",
+          isPublic: false,
+          message: "Published PRIVATE: ...",
+        },
+        201,
+      ),
+    );
+    const r: PublishResult = await publishPackage(DEF, { isPublic: true }, deps(fetchImpl));
+    expect(r.outcome).toBe("created");
+    expect(r.listing).toBe("requested");
+    expect(r.isPublic).toBe(false);
+  });
+
+  it("a request is private even if an older body forgot package.isPublic", async () => {
+    const fetchImpl = cpDouble([], () =>
+      json({ package: { version: "h-req" }, listing: "requested" }, 200),
+    );
+    const r = await publishPackage(DEF, { isPublic: true }, deps(fetchImpl));
+    expect(r.isPublic).toBe(false);
+    expect(r.listing).toBe("requested");
+  });
+
+  it("a staged capability keeps the listing request through the 202", async () => {
+    const fetchImpl = cpDouble([], () =>
+      json(
+        {
+          status: "awaiting_confirmation",
+          request_id: "6f1c1d2e-0000-4000-8000-000000000002",
+          confirm_url: "https://synap.live/account/creator/confirm/6f1c1d2e-0000-4000-8000-000000000002",
+          version: "h-staged",
+          listing: "requested",
+          isPublic: false,
+        },
+        202,
+      ),
+    );
+    const r = await publishPackage(DEF, { isPublic: true }, deps(fetchImpl));
+    expect(r.outcome).toBe("staged");
+    expect(r.listing).toBe("requested");
+    expect(r.isPublic).toBe(false);
+  });
+
+  it("a plain public publish by a reviewed publisher stays public with no listing flag", async () => {
+    const fetchImpl = cpDouble([], () => json({ package: { version: "h-ok", isPublic: true } }, 201));
+    const r = await publishPackage(DEF, { isPublic: true }, deps(fetchImpl));
+    expect(r.isPublic).toBe(true);
+    expect(r.listing).toBeUndefined();
+  });
+
   it("reports 'staged' with the confirm page on a 202 (a capability waits for the person, CP decision B4)", async () => {
     const fetchImpl = cpDouble([], () =>
       json(

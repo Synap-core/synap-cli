@@ -1521,7 +1521,7 @@ export interface WorkerDeps {
   now?: () => number;
   say?: (line: string) => void;
   /**
-   * A code run's GitHub pass, once its claim is granted (tests stub it). Default: the pod's github-pass door
+   * A code run's GitHub pass, once its claim is granted (tests stub it). Default: the pod's code-pass door
    * (`podPassSource`) for that run's session, process and claim epoch. `onSuperseded`: the pod says another run
    * replaced this one (409 RUN_SUPERSEDED); the worker revokes the run's broker pass.
    */
