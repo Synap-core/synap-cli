@@ -57,6 +57,7 @@ function job(over: { spec?: Partial<LeasedScriptOnceJob["spec"]>; approvedBindin
     scriptSha256: sha(script),
     envName: "CF_API_TOKEN",
     timeoutSeconds: 20,
+    useMyLogins: false,
     purpose: "open a tunnel",
     whereToFind: null,
     touches: [],
@@ -251,6 +252,44 @@ describe("script_once: the key reaches the script and nothing else", () => {
     expect(spawned[0]!.env.HOME).toBe(spawned[0]!.cwd);
     expect(spawned[0]!.env.HOME).not.toBe("/home/someone");
     expect(childEnv({ HOME: "/h" }, "K", "v", { childPath: "/usr/bin", tmpdir: "/w" })).toEqual({ PATH: "/usr/bin", TMPDIR: "/w", HOME: "/w", K: "v" });
+  });
+
+  it("useMyLogins: the script gets the person's real HOME, and nothing else changes (private empty working folder and TMPDIR, fixed PATH, the one variable)", async () => {
+    const pod = fakePod();
+    const { ctx, spawned } = context(pod, computer());
+    const spec = { useMyLogins: true };
+    const out = await run(pod, ctx, job({ spec, approvedBinding: scriptOnceBinding({ ...job().spec, ...spec }), script: 'test "$HOME" = "/home/someone" && test "$PWD" != "$HOME" && test "$TMPDIR" = "$PWD" && test -z "$(ls -A "$PWD")"' }));
+    expect(out?.status).toBe("done");
+    const s = spawned[0]!;
+    expect(s.env.HOME).toBe("/home/someone");
+    expect(s.env.TMPDIR).toBe(s.cwd);
+    expect(s.cwd).not.toBe("/home/someone");
+    expect(s.cwdWasEmpty).toBe(true);
+    expect(s.env.PATH).toBe("/usr/bin:/bin");
+    expect(Object.keys(s.env).sort()).toEqual(["CF_API_TOKEN", "HOME", "PATH", "TMPDIR"]);
+    expect(fs.existsSync(s.cwd)).toBe(false);
+    expect(fs.existsSync("/home/someone")).toBe(false); // the person's home is never the thing removed
+    expect(childEnv({ HOME: "/h" }, "K", "v", { childPath: "/usr/bin", tmpdir: "/w", home: "/h" })).toEqual({ PATH: "/usr/bin", TMPDIR: "/w", HOME: "/h", K: "v" });
+  });
+
+  it("useMyLogins flipped after the approval was bound: the runner refuses and never asks for the key", async () => {
+    const pod = fakePod();
+    const { ctx, spawned } = context(pod, computer());
+    const approved = scriptOnceBinding(job().spec); // approved with false
+    const out = await run(pod, ctx, job({ spec: { useMyLogins: true }, approvedBinding: approved }));
+    expect(out?.status).toBe("failed");
+    expect(spawned).toHaveLength(0);
+    expect(order(pod).some((c) => c.endsWith("/script-secret"))).toBe(false);
+  });
+
+  it("useMyLogins with no known home folder on the runner: refused before the key", async () => {
+    const pod = fakePod();
+    const { ctx, spawned } = context(pod, computer(), { env: { PATH: "/usr/bin" } });
+    const spec = { useMyLogins: true };
+    const out = await run(pod, ctx, job({ spec, approvedBinding: scriptOnceBinding({ ...job().spec, ...spec }) }));
+    expect(out?.status).toBe("failed");
+    expect(spawned).toHaveLength(0);
+    expect(order(pod).some((c) => c.endsWith("/script-secret"))).toBe(false);
   });
 
   it("a private folder that cannot be removed does not lose the result: the finish still goes", async () => {
@@ -513,8 +552,13 @@ describe("script_once: what comes back", () => {
 describe("script_once: the helpers", () => {
   it("the binding is the backend's: the same list, the same hash", () => {
     const spec = job().spec;
-    const expected = sha(JSON.stringify(["script_once/v2", spec.scriptSha256, spec.interpreter, spec.machineUserId, spec.envName, spec.timeoutSeconds]));
+    const expected = sha(JSON.stringify(["script_once/v3", spec.scriptSha256, spec.interpreter, spec.machineUserId, spec.envName, spec.timeoutSeconds, false]));
     expect(scriptOnceBinding(spec)).toBe(expected);
+    const logins = { ...spec, useMyLogins: true };
+    expect(scriptOnceBinding(logins)).toBe(sha(JSON.stringify(["script_once/v3", spec.scriptSha256, spec.interpreter, spec.machineUserId, spec.envName, spec.timeoutSeconds, true])));
+    expect(scriptOnceBinding(logins)).not.toBe(scriptOnceBinding(spec));
+    // Read as strictly true, like the pod: a missing flag is false.
+    expect(scriptOnceBinding({ ...spec, useMyLogins: undefined as unknown as boolean })).toBe(scriptOnceBinding(spec));
   });
 
   it("the script is the program's own -c/-e text, started without the user's startup files (zsh -f, python3 -I, bash --noprofile --norc)", () => {

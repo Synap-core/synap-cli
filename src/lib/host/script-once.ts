@@ -16,8 +16,9 @@
  * never in the runner's environment, never in a log line, a step, an error or
  * the finish. The child gets a short allow-list of variables, a FIXED `PATH`
  * of system folders (no user folder first or at all), an empty private working
- * folder that is also its `TMPDIR` and its `HOME` and is removed afterwards, and `zsh -f` / `python3 -I` / `bash
- * --noprofile --norc`. What the script prints is not captured and never sent:
+ * folder that is also its `TMPDIR` (and its `HOME`, unless the person approved
+ * `useMyLogins`: then `HOME` is their real one) and is removed afterwards, and
+ * `zsh -f` / `python3 -I` / `bash --noprofile --norc`. What the script prints is not captured and never sent:
  * only the exit code and the duration go back (v1 has no output).
  *
  * The child's process group is ended some moments after it exits, so a child
@@ -85,7 +86,7 @@ const sha256Hex = (text: string) => createHash("sha256").update(text, "utf8").di
 /** What the person's approval covers, hashed. Mirrors `scriptOnceBindingInput`. */
 export function scriptOnceBinding(spec: LeasedScriptOnceJob["spec"]): string {
   return sha256Hex(
-    JSON.stringify(["script_once/v2", spec.scriptSha256, spec.interpreter, spec.machineUserId, spec.envName, spec.timeoutSeconds])
+    JSON.stringify(["script_once/v3", spec.scriptSha256, spec.interpreter, spec.machineUserId, spec.envName, spec.timeoutSeconds, spec.useMyLogins === true])
   );
 }
 
@@ -299,17 +300,18 @@ export function scriptArgv(interpreterPath: string, interpreter: string, script:
 
 /**
  * The child's whole environment: an allow-list of this process's, a fixed
- * `PATH`, then its own private folder as both `TMPDIR` and `HOME` (the
+ * `PATH`, then its own private folder as `TMPDIR` and, by default, `HOME` (the
  * person's real home, with its keys and shell history, is not handed to a
- * script they did not write), then the one variable.
+ * script they did not write), then the one variable. With `useMyLogins` the
+ * `HOME` is the person's real one (`home`) and only `TMPDIR` stays private.
  */
-export function childEnv(base: NodeJS.ProcessEnv, name: string, value: string, o: { childPath: string; tmpdir?: string } = { childPath: CHILD_PATH }): Record<string, string> {
+export function childEnv(base: NodeJS.ProcessEnv, name: string, value: string, o: { childPath: string; tmpdir?: string; home?: string } = { childPath: CHILD_PATH }): Record<string, string> {
   const env: Record<string, string> = {};
   for (const k of CHILD_ENV_ALLOW) if (typeof base[k] === "string") env[k] = base[k]!;
   env.PATH = o.childPath;
   if (o.tmpdir) {
     env.TMPDIR = o.tmpdir;
-    env.HOME = o.tmpdir;
+    env.HOME = o.home ?? o.tmpdir;
   }
   env[name] = value;
   return env;
@@ -362,6 +364,10 @@ export async function runScriptOnce(
     if (d.platform === "win32") return await finish("failed", "scripts run on macOS and Linux computers only: nothing was run and no key was collected");
     const interpreterPath = findInterpreter(spec.interpreter, d.interpreterDirs);
     if (!interpreterPath) return await finish("failed", `${spec.interpreter} is not installed in a system folder of this computer: nothing was run and no key was collected`);
+    // The person's own home is handed over only when they approved it (it is in the binding), and only a real, absolute one.
+    const realHome = spec.useMyLogins === true ? d.env.HOME : undefined;
+    if (spec.useMyLogins === true && !(typeof realHome === "string" && path.isAbsolute(realHome)))
+      return await finish("failed", "this computer's home folder is not known to the runner: nothing was run and no key was collected");
     steps.push({ name: "check the script", ok: true, detail: `sha256 ${spec.scriptSha256.slice(0, 12)}…, ${spec.interpreter} at ${interpreterPath}` });
 
     /** What an abort or a stop means now: null when there is none, else the outcome to report. */
@@ -393,12 +399,12 @@ export async function runScriptOnce(
     const late = await stopped();
     if (late) return late.done;
 
-    // An empty folder of its own as the working folder, TMPDIR and HOME, removed afterwards.
+    // An empty folder of its own as the working folder and TMPDIR (and HOME, unless the person's own was approved), removed afterwards.
     const work = fs.mkdtempSync(path.join(os.tmpdir(), "synap-script-"));
     let run: ScriptRun;
     try {
       run = await d.run(scriptArgv(interpreterPath, spec.interpreter, spec.script), {
-        env: childEnv(d.env, spec.envName, key, { childPath: d.childPath, tmpdir: work }),
+        env: childEnv(d.env, spec.envName, key, { childPath: d.childPath, tmpdir: work, ...(realHome ? { home: realHome } : {}) }),
         cwd: work,
         timeoutMs: spec.timeoutSeconds * 1000,
         ...(d.signal ? { signal: d.signal } : {}),

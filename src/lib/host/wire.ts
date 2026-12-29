@@ -136,6 +136,8 @@ export interface LeasedScriptOnceJob {
     scriptSha256: string;
     envName: string;
     timeoutSeconds: number;
+    /** true: the person approved the script using their real HOME (logins, files); in the binding. */
+    useMyLogins: boolean;
     purpose: string;
     whereToFind: string | null;
     touches: string[];
