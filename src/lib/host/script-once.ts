@@ -16,7 +16,7 @@
  * never in the runner's environment, never in a log line, a step, an error or
  * the finish. The child gets a short allow-list of variables, a FIXED `PATH`
  * of system folders (no user folder first or at all), an empty private working
- * folder that is removed afterwards, and `zsh -f` / `python3 -I` / `bash
+ * folder that is also its `TMPDIR` and its `HOME` and is removed afterwards, and `zsh -f` / `python3 -I` / `bash
  * --noprofile --norc`. What the script prints is not captured and never sent:
  * only the exit code and the duration go back (v1 has no output).
  *
@@ -53,14 +53,24 @@ import {
 
 export const SCRIPT_ONCE_INTERPRETERS = ["sh", "bash", "zsh", "node", "python3"] as const;
 export const SCRIPT_ONCE_MASK = "[hidden]";
+/** The folders of the operating system: owned by an administrator (root). */
+export const SYSTEM_INTERPRETER_DIRS = ["/usr/bin", "/bin"];
 /**
- * Where an interpreter is looked for, in this order, and only here: system
- * folders an administrator owns. Never a folder of the user's own (`~/bin`,
- * `~/.local/bin`, a version manager's shims), so a script's author cannot put
- * a program of that name first.
+ * The folders a package manager fills. NOT administrator-owned: on a Mac,
+ * Homebrew leaves `/usr/local/bin` and `/opt/homebrew/bin` writable by the
+ * person's own account, so a program there can be replaced by anything that
+ * runs as them. Used only when no system folder holds the interpreter (`node`
+ * and a current `python3` are often only here).
  */
-export const INTERPRETER_DIRS = ["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin"];
-/** The child's whole `PATH`: the same system folders, nothing of the user's. */
+export const PACKAGE_MANAGER_DIRS = ["/usr/local/bin", "/opt/homebrew/bin"];
+/**
+ * Where an interpreter is looked for, in this order, and only here: the
+ * system folders first, then the package managers'. Never a folder of the
+ * user's own (`~/bin`, `~/.local/bin`, a version manager's shims), so a
+ * script's author cannot put a program of that name first.
+ */
+export const INTERPRETER_DIRS = [...SYSTEM_INTERPRETER_DIRS, ...PACKAGE_MANAGER_DIRS];
+/** The child's whole `PATH`: system folders first, then the package managers', nothing of the user's. */
 export const CHILD_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin";
 /** After the child exits, how long before its process group is ended. */
 export const EXIT_GRACE_MS = 500;
@@ -68,7 +78,7 @@ export const EXIT_GRACE_MS = 500;
 const ENV_DENIED = ["PATH", "HOME", "SHELL", "IFS", "ENV", "BASH_ENV", "NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP", "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH"];
 const ENV_NAME = /^[A-Z_][A-Z0-9_]{0,63}$/;
 /** What the child inherits of this process's environment, beside the one variable named. `PATH` and `TMPDIR` are set, not inherited. */
-const CHILD_ENV_ALLOW = ["HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TZ"];
+const CHILD_ENV_ALLOW = ["USER", "LOGNAME", "LANG", "LC_ALL", "TZ"];
 
 const sha256Hex = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
 
@@ -287,12 +297,20 @@ export function scriptArgv(interpreterPath: string, interpreter: string, script:
   }
 }
 
-/** The child's whole environment: an allow-list of this process's, a fixed `PATH`, its own `TMPDIR`, then the one variable. */
+/**
+ * The child's whole environment: an allow-list of this process's, a fixed
+ * `PATH`, then its own private folder as both `TMPDIR` and `HOME` (the
+ * person's real home, with its keys and shell history, is not handed to a
+ * script they did not write), then the one variable.
+ */
 export function childEnv(base: NodeJS.ProcessEnv, name: string, value: string, o: { childPath: string; tmpdir?: string } = { childPath: CHILD_PATH }): Record<string, string> {
   const env: Record<string, string> = {};
   for (const k of CHILD_ENV_ALLOW) if (typeof base[k] === "string") env[k] = base[k]!;
   env.PATH = o.childPath;
-  if (o.tmpdir) env.TMPDIR = o.tmpdir;
+  if (o.tmpdir) {
+    env.TMPDIR = o.tmpdir;
+    env.HOME = o.tmpdir;
+  }
   env[name] = value;
   return env;
 }
@@ -375,7 +393,7 @@ export async function runScriptOnce(
     const late = await stopped();
     if (late) return late.done;
 
-    // An empty folder of its own as the working folder and as TMPDIR, removed afterwards.
+    // An empty folder of its own as the working folder, TMPDIR and HOME, removed afterwards.
     const work = fs.mkdtempSync(path.join(os.tmpdir(), "synap-script-"));
     let run: ScriptRun;
     try {
@@ -386,7 +404,13 @@ export async function runScriptOnce(
         ...(d.signal ? { signal: d.signal } : {}),
       });
     } finally {
-      fs.rmSync(work, { recursive: true, force: true });
+      // A folder that cannot be removed must never lose the result: the finish
+      // below still goes, and the leftover is said.
+      try {
+        fs.rmSync(work, { recursive: true, force: true });
+      } catch {
+        say("the script's private folder could not be removed; the result is still sent");
+      }
     }
     const durationMs = Date.now() - startedAt;
     const output: Record<string, unknown> = {

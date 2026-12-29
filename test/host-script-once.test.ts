@@ -22,7 +22,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { serveHost, type RunnerDeps } from "../src/lib/host/lease.js";
 import {
   childEnv,
@@ -30,6 +30,9 @@ import {
   runScriptOnce,
   runScriptOnceJob,
   findInterpreter,
+  INTERPRETER_DIRS,
+  PACKAGE_MANAGER_DIRS,
+  SYSTEM_INTERPRETER_DIRS,
   scriptArgv,
   scriptOnceBinding,
   secretForms,
@@ -237,7 +240,37 @@ describe("script_once: the key reaches the script and nothing else", () => {
     expect(env.TMPDIR).toBe(spawned[0]!.cwd);
     expect(JSON.stringify(env)).not.toContain("RUNNER_ENV_SECRET");
     expect(JSON.stringify(env)).not.toContain("aws-secret");
-    expect(childEnv({ PATH: "/p", FOO: "x", HOME: "/h" }, "K", "v", { childPath: "/usr/bin" })).toEqual({ HOME: "/h", PATH: "/usr/bin", K: "v" });
+    expect(childEnv({ PATH: "/p", FOO: "x", HOME: "/h" }, "K", "v", { childPath: "/usr/bin" })).toEqual({ PATH: "/usr/bin", K: "v" });
+  });
+
+  it("the script gets a private, empty HOME (never the person's real one): the same folder as its working folder and TMPDIR", async () => {
+    const pod = fakePod();
+    const { ctx, spawned } = context(pod, computer());
+    const out = await run(pod, ctx, job({ script: 'test "$HOME" = "$PWD" && test "$HOME" != "/home/someone" && test -z "$(ls -A "$HOME")"' }));
+    expect(out?.status).toBe("done");
+    expect(spawned[0]!.env.HOME).toBe(spawned[0]!.cwd);
+    expect(spawned[0]!.env.HOME).not.toBe("/home/someone");
+    expect(childEnv({ HOME: "/h" }, "K", "v", { childPath: "/usr/bin", tmpdir: "/w" })).toEqual({ PATH: "/usr/bin", TMPDIR: "/w", HOME: "/w", K: "v" });
+  });
+
+  it("a private folder that cannot be removed does not lose the result: the finish still goes", async () => {
+    const pod = fakePod();
+    const { ctx } = context(pod, computer());
+    const real = fs.rmSync;
+    const spy = vi.spyOn(fs, "rmSync").mockImplementation(((p: fs.PathLike, o?: fs.RmOptions) => {
+      if (String(p).includes("synap-script-")) throw new Error("EBUSY");
+      return real(p, o);
+    }) as typeof fs.rmSync);
+    try {
+      const logs: string[] = [];
+      const out = await run(pod, ctx, job(), logs);
+      expect(out?.status).toBe("done");
+      expect(pod.finishes).toHaveLength(1);
+      expect(pod.finishes[0]!.status).toBe("done");
+      expect(logs.join("\n")).toMatch(/could not be removed/);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("the interpreter is at an absolute path of a fixed system folder, never looked up on the user's PATH", async () => {
@@ -258,6 +291,18 @@ describe("script_once: the key reaches the script and nothing else", () => {
     expect(JSON.stringify(out)).toContain("not installed in a system folder");
     expect(s2).toHaveLength(0);
     expect(order(none).some((l) => l.endsWith("/script-secret"))).toBe(false);
+  });
+
+  it("system folders come before the package managers' (user-writable on a Mac): a system interpreter wins when both exist", () => {
+    expect(INTERPRETER_DIRS).toEqual([...SYSTEM_INTERPRETER_DIRS, ...PACKAGE_MANAGER_DIRS]);
+    expect(SYSTEM_INTERPRETER_DIRS).toEqual(["/usr/bin", "/bin"]);
+    const sys = fs.mkdtempSync(path.join(os.tmpdir(), "synap-sys-"));
+    const pm = fs.mkdtempSync(path.join(os.tmpdir(), "synap-pm-"));
+    for (const d of [sys, pm]) fs.writeFileSync(path.join(d, "node"), "#!/bin/sh\n", { mode: 0o755 });
+    expect(findInterpreter("node", [sys, pm])).toBe(path.join(sys, "node"));
+    // Only the package manager has it: still found, after the system folders.
+    fs.rmSync(path.join(sys, "node"));
+    expect(findInterpreter("node", [sys, pm])).toBe(path.join(pm, "node"));
   });
 
   it("the script runs in an empty private folder that is removed afterwards", async () => {
