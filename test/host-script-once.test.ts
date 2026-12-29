@@ -257,8 +257,9 @@ describe("script_once: the key reaches the script and nothing else", () => {
   it("useMyLogins: the script gets the person's real HOME, and nothing else changes (private empty working folder and TMPDIR, fixed PATH, the one variable)", async () => {
     const pod = fakePod();
     const { ctx, spawned } = context(pod, computer());
-    const spec = { useMyLogins: true };
-    const out = await run(pod, ctx, job({ spec, approvedBinding: scriptOnceBinding({ ...job().spec, ...spec }), script: 'test "$HOME" = "/home/someone" && test "$PWD" != "$HOME" && test "$TMPDIR" = "$PWD" && test -z "$(ls -A "$PWD")"' }));
+    const script = 'test "$HOME" = "/home/someone" && test "$PWD" != "$HOME" && test "$TMPDIR" = "$PWD" && test -z "$(ls -A "$PWD")"';
+    const approved = job({ script, spec: { useMyLogins: true } }); // the binding is of this very script and flag
+    const out = await run(pod, ctx, { ...approved, approvedBinding: scriptOnceBinding(approved.spec) });
     expect(out?.status).toBe("done");
     const s = spawned[0]!;
     expect(s.env.HOME).toBe("/home/someone");
