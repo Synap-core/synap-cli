@@ -175,7 +175,7 @@ export const spawnScript: SpawnScript = (argv, o) =>
         if (process.platform !== "win32" && child.pid) process.kill(-child.pid, sig);
         else child.kill(sig);
       } catch {
-        // already gone
+        // empty-ok: the group already ended, which is what this asks for; nothing to say or do.
       }
     };
     const timer = setTimeout(() => {
