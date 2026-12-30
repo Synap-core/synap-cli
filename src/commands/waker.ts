@@ -391,11 +391,13 @@ export interface StartedWorker {
 /**
  * Why a worker that exited `code` stopped, for the waker's log and the
  * session's room: the reason its stderr gave (`stderrReasonKeeper`), scrubbed
- * and capped. `null` when it ended well, was stopped (no code), or said nothing.
+ * and capped. A command waiting for the person's yes is said whole: they cannot
+ * answer for half of it. `null` when it ended well, was stopped (no code), or said nothing.
  */
 export function workerExitReason(code: number | null, lastError: string | null | undefined): string | null {
   if (code === null || code === 0 || !lastError) return null;
-  return outputTail(scrubRunOutput(lastError, []), WORKER_EXIT_REASON_MAX) || null;
+  const whole = /^(?:\w+Error: )?This computer has not accepted /.test(lastError);
+  return outputTail(scrubRunOutput(lastError, []), whole ? Infinity : WORKER_EXIT_REASON_MAX) || null;
 }
 
 /** The same pod, whatever the case of its host or a trailing slash. */

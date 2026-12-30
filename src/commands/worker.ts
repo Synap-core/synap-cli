@@ -132,6 +132,8 @@ import {
   resolveWorkerEngine,
   stripWakeEnv,
   type WorkerEngine,
+  WakeNotAcceptedError,
+  type PinCheck,
 } from "./worker-engine.js";
 
 export interface WorkerOptions {
@@ -670,6 +672,26 @@ export async function sayRepinInRooms(
     } catch (err) {
       log(`session ${sessionId}: could not say the new command in its room: ${(err as Error).message}`);
     }
+  }
+}
+
+/**
+ * A changed command waits for the person's yes, and no waker started this
+ * worker (a waker says it itself): each session handed to the agent hears it
+ * in its room, whole, once per command. A failed read or post is said in the
+ * log; the start is refused either way.
+ */
+export async function sayNotAcceptedInRooms(mcp: McpCallClient, err: WakeNotAcceptedError, log: (line: string) => void): Promise<void> {
+  try {
+    const r = await mcp.call("synap_orient", { only: "handedToYou" });
+    if (r.isError) throw new Error(r.text.slice(0, 160));
+    for (const { id: sessionId } of parseHandedToYou(r.text)) {
+      await postSessionRoomLine(mcp, sessionId, err.message, itemIdempotencyKey("wake-not-accepted", { sessionId, hash: err.hash })).catch((e: Error) =>
+        log(`session ${sessionId}: could not say in its room that ${err.agent} waits for a yes: ${e.message}`)
+      );
+    }
+  } catch (e) {
+    log(`could not say on the pod that ${err.agent} waits for a yes: ${(e as Error).message}`);
   }
 }
 
@@ -3235,9 +3257,15 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   // What starts its runs: the agent's template, as the pod names it (never a guess, never Claude by default).
   const engine = await resolveWorkerEngine(agent, mcp, selfAgentId, process.env.PATH);
   // What the pod serves becomes a program run HERE: only the command this computer agreed to (the pin).
-  const pin = checkEnginePin(os.homedir(), agent, engine, { approvedOnPod: () => wakeApprovedOnPod(engine),
-    cwd: path.resolve(opts.cwd ?? path.join(os.homedir(), "Documents", "Code", "synap")),
-  });
+  let pin: PinCheck;
+  try {
+    pin = checkEnginePin(os.homedir(), agent, engine, { approvedOnPod: () => wakeApprovedOnPod(engine),
+      cwd: path.resolve(opts.cwd ?? path.join(os.homedir(), "Documents", "Code", "synap")),
+    });
+  } catch (err) {
+    if (err instanceof WakeNotAcceptedError && process.env[WOKEN_FOR_ENV] === undefined) await sayNotAcceptedInRooms(mcp, err, say);
+    throw err;
+  }
   if (pin.status === "accepted") {
     say(`${agent}'s wake changed on your pod (approved there): now runs ${pin.to}`);
     const woken = wokenForFrom(process.env[WOKEN_FOR_ENV]);

@@ -27,9 +27,10 @@ export interface AgentRunSpec extends Partial<Record<RunList, string[]>> {
   verdict: (typeof RUN_VERDICT_SOURCES)[number];
 }
 
-/** Control characters: a line break or a terminal escape would hide an argument from the person who accepts the command. */
-// eslint-disable-next-line no-control-regex
-const CONTROL = /[\x00-\x1f\x7f-\x9f]/;
+/** Controls, invisible characters and blanks other than a space: they would hide an argument from the person who accepts the command. */
+const UNSEEN = /[\p{C}\p{Zl}\p{Zp}]|(?! )\p{Zs}/u;
+/** What a person can read before they say yes: a longer block is refused, never cut. */
+const MAX_CHARS = 1000;
 /**
  * What a program may do without asking belongs in `wake.args`, never in a list
  * about conversations. These words catch a slip, not a determined author: the
@@ -58,7 +59,7 @@ export function parseRunSpec(slug: string, raw: unknown): AgentRunSpec | undefin
     const args = r[list];
     if (args == null || (Array.isArray(args) && !args.length)) continue;
     if (!Array.isArray(args) || !args.every((a): a is string => typeof a === "string")) throw bad(`run.${list} is not a list of arguments`);
-    if (args.some((a) => CONTROL.test(a))) throw bad(`run.${list} holds characters that cannot be seen`);
+    if (args.some((a) => UNSEEN.test(a))) throw bad(`run.${list} holds characters that cannot be seen`);
     const names = args.flatMap((a) => [...a.matchAll(/\{([^{}]*)\}/g)].map((m) => m[1]));
     const stray = names.find((n) => n !== own);
     if (stray !== undefined) throw bad(`run.${list} cannot use {${stray}}`);
@@ -67,35 +68,30 @@ export function parseRunSpec(slug: string, raw: unknown): AgentRunSpec | undefin
     if (permission) throw bad(`run.${list} holds "${permission}", which changes what the program may do; that belongs in wake.args`);
     run[list] = args;
   }
+  if (shownRun(run).length > MAX_CHARS) throw bad("`run` is too long to read before you say yes");
   return run;
 }
 
-/**
- * What the computer's record keeps of `run`, in one fixed order. `undefined`
- * for a run that adds no argument and is read as one without `run` is: the
- * record, and its fingerprint, are then those of the wake alone.
- */
-export function recordedRun(run: AgentRunSpec | undefined): AgentRunSpec | undefined {
-  if (!run) return undefined;
+/** What the computer's record keeps of `run`: all of it, in one fixed order, so the same block served in another order is the same record. */
+export function recordedRun(run: AgentRunSpec): AgentRunSpec {
   const lists = (Object.keys(RUN_LISTS) as RunList[]).filter((l) => run[l]);
-  if (!lists.length && run.output === "text" && run.verdict === "worker-result-line") return undefined;
   return { output: run.output, verdict: run.verdict, ...Object.fromEntries(lists.map((l) => [l, run[l]])) };
 }
 
-/** `run` in words, after the command a person is asked to accept; "" when it adds nothing. */
+/** `run` in words, after the command a person is asked to accept; "" when there is none. */
 export function shownRun(run: AgentRunSpec | undefined): string {
-  const r = recordedRun(run);
-  if (!r) return "";
+  if (!run) return "";
   const said: Array<[string, string[] | undefined]> = [
-    ["every run", r.mcpArgs],
-    ["in a folder you do not trust", r.isolateArgs],
-    ["new conversation", r.sessionArgs],
-    ["resume", r.resumeArgs],
+    ["every run", run.mcpArgs],
+    ["in a folder you do not trust", run.isolateArgs],
+    ["new conversation", run.sessionArgs],
+    ["resume", run.resumeArgs],
   ];
+  const shown = (a: string) => (/[\s"'();]/.test(a) || !a ? JSON.stringify(a) : a);
   return ` (${[
-    ...said.flatMap(([when, args]) => (args ? [`${when}: ${args.join(" ")}`] : [])),
-    `read as ${r.output}`,
-    r.verdict === "exit-code" ? "done when it exits 0" : "done when its last lines say so",
+    ...said.flatMap(([when, args]) => (args ? [`${when}: ${args.map(shown).join(" ")}`] : [])),
+    `read as ${run.output}`,
+    run.verdict === "exit-code" ? "done when it exits 0" : "done when its last lines say so",
   ].join("; ")})`;
 }
 

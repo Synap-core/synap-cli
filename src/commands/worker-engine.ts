@@ -320,7 +320,7 @@ export interface EnginePin {
   /** Absolute path of the program (Claude: the worker's --claude-bin decides, so none). */
   programPath: string | null;
   args: string[];
-  /** What the template's `run` adds to each run (`recordedRun`); absent when it adds nothing. */
+  /** What the template says of each run (`recordedRun`); absent when it says nothing. */
   run?: AgentRunSpec;
   pinnedAt: string;
 }
@@ -349,7 +349,7 @@ export function pinFor(e: WorkerEngine, now: Date = new Date()): EnginePin {
         program: e.program,
         programPath: e.programPath,
         args: e.wake.args,
-        ...(recordedRun(e.run) ? { run: recordedRun(e.run) } : {}),
+        ...(e.run ? { run: recordedRun(e.run) } : {}),
         pinnedAt: now.toISOString(),
       };
 }
@@ -408,6 +408,7 @@ export function shownCommand(command: string, home: string): string {
  * catalog version moved, and `approvedOnPod` answers true
  * (`wakeApprovedOnPod`; asked only then, so an approval check that fails stops
  * only a changed start). The pin then follows and the change is returned to be said.
+ * A changed `run` never does, an official update included.
  * Any other difference THROWS `WakeNotAcceptedError`, naming both commands and
  * how to accept exactly the new one. An unreadable pin also throws (never a
  * silent re-pin).

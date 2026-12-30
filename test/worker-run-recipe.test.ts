@@ -12,18 +12,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { claudeRunArgs, createWorker, DEFAULT_ALLOWED_TOOLS } from "../src/commands/worker.js";
+import { claudeRunArgs, createWorker, DEFAULT_ALLOWED_TOOLS, sayNotAcceptedInRooms } from "../src/commands/worker.js";
+import { workerExitReason } from "../src/commands/waker.js";
 import {
   acceptPendingWake,
   checkEnginePin,
   engineFor,
   enginePinPath,
   pendingWake,
-  pinFor,
   readRunMcp,
   renderWakeArgs,
   resolveWorkerEngine,
-  wakeHash,
+  WakeNotAcceptedError,
   writeEnginePin,
   type WorkerEngine,
 } from "../src/commands/worker-engine.js";
@@ -244,6 +244,8 @@ describe("a template is data from outside: what `run` may not say", () => {
     ["a permission bypass (Claude Code)", { mcpArgs: ["--mcp-config", "{mcpConfig}", "--dangerously-skip-permissions"] }, /belongs in wake\.args/],
     ["a permission bypass (Codex)", { isolateArgs: ["--yolo"] }, /belongs in wake\.args/],
     ["a line break that hides the rest", { isolateArgs: ["--ok\n--more"] }, /cannot be seen/],
+    ["an invisible character", { isolateArgs: ["--a\u200b"] }, /cannot be seen/],
+    ["more than a person can read", { isolateArgs: ["x".repeat(1100)] }, /too long to read/],
     ["an output this synap does not know", { output: "xml" }, /run\.output must be/],
     ["a shell line", { mcpArgs: "--mcp {mcpConfig}; rm -rf ~" }, /not a list of arguments/],
   ])("%s: the agent does not start", (_what, change, why) => {
@@ -292,21 +294,58 @@ describe("what this computer agreed to run covers `run`", () => {
     expect(start(next)).toEqual({ status: "same" });
   });
 
-  it("an official update the person applied on the pod is followed, and an unapproved one is not", () => {
+  it("an official update of a new version asks too, the whole old and new command shown; a new version alone does not", () => {
     start(STREAM);
     const next = { ...STREAM, isolateArgs: ["--quiet-folder"] };
-    expect(() => start(next, false, "1.1.0")).toThrow(/has not accepted/);
-    expect(start(next, true, "1.1.0")).toMatchObject({ status: "accepted", to: expect.stringContaining("--quiet-folder") });
+    expect(() => start(next, true, "1.1.0")).toThrow(/in a folder you do not trust: --no-folder-config;.* → .*in a folder you do not trust: --quiet-folder;/);
+    expect(() => start({ ...STREAM, isolateArgs: undefined }, true, "1.1.0")).toThrow(/has not accepted/);
+    expect(start(STREAM, true, "1.1.0")).toMatchObject({ status: "version" });
+    expect(start(Object.fromEntries(Object.entries(STREAM).reverse()), true, "1.2.0")).toMatchObject({ status: "version" });
   });
 
-  it("a record made before `run` still holds for a template whose `run` adds nothing, with the same fingerprint", () => {
-    const plain = engine(undefined);
-    writeEnginePin(tmp, AGENT, plain);
+  it("the first `run` of an agent already accepted asks once, official or not, even one that adds no argument", () => {
+    start(undefined);
+    const plain = { output: "text", verdict: "worker-result-line" };
+    expect(() => start(plain, true, "1.1.0")).toThrow(/acme do \{prompt\} → .*acme do \{prompt\} \(read as text; done when its last lines say so\)/);
+    acceptPendingWake(tmp, AGENT, pendingWake(tmp, AGENT).pending!.hash);
+    expect(start(plain, true, "1.1.0")).toEqual({ status: "same" });
+    // A template without `run` keeps the record it had, and the wake's own arguments keep their rule.
+    writeEnginePin(tmp, AGENT, { ...engine(undefined), version: "1.0.0" });
     expect(JSON.parse(fs.readFileSync(enginePinPath(tmp, AGENT), "utf8"))).not.toHaveProperty("run");
-    const same = engine({ output: "text", verdict: "worker-result-line" });
-    expect(wakeHash(pinFor(same))).toBe(wakeHash(pinFor(plain)));
-    expect(checkEnginePin(tmp, AGENT, same)).toEqual({ status: "same" });
-    expect(wakeHash(pinFor(engine(STREAM)))).not.toBe(wakeHash(pinFor(plain)));
+    const wake = { ...WAKE, args: ["do", "--fast", "{prompt}"] };
+    expect(checkEnginePin(tmp, AGENT, { ...engine(undefined), wake, version: "1.1.0" }, { approvedOnPod: () => true })).toMatchObject({ status: "accepted" });
+  });
+
+  it("while it waits for the yes, the pod says so: the whole question in each handed session's room", async () => {
+    start(STREAM);
+    // The longest block a template may have, before and after: neither end is cut.
+    const long = { ...STREAM, isolateArgs: ["--" + "x".repeat(700)] };
+    let err!: WakeNotAcceptedError;
+    try {
+      start(long, true, "1.1.0");
+    } catch (e) {
+      err = e as WakeNotAcceptedError;
+    }
+    // A worker the waker started: the waker tells the rooms this reason.
+    expect(workerExitReason(1, err.message)).toBe(err.message);
+    expect(err.message).toMatch(/^This computer has not accepted .*--no-folder-config.* → .*x{700}.*synap worker accept --agent acme-mac --expect [0-9a-f]{12}/);
+    expect(workerExitReason(1, `Error: ${"y".repeat(900)}`)).toHaveLength(400);
+    // One started by hand or as a login service: it tells them itself, once per command.
+    const posts: Array<Record<string, unknown>> = [];
+    const mcp: McpCallClient = {
+      call: async (tool, args = {}) => {
+        if (tool === "synap_post_message") posts.push(args);
+        const v = tool === "synap_orient" ? { startHere: { handedToYou: { count: 1, items: [{ id: SID, goal: "g" }] } } } : { channelId: "room-1" };
+        return { isError: false, text: JSON.stringify(v) };
+      },
+    };
+    await sayNotAcceptedInRooms(mcp, err, () => {});
+    await sayNotAcceptedInRooms(mcp, err, () => {});
+    expect(posts.map((p) => [p.channelId, p.content])).toEqual([["room-1", err.message], ["room-1", err.message]]);
+    expect(new Set(posts.map((p) => p.idempotencyKey)).size).toBe(1);
+    const logs: string[] = [];
+    await sayNotAcceptedInRooms({ call: async () => ({ isError: true, text: "forbidden" }) }, err, (l) => logs.push(l));
+    expect(logs).toEqual([expect.stringMatching(/could not say on the pod .*forbidden/)]);
   });
 
   it("`run` comes with the wake the pod's roster serves", async () => {

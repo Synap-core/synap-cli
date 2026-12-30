@@ -21,7 +21,7 @@ export interface CommandPin {
   args: string[];
   /** A reopen's rule for the conversation id; a wake has none. */
   idPattern?: string;
-  /** What a wake's template adds to each run (`recordedRun`); absent when it adds nothing. */
+  /** What a wake's template says of each run (`recordedRun`); absent when it says nothing. */
   run?: AgentRunSpec;
   pinnedAt: string;
 }
@@ -53,12 +53,15 @@ export function officialOnPod(t: { source?: string; version?: string | null; off
  * template version. `update` = only the arguments changed, with a catalog
  * update of an official template the person applied (`approvedOnPod`, asked only
  * then, so a check that fails stops only a changed start). `changed` = anything
- * else: the person has to say yes again.
+ * else: the person has to say yes again. A changed `run` is always that, one
+ * added to an agent already accepted included: "official" and "new version" are
+ * the pod's word, which nothing here checks.
  */
 export function compareCommandPin(pin: CommandPin, want: CommandPin, approvedOnPod?: () => boolean): "same" | "version" | "update" | "changed" {
   const sameProgram =
     pin.template === want.template && pin.kind === want.kind && pin.program === want.program && pin.programPath === want.programPath;
-  if (!sameProgram || JSON.stringify(pin.args) !== JSON.stringify(want.args) || pin.idPattern !== want.idPattern || JSON.stringify(pin.run) !== JSON.stringify(want.run)) {
+  if (JSON.stringify(pin.run) !== JSON.stringify(want.run)) return "changed";
+  if (!sameProgram || JSON.stringify(pin.args) !== JSON.stringify(want.args) || pin.idPattern !== want.idPattern) {
     const updated = want.version !== null && pin.version !== want.version;
     return sameProgram && updated && approvedOnPod?.() ? "update" : "changed";
   }
