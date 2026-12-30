@@ -86,6 +86,12 @@
             "takesValue": "none"
           },
           {
+            "flags": "--events",
+            "long": "--events",
+            "description": "For a program that runs this with no terminal: each step is one JSON line on stdout, and the person approves in a browser",
+            "takesValue": "none"
+          },
+          {
             "flags": "--no-waker",
             "long": "--no-waker",
             "description": "Do not install the waker service (it wakes this computer's agents and adds the agents you add in pod admin)",
@@ -1142,6 +1148,12 @@
             "long": "--reconnect",
             "description": "Re-authenticate a saved pod without re-entering its URL",
             "takesValue": "optional"
+          },
+          {
+            "flags": "--events",
+            "long": "--events",
+            "description": "For a program that runs this with no terminal: sign in, then say the account's state and pods, one JSON line per step on stdout",
+            "takesValue": "none"
           }
         ],
         "subcommands": []

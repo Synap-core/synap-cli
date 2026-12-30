@@ -309,6 +309,7 @@ Full setup: connect to a Synap pod and install the skill
 | `--as <duty>` | Give the agent this computer adds a duty of the pod's catalog, by slug or name (e.g. --as reviewer); one engine. List them: synap agents duties |  |
 | `--duty <duty>` | The same as --as |  |
 | `--json` | Print a JSON summary on stdout: {podUrl, connected, notApproved, failed, pairLink, exitCode} |  |
+| `--events` | For a program that runs this with no terminal: each step is one JSON line on stdout, and the person approves in a browser |  |
 | `--no-waker` | Do not install the waker service (it wakes this computer's agents and adds the agents you add in pod admin) |  |
 
 ```text
@@ -750,6 +751,7 @@ Connect your Synap account (private templates) + your pods
 | Option | Description | Default |
 |---|---|---|
 | `--reconnect [name]` | Re-authenticate a saved pod without re-entering its URL |  |
+| `--events` | For a program that runs this with no terminal: sign in, then say the account's state and pods, one JSON line per step on stdout |  |
 
 ## `synap orient`
 

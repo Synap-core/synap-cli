@@ -48,6 +48,8 @@ import {
   type DeviceGrant,
 } from "../lib/device-connect.js";
 
+import { expiresAtFrom, setupEventWriter, type EmitSetupEvent } from "../lib/setup-events.js";
+
 /** Where a phone without Relay gets it (synap-landing/app/download/relay). */
 const RELAY_DOWNLOAD_URL = "https://synap.live/download/relay";
 
@@ -60,6 +62,10 @@ interface InitOptions {
   agents?: string;
   /** Print a JSON summary on stdout (human lines go to stderr). */
   json?: boolean;
+  /** Say each step as one JSON line on stdout; the person approves in a browser (setup-events.ts). */
+  events?: boolean;
+  /** Set by init from `events`: nothing prompts, but a person IS there to approve. */
+  emit?: EmitSetupEvent;
   /** Set by init: no prompt may run (no terminal, or --yes). */
   unattended?: boolean;
   /**
@@ -88,7 +94,8 @@ interface InitSummary {
 }
 
 export async function init(opts: InitOptions): Promise<void> {
-  const emitJson = opts.json ? reserveStdoutForJson() : null;
+  if (opts.events) opts.emit = setupEventWriter();
+  const emitJson = opts.json && !opts.emit ? reserveStdoutForJson() : null;
   banner();
 
   let summary: InitSummary | null = null;
@@ -98,11 +105,18 @@ export async function init(opts: InitOptions): Promise<void> {
     summary = await runInit(opts);
     if (summary && summary.connected.length === 0) exitCode = INIT_EXIT.noAgent;
   } catch (err) {
-    if (!(err instanceof InitExit)) throw err;
+    if (!(err instanceof InitExit)) {
+      opts.emit?.({ event: "failed", exitCode: 1, line: "Setup stopped on an unexpected error." });
+      throw err;
+    }
     exitCode = err.code;
     error = err.message;
     if (!err.shown) log.error(error);
   }
+  if (summary) {
+    const { podUrl, connected, notApproved, failed } = summary;
+    opts.emit?.({ event: "done", exitCode, podUrl, connected, notApproved, failed });
+  } else opts.emit?.({ event: "failed", exitCode, line: error ?? "Setup stopped." });
   emitJson?.(JSON.stringify(summary ? { ...summary, exitCode } : { exitCode, error }) + "\n");
   if (exitCode !== INIT_EXIT.ok) process.exit(exitCode);
 }
@@ -144,10 +158,10 @@ async function movedPodLine(
 
 async function runInit(opts: InitOptions): Promise<InitSummary | null> {
   const tty = Boolean(process.stdin.isTTY);
-  if (!tty && (!opts.podUrl || !opts.agents)) {
+  if (!tty && !opts.emit && (!opts.podUrl || !opts.agents)) {
     throw new InitExit(INIT_EXIT.usage, "Not a terminal. Pass --pod-url and --agents claude-code,codex");
   }
-  opts.unattended = !tty || Boolean(opts.yes);
+  opts.unattended = !tty || Boolean(opts.yes) || Boolean(opts.emit);
   const agents = opts.agents ? parseAgents(opts.agents) : undefined;
 
   // An explicit --pod-url is probed before anything assumes reachability: a
@@ -199,7 +213,7 @@ async function desktopFlow(opts: InitOptions, agents?: DetectableAgent[]): Promi
   if (outcome.connected.includes("claude-code")) nudgeStepForInit();
   // The computer is set up: its waker wakes its agents and adds the agents the
   // person adds in pod admin, so nothing else needs a terminal (decision 6d3306dd).
-  if (opts.waker !== false) await wakerStep();
+  if (opts.waker !== false) await wakerStep(opts.emit);
   const pairLink = await pairPhoneStep(pod.podUrl);
   printClosing(outcome.connectedLabels);
   return {
@@ -212,11 +226,16 @@ async function desktopFlow(opts: InitOptions, agents?: DetectableAgent[]): Promi
 }
 
 /** The waker's service, by default (`--no-waker` skips it); never fails init. */
-async function wakerStep(): Promise<void> {
+async function wakerStep(emit?: EmitSetupEvent): Promise<void> {
   log.heading("This computer's waker");
   const ws = await import("./worker-service.js");
   const { installWakerAfterInit, liveWakerInstallDeps } = await import("./waker.js");
-  await installWakerAfterInit({ ...liveWakerInstallDeps(ws), say: (line) => log.info(line) });
+  const state = await installWakerAfterInit({
+    ...liveWakerInstallDeps(ws),
+    say: (line) => log.info(line),
+    ...(emit ? { open: (url: string) => emit({ event: "open", url }) } : {}),
+  });
+  emit?.({ event: "service", state });
 }
 
 /**
@@ -373,7 +392,7 @@ async function ensurePodKey(
       signal: AbortSignal.timeout(15_000),
     }).catch(() => null);
     const renew = computerKeyNeedsRenewal(saved.config);
-    if (res?.ok && (!renew || opts.unattended)) {
+    if (res?.ok && (!renew || (opts.unattended && !opts.emit))) {
       if (renew) {
         log.warn(`This computer's key for this pod expires ${saved.config.keyExpiresAt}. Renew it: ${chalk.cyan("synap login")}`);
       }
@@ -512,6 +531,12 @@ function printClosing(connected: string[]): void {
   log.blank();
 }
 
+/** The code to approve this computer with, as an event. */
+const codeEvent =
+  (emit: EmitSetupEvent) =>
+  ({ userCode, url, expiresIn }: { userCode: string; url: string; expiresIn: number }) =>
+    emit({ event: "code", for: "computer", userCode, url, expiresAt: expiresAtFrom(expiresIn) });
+
 /**
  * This computer's own key for this pod: it mints each agent's key and is
  * saved as a named profile.
@@ -529,7 +554,7 @@ async function connectStep(
   let grant: DeviceGrant | null = null;
 
   // Nobody at the terminal to approve a code or paste a key.
-  if (!apiKey && opts.unattended) return { key: null, grant: null };
+  if (!apiKey && opts.unattended && !opts.emit) return { key: null, grant: null };
 
   // The pod's device flow: a code the person approves on any device. This
   // computer gets its own key; the agents asked for get theirs in the same step.
@@ -539,15 +564,18 @@ async function connectStep(
     deviceTried = true;
     let outcome;
     try {
-      outcome = await deviceConnect(podUrl, { agents, jobs });
+      outcome = await deviceConnect(podUrl, { agents, jobs }, opts.emit ? { onCode: codeEvent(opts.emit) } : {});
     } catch (err) {
       // Nothing was asked: another way in would lose the job, so stop here.
       if (err instanceof DeviceJobRefusedError) throw new InitExit(INIT_EXIT.noKey, err.message);
       if (err instanceof DeviceStartError && err.status === 404) deviceAvailable = false;
+      if (opts.emit) throw new InitExit(INIT_EXIT.noKey, err instanceof Error ? err.message : String(err));
       log.error(err instanceof Error ? err.message : String(err));
       return;
     }
     if (outcome.status !== "approved") {
+      // The next step is the program's to offer: nothing prompts here.
+      if (opts.emit) throw new InitExit(INIT_EXIT.noKey, outcome.message);
       log.error(outcome.message);
       return;
     }
@@ -557,6 +585,7 @@ async function connectStep(
     await saveDeviceGrant(podUrl, grant, { name: podProfileName(podUrl), podId });
     setActivePod(podProfileName(podUrl));
     log.success(`${grant.computer.name} connected`);
+    opts.emit?.({ event: "approved", computer: grant.computer.name, agents: grant.agents.map((a) => a.agentType) });
     printDeviceNotWorn(grant);
   };
 

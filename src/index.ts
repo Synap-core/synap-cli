@@ -51,6 +51,7 @@ program
   .option("--as <duty>", "Give the agent this computer adds a duty of the pod's catalog, by slug or name (e.g. --as reviewer); one engine. List them: synap agents duties")
   .option("--duty <duty>", "The same as --as")
   .option("--json", "Print a JSON summary on stdout: {podUrl, connected, notApproved, failed, pairLink, exitCode}")
+  .option("--events", "For a program that runs this with no terminal: each step is one JSON line on stdout, and the person approves in a browser")
   .option("--no-waker", "Do not install the waker service (it wakes this computer's agents and adds the agents you add in pod admin)")
   .addHelpText("after", INIT_EXIT_HELP)
   .action(async (opts) => {
@@ -449,7 +450,13 @@ program
   .command("login")
   .description("Connect your Synap account (private templates) + your pods")
   .option("--reconnect [name]", "Re-authenticate a saved pod without re-entering its URL")
-  .action(async (opts: { reconnect?: string | boolean }) => {
+  .option("--events", "For a program that runs this with no terminal: sign in, then say the account's state and pods, one JSON line per step on stdout")
+  .action(async (opts: { reconnect?: string | boolean; events?: boolean }) => {
+    if (opts.events) {
+      const { loginEvents } = await import("./commands/login-events.js");
+      process.exitCode = await loginEvents();
+      return;
+    }
     const chalk = (await import("chalk")).default;
     const { listPodProfiles } = await import("./lib/pod.js");
 
