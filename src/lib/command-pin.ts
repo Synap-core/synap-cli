@@ -7,6 +7,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { recordedRun, type AgentRunSpec } from "./agent-run.js";
 import { writeFileAtomic } from "./atomic-file.js";
 
 export interface CommandPin {
@@ -20,6 +21,8 @@ export interface CommandPin {
   args: string[];
   /** A reopen's rule for the conversation id; a wake has none. */
   idPattern?: string;
+  /** What a wake's template says of each run (`recordedRun`); absent when it says nothing. */
+  run?: AgentRunSpec;
   pinnedAt: string;
 }
 
@@ -29,9 +32,9 @@ export function writeCommandPin(file: string, pin: CommandPin): void {
 }
 
 /** A short fingerprint of a command (kind, template, program, its path, argv): what `--expect` names. */
-export function commandHash(p: Pick<CommandPin, "kind" | "template" | "program" | "programPath" | "args" | "idPattern">): string {
+export function commandHash(p: Pick<CommandPin, "kind" | "template" | "program" | "programPath" | "args" | "idPattern" | "run">): string {
   return createHash("sha256")
-    .update(JSON.stringify([p.kind, p.template, p.program, p.programPath, p.args, ...(p.idPattern === undefined ? [] : [p.idPattern])]))
+    .update(JSON.stringify([p.kind, p.template, p.program, p.programPath, p.args, ...(p.idPattern === undefined ? [] : [p.idPattern]), ...(p.run === undefined ? [] : [recordedRun(p.run)])]))
     .digest("hex")
     .slice(0, 12);
 }
@@ -50,11 +53,14 @@ export function officialOnPod(t: { source?: string; version?: string | null; off
  * template version. `update` = only the arguments changed, with a catalog
  * update of an official template the person applied (`approvedOnPod`, asked only
  * then, so a check that fails stops only a changed start). `changed` = anything
- * else: the person has to say yes again.
+ * else: the person has to say yes again. A changed `run` is always that, one
+ * added to an agent already accepted included: "official" and "new version" are
+ * the pod's word, which nothing here checks.
  */
 export function compareCommandPin(pin: CommandPin, want: CommandPin, approvedOnPod?: () => boolean): "same" | "version" | "update" | "changed" {
   const sameProgram =
     pin.template === want.template && pin.kind === want.kind && pin.program === want.program && pin.programPath === want.programPath;
+  if (JSON.stringify(pin.run) !== JSON.stringify(want.run)) return "changed";
   if (!sameProgram || JSON.stringify(pin.args) !== JSON.stringify(want.args) || pin.idPattern !== want.idPattern) {
     const updated = want.version !== null && pin.version !== want.version;
     return sameProgram && updated && approvedOnPod?.() ? "update" : "changed";

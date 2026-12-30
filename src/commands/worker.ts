@@ -52,6 +52,8 @@ import fs from "node:fs";
 import { ensureSecretDir, writeSecretFile } from "../lib/atomic-file.js";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { plainConversationId, readVerdict, runArgs, streamReader } from "../lib/agent-run.js";
 import { FENCED_HEADER, fencedProcesses, processIdentity, processKeyOf } from "../lib/conversation-headers.js";
 import { OWN_GROUP, groupAlive, processAlive, sameProcess, signalChild, signalTree, takeProcessFile, THIS_PROCESS } from "../lib/process-group.js";
 import { hubGet, resolveHubConfig } from "../lib/hub-client.js";
@@ -130,6 +132,8 @@ import {
   resolveWorkerEngine,
   stripWakeEnv,
   type WorkerEngine,
+  WakeNotAcceptedError,
+  type PinCheck,
 } from "./worker-engine.js";
 
 export interface WorkerOptions {
@@ -172,6 +176,8 @@ export interface WorkerOptions {
   engine?: WorkerEngine;
   /** How long a print run may take before it is stopped (defaults: `worker-timeouts.ts`, per engine kind). */
   runTimeout?: string;
+  /** The time limit the agent's template sets on a program run; `--run-timeout` wins over it. */
+  templateTimeLimitMs?: number;
   /**
    * Folders whose project settings a Claude run may load, BESIDE the worker's
    * own roots (`--cwd` and the work root), which are always trusted; a run
@@ -666,6 +672,26 @@ export async function sayRepinInRooms(
     } catch (err) {
       log(`session ${sessionId}: could not say the new command in its room: ${(err as Error).message}`);
     }
+  }
+}
+
+/**
+ * A changed command waits for the person's yes, and no waker started this
+ * worker (a waker says it itself): each session handed to the agent hears it
+ * in its room, whole, once per command. A failed read or post is said in the
+ * log; the start is refused either way.
+ */
+export async function sayNotAcceptedInRooms(mcp: McpCallClient, err: WakeNotAcceptedError, log: (line: string) => void): Promise<void> {
+  try {
+    const r = await mcp.call("synap_orient", { only: "handedToYou" });
+    if (r.isError) throw new Error(r.text.slice(0, 160));
+    for (const { id: sessionId } of parseHandedToYou(r.text)) {
+      await postSessionRoomLine(mcp, sessionId, err.message, itemIdempotencyKey("wake-not-accepted", { sessionId, hash: err.hash })).catch((e: Error) =>
+        log(`session ${sessionId}: could not say in its room that ${err.agent} waits for a yes: ${e.message}`)
+      );
+    }
+  } catch (e) {
+    log(`could not say on the pod that ${err.agent} waits for a yes: ${(e as Error).message}`);
   }
 }
 
@@ -1579,8 +1605,9 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
   const engine: WorkerEngine = opts.engine ?? { kind: "claude", template: CLAUDE_HARNESS };
   const runTimeoutMs = parseInterval(
     opts.runTimeout,
-    engine.kind === "program" ? DEFAULT_RUN_TIMEOUT_MS : DEFAULT_CLAUDE_RUN_TIMEOUT_MS
+    engine.kind === "program" ? (opts.templateTimeLimitMs ?? DEFAULT_RUN_TIMEOUT_MS) : DEFAULT_CLAUDE_RUN_TIMEOUT_MS
   );
+  const runTimeoutFrom = !opts.runTimeout && engine.kind === "program" && opts.templateTimeLimitMs ? "its template's time limit" : "--run-timeout";
   const runTimeoutLabel = opts.runTimeout ?? `${runTimeoutMs / 60_000}m`;
   // The worker's own roots are always trusted (its runs' trees and work folders); the person's list adds to them.
   const trustedFolders = [cwd, workRoot, ...(opts.trustedFolders ?? [])];
@@ -1998,8 +2025,8 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       later(() => ladder(next), RUN_KILL_GRACE_MS);
     };
     later(() => {
-      stopped = `stopped after ${runTimeoutLabel} (--run-timeout): ${program} did not finish`;
-      out.write(`synap-worker: stopped after ${runTimeoutLabel} (--run-timeout)\n`);
+      stopped = `stopped after ${runTimeoutLabel} (${runTimeoutFrom}): ${program} did not finish`;
+      out.write(`synap-worker: stopped after ${runTimeoutLabel} (${runTimeoutFrom})\n`);
       ladder(["SIGTERM", "SIGKILL"]);
     }, runTimeoutMs);
     return {
@@ -2021,8 +2048,10 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
    * `{prompt}` and `{cwd}` (the repos folder, the worker's --cwd, for a code or design run; the run's own folder for a work-folder run) filled, spawned in the run's folder, stopped after the run
    * timeout. Its stdout and stderr go to the run log; its verdict is its
    * `WORKER-RESULT:` line, else the tail of what it printed on either stream, and it ends
-   * through the same `settle` as a Claude run. No conversation is kept, so a
-   * finished program run is not resumed by follow-ups.
+   * through the same `settle` as a Claude run. A template with a `run` block
+   * (`lib/agent-run.ts`) adds its arguments and says how the verdict is read; one
+   * that can resume keeps its conversation, so follow-ups continue it. Without
+   * one, no conversation is kept and a finished run is not resumed.
    */
   const launchProgram = (
     item: HandedItem,
@@ -2034,12 +2063,17 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
     treeDir: string | undefined,
     baseEnv: NodeJS.ProcessEnv,
     what: string,
-    secrets: readonly string[]
+    secrets: readonly string[],
+    conversation: { sessionId: string; resumeId?: string; mcpConfig: string }
   ): boolean => {
     if (engine.kind !== "program") throw new Error("launchProgram runs a program engine only");
+    const run = engine.run;
     let args: string[];
     try {
-      args = renderWakeArgs(engine.wake, { prompt, cwd: protocol === "work-folder" ? (workDir ?? runCwd) : cwd });
+      args = [
+        ...renderWakeArgs(engine.wake, { prompt, cwd: protocol === "work-folder" ? (workDir ?? runCwd) : cwd }),
+        ...runArgs(run, { ...conversation, trusted: insideTrustedFolder(runCwd, trustedFolders) }),
+      ];
     } catch (err) {
       record.status = "failed";
       record.finishedAt = iso();
@@ -2077,11 +2111,15 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
 
     // `printed` (stdout) is where a verdict is read; `said` is both streams as they came, the
     // reason a run with no verdict ended (a program often says why it stopped on stderr only).
+    // A stream's verdict is in its final answer, read from its events, however long it is.
     let printed = "";
     let said = "";
+    const stream = run?.output === "stream-json" ? streamReader() : undefined;
+    const utf8 = new StringDecoder("utf8");
     const keep = (chunk: Buffer, stdout: boolean) => {
       out.write(chunk);
       const text = chunk.toString("utf8");
+      if (stdout) stream?.push(utf8.write(chunk));
       if (stdout) printed = (printed + text).slice(-PROGRAM_OUTPUT_KEEP);
       said = (said + text).slice(-PROGRAM_OUTPUT_KEEP);
     };
@@ -2111,12 +2149,13 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         record.finishedAt = iso();
         const stopped = timed.stopped();
         // Nothing it printed reaches the room or the record unscrubbed (escapes, its own secrets, credential shapes).
-        const out = scrubRunOutput(printed, secrets);
-        // A verdict printed before the stop is kept: not a clean exit, so a `done` is heard as failed (verdictForExit).
-        const verdict = workerVerdict(out);
+        const events = stream?.end();
+        const out = scrubRunOutput(events ? (events.text ?? "") : printed, secrets);
         const exitedOk = code === 0 && !stopped;
         // A clean exit is judged on stdout; a failure says why, often on stderr only.
-        const tail = exitedOk ? outputTail(out, PROGRAM_TAIL_CHARS) : outputTail(scrubRunOutput(said, secrets), PROGRAM_TAIL_CHARS);
+        const tail = exitedOk ? outputTail(out, PROGRAM_TAIL_CHARS) : outputTail((events && out) || scrubRunOutput(said, secrets), PROGRAM_TAIL_CHARS);
+        // A verdict printed before the stop is kept: not a clean exit, so a `done` is heard as failed (verdictForExit).
+        const verdict = run ? readVerdict(run, out, exitedOk, tail) : workerVerdict(out);
         record.result = stopped ?? (startError ? `${engine.program} did not start: ${startError}` : (verdict ?? (tail || undefined)));
         record.status = exitedOk ? "done" : "failed";
         revokePass(item.id);
@@ -2127,6 +2166,14 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         // A program that ended cleanly without a verdict line still owes the room what it said.
         if (superseded) await settle(record, undefined, false);
         else await settle(record, verdict ?? (exitedOk ? noVerdictLine(engine.program, out) : undefined), exitedOk);
+        // The conversation a follow-up resumes, only for a template that says how: the one its stream names, else
+        // the one the worker chose, once the run ended cleanly. Kept after the end is told, which names the
+        // conversation its start did.
+        const kept = run?.resumeArgs && (plainConversationId(events?.claudeSessionId) ?? (run.sessionArgs && exitedOk ? conversation.sessionId : undefined));
+        if (kept && !record.claudeSessionId) {
+          record.claudeSessionId = kept;
+          save();
+        }
       };
       const p = finish()
         .catch((err) => log(`session ${item.id}: finishing failed: ${(err as Error).message}`))
@@ -2172,6 +2219,12 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
       save();
       log(`session ${item.id}: its role "${item.role.label}" could not be read; the launch waits one tick for it`);
       return false;
+    }
+    // A program resumes only a conversation of its own, by its template: another program's (the agent's template
+    // changed), or one whose template no longer says how, starts afresh, told what came in.
+    if (engine.kind === "program" && how.kind !== "fresh") {
+      const own = state.runs[item.id]?.program === engine.template && plainConversationId(how.claudeSessionId);
+      if (!own || !engine.run?.resumeArgs) how = { kind: "fresh", ...(how.kind === "followUp" ? { note: `\n\n${how.prompt}` } : {}) };
     }
     const resumeId = how.kind === "fresh" ? undefined : how.claudeSessionId;
     // A work-folder run works in its own folder; a resume reuses the folder it
@@ -2304,7 +2357,7 @@ export function createWorker(opts: WorkerOptions, deps: WorkerDeps): Worker {
         else env[name] = value;
       }
       const secrets = [ghToken, pass, account?.token, deps.apiKey].filter((s): s is string => !!s);
-      return launchProgram(item, record, prompt, protocol, runCwd, workDir, treeDir, env, what, secrets);
+      return launchProgram(item, record, prompt, protocol, runCwd, workDir, treeDir, env, what, secrets, { sessionId: runSessionId, resumeId, mcpConfig: mcpConfigPath });
     }
 
     if (design) {
@@ -3204,9 +3257,15 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   // What starts its runs: the agent's template, as the pod names it (never a guess, never Claude by default).
   const engine = await resolveWorkerEngine(agent, mcp, selfAgentId, process.env.PATH);
   // What the pod serves becomes a program run HERE: only the command this computer agreed to (the pin).
-  const pin = checkEnginePin(os.homedir(), agent, engine, { approvedOnPod: () => wakeApprovedOnPod(engine),
-    cwd: path.resolve(opts.cwd ?? path.join(os.homedir(), "Documents", "Code", "synap")),
-  });
+  let pin: PinCheck;
+  try {
+    pin = checkEnginePin(os.homedir(), agent, engine, { approvedOnPod: () => wakeApprovedOnPod(engine),
+      cwd: path.resolve(opts.cwd ?? path.join(os.homedir(), "Documents", "Code", "synap")),
+    });
+  } catch (err) {
+    if (err instanceof WakeNotAcceptedError && process.env[WOKEN_FOR_ENV] === undefined) await sayNotAcceptedInRooms(mcp, err, say);
+    throw err;
+  }
   if (pin.status === "accepted") {
     say(`${agent}'s wake changed on your pod (approved there): now runs ${pin.to}`);
     const woken = wokenForFrom(process.env[WOKEN_FOR_ENV]);
@@ -3218,10 +3277,12 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   // A program whose template declares where it reads the pod's server (Codex, Hermes): that entry is
   // (re)written here, the same name and url as at setup, so each run finds the server its prompt names
   // whichever door set the agent up. Said when it changed or could not be written, never silent.
+  let templateTimeLimitMs: number | undefined;
   if (engine.kind === "program") {
     try {
       const served = await readRunMcp(engine.template, engine.program, { podUrl: cfg.podUrl, computerKey: enrol.computerKey, fetchImpl: fetch });
       if (served.note) say(served.note);
+      templateTimeLimitMs = served.timeLimitMs;
       const written = ensureRunMcpEntry(served.mcp, { home: os.homedir(), podUrl: cfg.podUrl, apiKey: cfg.apiKey });
       if (written && written.change !== "unchanged") say(`${engine.template}'s runs reach the pod through "${RUN_MCP_SERVER}": ${written.change} in ${written.file}`);
     } catch (err) {
@@ -3231,7 +3292,7 @@ export async function workerCommand(opts: WorkerOptions): Promise<void> {
   // The folders this computer's person trusts beside the worker's own (the waker passes them from the pod).
   const trusted = trustedFoldersFrom(process.env[TRUSTED_FOLDERS_ENV]);
   if (trusted.problem) say(trusted.problem);
-  const worker = createWorker({ ...opts, engine, trustedFolders: trusted.folders }, { mcp, podUrl: cfg.podUrl, apiKey: cfg.apiKey, selfAgentId, computerName: enrol.computerName });
+  const worker = createWorker({ ...opts, engine, templateTimeLimitMs, trustedFolders: trusted.folders }, { mcp, podUrl: cfg.podUrl, apiKey: cfg.apiKey, selfAgentId, computerName: enrol.computerName });
 
   let stopping = false;
   const stop = () => {

@@ -23,7 +23,9 @@
  *   - `claude`  — a template whose harness is Claude Code keeps the worker's own
  *     richer path (stream-json, accounts, usage-limit resumes, design runs);
  *   - `program` — every other wake: the argv rendered from the run's params,
- *     the program spawned, its output and exit code are the run's result.
+ *     the program spawned, its output and exit code are the run's result. A
+ *     template's `run` (`lib/agent-run.ts`) adds conversations, resume, an MCP
+ *     config and how its verdict is read, for any program that says so.
  *
  * Nothing here falls back silently: no template, a template without a wake, a
  * program missing from this computer, a roster that could not be read are each
@@ -38,6 +40,7 @@ import { readTemplateMcp } from "../lib/template-read.js";
 import type { AgentMcpSpec } from "../lib/template-mcp.js";
 import type { McpCallClient } from "../lib/mcp-call.js";
 import { commandHash, compareCommandPin, officialOnPod, writeCommandPin } from "../lib/command-pin.js";
+import { parseRunSpec, recordedRun, shownRun, type AgentRunSpec } from "../lib/agent-run.js";
 import { findOnPath } from "./worker-github-broker.js";
 
 /** The harness the worker's own Claude Code path runs. */
@@ -54,6 +57,8 @@ export type WorkerEngine =
       program: string;
       programPath: string;
       wake: AgentWakeSpec;
+      /** How the template says a run is resumed and read; absent = one print run, its verdict read from its output. */
+      run?: AgentRunSpec;
       version?: string | null;
       source?: WakeSource;
       /** The pod says the template is one of Synap's official ones (`template.official`); absent = it does not say. */
@@ -75,6 +80,8 @@ export interface RosterTemplate {
    * (older than the field); `null` = it serves none for this template.
    */
   wake: AgentWakeSpec | null | undefined;
+  /** The `run` block the pod serves beside it, not checked yet; absent = none. */
+  run?: unknown;
   /**
    * The pod serves `official: true`: the template is one of Synap's official
    * ones. Anything else (false, absent: an older pod) is false.
@@ -90,7 +97,7 @@ export interface RosterTemplate {
  */
 export function rosterTemplate(rosterText: string, selfAgentId: string): RosterTemplate | null {
   let roster: {
-    agents?: Array<{ agentUserId?: unknown; template?: { slug?: unknown; version?: unknown; wake?: unknown; official?: unknown } | null }>;
+    agents?: Array<{ agentUserId?: unknown; template?: { slug?: unknown; version?: unknown; wake?: unknown; run?: unknown; official?: unknown } | null }>;
   };
   try {
     roster = JSON.parse(rosterText) as typeof roster;
@@ -107,6 +114,7 @@ export function rosterTemplate(rosterText: string, selfAgentId: string): RosterT
     slug,
     version: typeof t!.version === "string" ? t!.version : null,
     wake: t && "wake" in t ? (t.wake == null ? null : servedWake(slug, t.wake)) : undefined,
+    ...(t!.run == null ? {} : { run: t!.run }),
     official: t!.official === true,
   };
 }
@@ -173,7 +181,8 @@ export function engineFor(
       `The agent template "${tpl.slug}" starts "${agent}" with a wake this synap cannot fill (${unfillable}). Update it (npm install -g @synap-core/cli@latest), then start the worker again.`
     );
   }
-  return { kind: "program", template: tpl.slug, program, programPath, wake: tpl.wake };
+  const run = parseRunSpec(tpl.slug, tpl.run);
+  return { kind: "program", template: tpl.slug, program, programPath, wake: tpl.wake, ...(run ? { run } : {}) };
 }
 
 /** The placeholders this CLI fills in a wake's argv: a template using another is refused when the engine is resolved. */
@@ -273,7 +282,7 @@ export async function resolveWorkerEngine(
   // (version null) or a pod older than the field serves none: this synap's catalog answers.
   const fromPod = ref.wake !== undefined && !(ref.wake === null && ref.version === null);
   const tpl: AgentTemplateWake | null = fromPod
-    ? { slug: ref.slug, harness: ref.slug, wake: ref.wake ?? null }
+    ? { slug: ref.slug, harness: ref.slug, wake: ref.wake ?? null, ...(ref.run === undefined ? {} : { run: ref.run }) }
     : readTemplate(ref.slug);
   const e = engineFor(agent, ref.slug, tpl, searchPath);
   return { ...e, version: ref.version, source: fromPod ? "pod" : "catalog", official: ref.official };
@@ -296,7 +305,7 @@ export async function readRunMcp(
   program: string,
   pod: Pick<AgentAddContext, "podUrl" | "computerKey" | "fetchImpl">,
   readBundled: (slug: string) => AgentTemplateWake | null = (s) => readAgentTemplateWake(s)
-): Promise<{ mcp: AgentMcpSpec | null; note?: string }> {
+): Promise<{ mcp: AgentMcpSpec | null; note?: string; timeLimitMs?: number }> {
   return readTemplateMcp(slug, pod, program, readBundled);
 }
 
@@ -311,6 +320,8 @@ export interface EnginePin {
   /** Absolute path of the program (Claude: the worker's --claude-bin decides, so none). */
   programPath: string | null;
   args: string[];
+  /** What the template says of each run (`recordedRun`); absent when it says nothing. */
+  run?: AgentRunSpec;
   pinnedAt: string;
 }
 
@@ -338,12 +349,13 @@ export function pinFor(e: WorkerEngine, now: Date = new Date()): EnginePin {
         program: e.program,
         programPath: e.programPath,
         args: e.wake.args,
+        ...(e.run ? { run: recordedRun(e.run) } : {}),
         pinnedAt: now.toISOString(),
       };
 }
 
-const commandOf = (p: Pick<EnginePin, "kind" | "program" | "args" | "programPath">) =>
-  p.kind === "claude" ? "Claude Code" : [p.programPath ?? p.program, ...p.args].join(" ");
+const commandOf = (p: Pick<EnginePin, "kind" | "program" | "args" | "programPath" | "run">) =>
+  p.kind === "claude" ? "Claude Code" : [p.programPath ?? p.program, ...p.args].join(" ") + shownRun(p.run);
 
 /** Write the pin: a first run, `synap worker accept` (the person accepting what runs), or a change approved on the pod. */
 export function writeEnginePin(home: string, agent: string, e: WorkerEngine, now?: Date): EnginePin {
@@ -374,8 +386,8 @@ export function wakeApprovedOnPod(e: WorkerEngine): boolean {
   return officialOnPod(e);
 }
 
-/** A short fingerprint of a command (kind, template, program, its path, argv): what `--expect` names. */
-export function wakeHash(p: Pick<EnginePin, "kind" | "template" | "program" | "programPath" | "args">): string {
+/** A short fingerprint of a command (kind, template, program, its path, argv, what `run` adds): what `--expect` names. */
+export function wakeHash(p: Pick<EnginePin, "kind" | "template" | "program" | "programPath" | "args" | "run">): string {
   return commandHash(p);
 }
 
@@ -396,6 +408,7 @@ export function shownCommand(command: string, home: string): string {
  * catalog version moved, and `approvedOnPod` answers true
  * (`wakeApprovedOnPod`; asked only then, so an approval check that fails stops
  * only a changed start). The pin then follows and the change is returned to be said.
+ * A changed `run` never does, an official update included.
  * Any other difference THROWS `WakeNotAcceptedError`, naming both commands and
  * how to accept exactly the new one. An unreadable pin also throws (never a
  * silent re-pin).

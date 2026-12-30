@@ -9,6 +9,7 @@
  *   pod unreachable/erring → { source: "bundled", template, note }  (never silent)
  */
 
+import { runTimeLimitMs } from "./agent-run.js";
 import { readAgentTemplateWake, type AgentTemplateWake } from "./agent-template.js";
 import { fetchAgentTemplate, type AgentAddContext, type ServedAgentTemplate } from "./host/agent-add.js";
 import { parseMcpSpec, type AgentMcpSpec } from "./template-mcp.js";
@@ -68,19 +69,22 @@ export const servedProgram = (t: ServedAgentTemplate): string => t.wake?.program
 /**
  * A template's MCP config, pod first, confined to the program's folder.
  * `program` defaults to the template's own; the worker passes the one it pinned.
+ * `timeLimitMs`: how long the pod's template lets one run last, when it says.
  */
 export async function readTemplateMcp(
   slug: string,
   pod: TemplatePod,
   program?: string,
   readBundled?: (slug: string) => AgentTemplateWake | null
-): Promise<{ mcp: AgentMcpSpec | null; note?: string }> {
+): Promise<{ mcp: AgentMcpSpec | null; note?: string; timeLimitMs?: number }> {
   const got = await readTemplatePodFirst(pod, slug, readBundled);
   if (got.source === "none") return { mcp: null };
   let mcp: AgentMcpSpec | null;
   let note: string | undefined;
   let prog = program;
   if (got.source === "pod") {
+    const timeLimitMs = runTimeLimitMs(got.template.timeoutSeconds);
+    const limit = timeLimitMs === undefined ? {} : { timeLimitMs };
     try {
       mcp = parseMcpSpec(slug, got.template.mcp);
     } catch (err) {
@@ -88,11 +92,12 @@ export async function readTemplateMcp(
       return {
         mcp: bundled?.mcp ?? null,
         note: `the pod could not serve ${slug}'s MCP config (${(err as Error).message}); using the copy bundled with this synap`,
+        ...limit,
       };
     }
     prog ??= servedProgram(got.template);
     const bad = mcp && prog ? mcpOutsideProgramHome(slug, mcp, prog) : null;
-    return bad ? { mcp: null, note: bad.replace("the template for", "the pod's template for") } : { mcp };
+    return bad ? { mcp: null, note: bad.replace("the template for", "the pod's template for"), ...limit } : { mcp, ...limit };
   }
   mcp = got.template?.mcp ?? null;
   note = got.note;
