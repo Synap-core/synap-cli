@@ -55,7 +55,8 @@ export function withFileLock<T>(file: string, fn: () => T, opts: { waitMs?: numb
 /** Create the lock with our pid already in it: `link` fails if it exists, and nobody ever sees it empty. */
 function createLock(lock: string): boolean {
   const mine = `${lock}.${process.pid}`;
-  fs.writeFileSync(mine, String(process.pid), { mode: 0o600 });
+  // A pid, not a secret: no restricted mode.
+  fs.writeFileSync(mine, String(process.pid));
   try {
     fs.linkSync(mine, lock);
     return true;
