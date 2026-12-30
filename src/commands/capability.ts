@@ -1776,7 +1776,15 @@ export async function capabilityDisconnect(
 
   const work = ora({ text: `Disconnecting ${label}…`, color: "cyan" }).start();
   try {
-    await hubPost("/connectors/disconnect", { connectionId, provider }, cfg);
+    // An agent's key asks: the account stays connected until the person approves.
+    const res = (await hubPost("/connectors/disconnect", { connectionId, provider }, cfg)) as
+      | { status?: string; reviewUrl?: string }
+      | undefined;
+    if (res?.status === "proposed") {
+      work.succeed(`Disconnecting ${chalk.bold(label)} is waiting for your approval. It is still connected.`);
+      if (res.reviewUrl) log.dim(`  Approve it: ${res.reviewUrl}`);
+      return;
+    }
     work.succeed(
       chalk.green(`Disconnected ${chalk.bold(label)}. Your imported entities remain intact.`)
     );
