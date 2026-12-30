@@ -1535,7 +1535,7 @@ waker
 
 waker
   .command("status")
-  .description("Show the waker service and what the pod says for this computer")
+  .description("Show the waker service, what the pod says for this computer, and whether each agent's program is found")
   .option("--json", "Output as JSON")
   .action(async (opts: { json?: boolean }) => {
     const { wakerStatusCommand } = await import("./commands/waker.js");
