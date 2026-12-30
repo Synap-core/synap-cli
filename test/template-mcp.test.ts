@@ -66,6 +66,27 @@ describe("writeTemplateMcp", () => {
     });
   });
 
+  it("http-url-headers: the entry says its type, without which the program would take it for a local command; 0600", () => {
+    const spec = parseMcpSpec("x", { config: "~/.x/mcp.json", format: "json", key: "mcpServers", entry: "http-url-headers" })!;
+    const { file } = writeTemplateMcp(spec, server());
+    expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual({
+      mcpServers: { "synap-worker": { type: "http", url: "https://pod.me.synap.live/mcp", headers: { Authorization: "Bearer sk-agent-1" } } },
+    });
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+    expect(() => writeTemplateMcp(spec, { ...server(), apiKey: undefined })).toThrow(/holds the agent's key, and none was given/);
+  });
+
+  it("url-http-headers: the key stays out of the program's own file, a variable carries it; the entry is url-env-headers's", () => {
+    const at = (name: string, entry: string) => {
+      const spec = parseMcpSpec("x", { config: `~/.x/${name}.toml`, format: "toml", key: "mcp_servers", entry })!;
+      return fs.readFileSync(writeTemplateMcp(spec, server()).file, "utf8");
+    };
+    const text = at("a", "url-http-headers");
+    expect(text).not.toContain("sk-agent-1");
+    expect(text).toContain(`bearer_token_env_var = "${MCP_KEY_ENV}"`);
+    expect(text).toBe(at("b", "url-env-headers"));
+  });
+
   it("never writes outside home, and refuses a config it cannot read", () => {
     expect(() => mcpConfigPath({ ...HERMES, config: "~/../etc/passwd" }, home)).toThrow(/not under your home/);
     const file = path.join(home, ".hermes", "config.yaml");

@@ -32,12 +32,19 @@ import { RUN_MCP_SERVER, runMcpConfig, runMcpUrl } from "../commands/worker-run-
  */
 export const MCP_CONFIG_FORMATS = ["yaml", "json", "toml"] as const;
 /**
- *   url-headers      { url, headers: { Authorization: "Bearer <key>" } }: Hermes.
- *   url-env-headers  { url, bearer_token_env_var, env_http_headers }: Codex. The
- *                    file holds variable NAMES only, never the key: the worker
- *                    starts each run with their values (`runMcpEnv`).
+ *   url-headers       { url, headers: { Authorization: "Bearer <key>" } }: Hermes.
+ *   http-url-headers  { type: "http", url, headers }: Claude Code. The key is in
+ *                     the file: each program that reads this shape names a
+ *                     variable its own way, and the shape does not say which.
+ *   url-env-headers   { url, bearer_token_env_var, env_http_headers }: Codex. The
+ *                     file holds variable NAMES only, never the key: the worker
+ *                     starts each run with their values (`runMcpEnv`).
+ *   url-http-headers  Codex too, with the key in the file (`http_headers`). It is
+ *                     written as `url-env-headers`: the same program reads both,
+ *                     its file is also the person's own, and a variable carries
+ *                     the key.
  */
-export const MCP_ENTRY_SHAPES = ["url-headers", "url-env-headers"] as const;
+export const MCP_ENTRY_SHAPES = ["url-headers", "http-url-headers", "url-http-headers", "url-env-headers"] as const;
 /** The variable a `url-env-headers` entry reads the agent's key from (`bearer_token_env_var`). */
 export const MCP_KEY_ENV = "SYNAP_MCP_KEY";
 
@@ -109,11 +116,11 @@ export type McpWriteChange = "added" | "updated" | "unchanged";
 
 /** The server's entry in the template's shape. */
 function mcpEntry(spec: AgentMcpSpec, url: string, apiKey: string | undefined): Record<string, string | Record<string, string>> {
-  if (spec.entry === "url-env-headers") {
+  if (spec.entry === "url-env-headers" || spec.entry === "url-http-headers") {
     return { url, bearer_token_env_var: MCP_KEY_ENV, env_http_headers: Object.fromEntries(runEnvHeaders().map((h) => [h, runHeaderEnv(h)])) };
   }
   if (!apiKey) throw new Error(`the "${spec.entry}" entry holds the agent's key, and none was given`);
-  return { url, headers: { Authorization: `Bearer ${apiKey}` } };
+  return { ...(spec.entry === "http-url-headers" ? { type: "http" } : {}), url, headers: { Authorization: `Bearer ${apiKey}` } };
 }
 
 /**
@@ -122,7 +129,7 @@ function mcpEntry(spec: AgentMcpSpec, url: string, apiKey: string | undefined): 
  * door writes it (setup, a worker's start): the run's own server
  * (`RUN_MCP_SERVER`, the one every worker prompt names; never the person's
  * own `synap` entry) at the run's url (`runMcpUrl`). `apiKey` is needed only
- * by an entry that holds it (`url-headers`).
+ * by an entry that holds it (`url-headers`, `http-url-headers`).
  */
 export function writeTemplateMcp(
   spec: AgentMcpSpec,
