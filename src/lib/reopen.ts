@@ -8,7 +8,8 @@
  *
  * The recipe comes from the pod and becomes a program run on this computer. So
  * it is shown whole before the first run, it runs only after the person's yes,
- * and a change asks again (`lib/command-pin.ts`). The caller gives only the
+ * and a change asks again (`lib/command-pin.ts`), and so does a folder new for
+ * that program: what a program finds in its folder can act too. The caller gives only the
  * program's type, the conversation's id and the folder, never a command.
  */
 
@@ -50,9 +51,9 @@ export interface ReopenPlan {
   command: string;
   folder: string;
   fingerprint: string;
-  /** The person already said yes to this recipe on this computer. */
+  /** The person already said yes to this recipe, and to this folder for it, on this computer. */
   accepted: boolean;
-  /** The command they said yes to before, when this one is not it. */
+  /** The command they said yes to before, when this one is not it (null too when only the folder is new). */
   was: string | null;
 }
 
@@ -113,14 +114,19 @@ function checkConversation(id: string, pattern: string, name: string): void {
   if (!whole.test(id)) throw no;
 }
 
+/** What the person said yes to: the recipe, and the folders (where they really are) it may open in. */
+export interface ReopenRecord extends CommandPin {
+  folders: string[];
+}
+
 /** One record per template: a conversation of the person's own belongs to no agent. */
 export const reopenPinPath = (home: string, template: string): string => path.join(home, ".synap", "reopen", `${encodeURIComponent(template)}.json`);
 
 /** The record, or null when there is none. An unreadable one is null too: it is a yes nobody can read, so it asks. */
-function readPin(file: string): CommandPin | null {
+function readPin(file: string): ReopenRecord | null {
   try {
-    const pin = JSON.parse(fs.readFileSync(file, "utf8")) as CommandPin;
-    return pin && typeof pin === "object" && Array.isArray(pin.args) ? pin : null;
+    const pin = JSON.parse(fs.readFileSync(file, "utf8")) as ReopenRecord;
+    return pin && typeof pin === "object" && Array.isArray(pin.args) && Array.isArray(pin.folders) ? pin : null;
     // empty-ok: no record, or one that cannot be read, is "not accepted": the person is asked
   } catch {
     return null;
@@ -139,7 +145,7 @@ export interface ReopenContext {
 }
 
 /** What would run, and whether the person already said yes. Runs and records nothing. THROWS {@link ReopenRefused}. */
-export function planReopen(t: ServedAgentTemplate, input: ReopenInput, c: ReopenContext): { plan: ReopenPlan; want: CommandPin; recorded: ReturnType<typeof compareCommandPin> | null } {
+export function planReopen(t: ServedAgentTemplate, input: ReopenInput, c: ReopenContext): { plan: ReopenPlan; want: ReopenRecord; recorded: ReturnType<typeof compareCommandPin> | null } {
   const recipe = readRecipe(t);
   checkConversation(input.conversation, recipe.idPattern, t.name);
   const { folder } = input;
@@ -151,7 +157,10 @@ export function planReopen(t: ServedAgentTemplate, input: ReopenInput, c: Reopen
   const programPath = findOnPath(recipe.program, dirs.join(path.delimiter), "/nonexistent");
   if (!programPath) throw new ReopenRefused("not_installed", `${t.name} was not found on this computer (looked for ${recipe.program}).`);
 
-  const want: CommandPin = {
+  const pin = readPin(reopenPinPath(c.home, t.slug));
+  const known = pin?.folders ?? [];
+  const realFolder = fs.realpathSync(folder);
+  const want: ReopenRecord = {
     kind: "reopen",
     template: t.slug,
     version: typeof t.version === "string" ? t.version : null,
@@ -160,11 +169,11 @@ export function planReopen(t: ServedAgentTemplate, input: ReopenInput, c: Reopen
     args: recipe.args,
     idPattern: recipe.idPattern,
     pinnedAt: new Date().toISOString(),
+    folders: [...new Set([...known, realFolder])],
   };
-  const pin = readPin(reopenPinPath(c.home, t.slug));
   // No template update answers for the person: they are at the screen, so any change asks (a wake has its own rule).
   const recorded = pin && compareCommandPin(pin, want);
-  const accepted = recorded !== null && recorded !== "changed";
+  const accepted = recorded !== null && recorded !== "changed" && known.includes(realFolder);
   const argv = [programPath, ...recipe.args.map((a) => a.replace(/\{id\}/g, () => input.conversation))];
   return {
     plan: {
@@ -176,7 +185,7 @@ export function planReopen(t: ServedAgentTemplate, input: ReopenInput, c: Reopen
       folder,
       fingerprint: commandHash(want),
       accepted,
-      was: pin && !accepted ? shownCommand([pin.programPath ?? pin.program, ...pin.args]) : null,
+      was: pin && recorded === "changed" ? shownCommand([pin.programPath ?? pin.program, ...pin.args]) : null,
     },
     want,
     recorded,
@@ -184,4 +193,4 @@ export function planReopen(t: ServedAgentTemplate, input: ReopenInput, c: Reopen
 }
 
 /** Record the person's yes (or the version it now comes from). */
-export const recordReopen = (home: string, want: CommandPin): void => writeCommandPin(reopenPinPath(home, want.template), want);
+export const recordReopen = (home: string, want: ReopenRecord): void => writeCommandPin(reopenPinPath(home, want.template), want);

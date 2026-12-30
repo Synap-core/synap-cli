@@ -183,6 +183,25 @@ describe("planReopen: a yes is for one recipe", () => {
     expect(plan({ version: "1.1.0" }).plan.accepted).toBe(true);
   });
 
+  it("asks again in a folder that is new for that program, and remembers every folder said yes to", () => {
+    const other = path.join(home, "other");
+    fs.mkdirSync(other);
+    accept();
+    // The command is the one they know: nothing to show as "before".
+    expect(plan({}, { folder: other }).plan).toMatchObject({ accepted: false, was: null });
+    recordReopen(home, plan({}, { folder: other }).want);
+    for (const f of [folder, other]) expect(plan({}, { folder: f }).plan.accepted).toBe(true);
+    expect(plan({ slug: "another-ai" }).plan.accepted).toBe(false);
+
+    // By where a folder really is: a link they said yes to, pointed elsewhere, asks.
+    const link = path.join(home, "link");
+    fs.symlinkSync(other, link);
+    expect(plan({}, { folder: link }).plan.accepted).toBe(true);
+    fs.unlinkSync(link);
+    fs.symlinkSync(bin, link);
+    expect(plan({}, { folder: link }).plan.accepted).toBe(false);
+  });
+
   it("a yes for a wake is not a yes for a reopen, nor the other way round", () => {
     const wake = { program: "ai", args: ["--resume", "{id}"], params: {}, envStrip: [] };
     writeEnginePin(home, "some-ai", { kind: "program", template: "some-ai", program: "ai", programPath: path.join(bin, "ai"), wake, version: "1.0.0" });
@@ -262,6 +281,16 @@ describe("synap session reopen", () => {
     expect(ran()).toBe(`${folder}\n[--resume]\n[${ID}]\n`);
     expect(JSON.parse((await cli("--json")).out).accepted).toBe(true);
     fs.rmSync(path.join(home, "ran"));
+    expect((await cli()).code).toBe(7);
+
+    // Another folder: asked, then remembered beside the first.
+    const first = folder;
+    folder = path.join(home, "other");
+    fs.mkdirSync(folder);
+    expect((await cli()).code).toBe(1);
+    expect((await cli("--expect", said.fingerprint)).code).toBe(7);
+    expect((await cli()).code).toBe(7);
+    folder = first;
     expect((await cli()).code).toBe(7);
 
     // Edited on the pod between the question and the run.

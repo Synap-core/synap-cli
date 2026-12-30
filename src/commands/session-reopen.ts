@@ -77,7 +77,7 @@ export async function reopenCommand(opts: ReopenOptions): Promise<number> {
         throw new ReopenRefused("not_accepted", asked ? "Nothing was run." : `Nothing was run. To accept exactly this, add: --expect ${plan.fingerprint}`);
       }
     }
-    if (recorded !== "same") recordReopen(home, want);
+    if (recorded !== "same" || !plan.accepted) recordReopen(home, want);
     return await run(plan);
   } catch (err) {
     if (!(err instanceof ReopenRefused)) throw err;
