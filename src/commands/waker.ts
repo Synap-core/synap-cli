@@ -1033,7 +1033,8 @@ export function wakerNotSupportedMessage(platform: string, spec: Pick<import("./
   );
 }
 
-async function computerOfThisPod(): Promise<{ podUrl: string; computerKey: string }> {
+/** This computer on its pod, with its own key. THROWS when it is not enrolled. */
+export async function computerOfThisPod(): Promise<{ podUrl: string; computerKey: string }> {
   const { resolveHubConfig } = await import("../lib/hub-client.js");
   const { ensureComputerEnrolled } = await import("../lib/device-connect.js");
   const cfg = await resolveHubConfig();

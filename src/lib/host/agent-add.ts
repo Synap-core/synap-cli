@@ -59,6 +59,10 @@ export interface ServedAgentTemplate {
   requires: { login?: { program: string; args: string[]; okExit: number } } | null;
   wake: { program?: string } | null;
   launch?: { program?: string } | null;
+  /** How its program reopens a conversation (`lib/reopen.ts` checks it; never trusted as it comes). */
+  reopen?: unknown;
+  version?: string | null;
+  official?: boolean;
 }
 
 /** What an `agent_add` needs on this computer (`liveAgentAddContext`; fakes in tests). */

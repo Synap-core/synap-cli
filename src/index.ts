@@ -1699,6 +1699,19 @@ session
   });
 
 session
+  .command("reopen")
+  .description("Reopen an AI conversation in this terminal, the way its agent template on the pod says; a new command is run only once you accept it")
+  .requiredOption("--harness <type>", "The AI program's type on the pod (claude-code, codex, ...)")
+  .requiredOption("--conversation <id>", "The conversation's id in that program")
+  .requiredOption("--folder <path>", "The folder it ran in, on this computer")
+  .option("--json", "Only say what would run: {ok, command, argv, folder, fingerprint, accepted} or {ok: false, refusal, line}. Runs and records nothing")
+  .option("--expect <fingerprint>", "Accept and run only the command with this fingerprint")
+  .action(async (opts) => {
+    const { reopenCommand } = await import("./commands/session-reopen.js");
+    process.exitCode = await reopenCommand(opts);
+  });
+
+session
   .command("attach <id>")
   .description("Attach a session to this terminal — all hub calls tag X-Session-Id until detached")
   .option("--json", "Output as JSON")

@@ -30,7 +30,6 @@
  * refused with what to do.
  */
 
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { readAgentTemplateWake, type AgentTemplateWake, type AgentWakeSpec } from "../lib/agent-template.js";
@@ -38,7 +37,7 @@ import type { AgentAddContext } from "../lib/host/agent-add.js";
 import { readTemplateMcp } from "../lib/template-read.js";
 import type { AgentMcpSpec } from "../lib/template-mcp.js";
 import type { McpCallClient } from "../lib/mcp-call.js";
-import { writeFileAtomic } from "../lib/atomic-file.js";
+import { commandHash, compareCommandPin, officialOnPod, writeCommandPin } from "../lib/command-pin.js";
 import { findOnPath } from "./worker-github-broker.js";
 
 /** The harness the worker's own Claude Code path runs. */
@@ -328,7 +327,6 @@ export function enginePendingPath(home: string, agent: string): string {
   return path.join(home, ".synap", "worker", agent, "engine.pending.json");
 }
 
-const writePinFile = (file: string, pin: EnginePin) => writeFileAtomic(file, `${JSON.stringify(pin, null, 2)}\n`, { mode: 0o600 });
 
 export function pinFor(e: WorkerEngine, now: Date = new Date()): EnginePin {
   return e.kind === "claude"
@@ -350,8 +348,7 @@ const commandOf = (p: Pick<EnginePin, "kind" | "program" | "args" | "programPath
 /** Write the pin: a first run, `synap worker accept` (the person accepting what runs), or a change approved on the pod. */
 export function writeEnginePin(home: string, agent: string, e: WorkerEngine, now?: Date): EnginePin {
   const pin = pinFor(e, now);
-  // Atomic and 0600 even over an existing file (a bare writeFileSync applies the mode on create only).
-  writePinFile(enginePinPath(home, agent), pin);
+  writeCommandPin(enginePinPath(home, agent), pin);
   // What runs is recorded: nothing waits to be accepted any more.
   fs.rmSync(enginePendingPath(home, agent), { force: true });
   return pin;
@@ -374,15 +371,12 @@ export type PinCheck =
  * built-in template or a catalog fallback.
  */
 export function wakeApprovedOnPod(e: WorkerEngine): boolean {
-  return e.source === "pod" && typeof e.version === "string" && e.official === true;
+  return officialOnPod(e);
 }
 
 /** A short fingerprint of a command (kind, template, program, its path, argv): what `--expect` names. */
 export function wakeHash(p: Pick<EnginePin, "kind" | "template" | "program" | "programPath" | "args">): string {
-  return createHash("sha256")
-    .update(JSON.stringify([p.kind, p.template, p.program, p.programPath, p.args]))
-    .digest("hex")
-    .slice(0, 12);
+  return commandHash(p);
 }
 
 /** The terminal command that accepts exactly the command `hash` names on this computer: it re-pins, and does nothing else. */
@@ -428,24 +422,22 @@ export function checkEnginePin(
     pin = JSON.parse(raw) as EnginePin;
   } catch {
     const want = pinFor(e, now);
-    writePinFile(enginePendingPath(home, agent), want);
+    writeCommandPin(enginePendingPath(home, agent), want);
     throw new Error(`${file} cannot be read. Run \`${acceptCommand(agent, wakeHash(want))}\` to record what this computer runs.`);
   }
   const want = pinFor(e, now);
-  const sameProgram =
-    pin.template === want.template && pin.kind === want.kind && pin.program === want.program && pin.programPath === want.programPath;
-  if (!sameProgram || JSON.stringify(pin.args) !== JSON.stringify(want.args)) {
-    const updated = want.version !== null && pin.version !== want.version;
-    if (sameProgram && updated && opts.approvedOnPod?.()) {
-      writeEnginePin(home, agent, e, now);
-      return { status: "accepted", from: commandOf(pin), to: commandOf(want) };
-    }
+  const change = compareCommandPin(pin, want, opts.approvedOnPod);
+  if (change === "update") {
+    writeEnginePin(home, agent, e, now);
+    return { status: "accepted", from: commandOf(pin), to: commandOf(want) };
+  }
+  if (change === "changed") {
     // The command this start wanted waits beside the pin: accepting it pins exactly this, by its fingerprint.
-    writePinFile(enginePendingPath(home, agent), want);
+    writeCommandPin(enginePendingPath(home, agent), want);
     const shown = (c: string) => shownCommand(opts.cwd ? c.split("{cwd}").join(opts.cwd) : c, home);
     throw new WakeNotAcceptedError(agent, shown(commandOf(pin)), shown(commandOf(want)), wakeHash(want));
   }
-  if (pin.version !== want.version) {
+  if (change === "version") {
     writeEnginePin(home, agent, e, now);
     return { status: "version", from: pin.version, to: want.version };
   }
@@ -509,7 +501,7 @@ export function acceptPendingWake(home: string, agent: string, hash: string, now
   if (!pending) throw new Error(`Nothing is waiting to be accepted for ${agent} on this computer.`);
   if (pending.hash !== hash) throw new Error(`The command waiting for ${agent} is ${pending.hash}, not ${hash}: nothing changed.`);
   const pin = { ...pending.pin, pinnedAt: now.toISOString() };
-  writePinFile(enginePinPath(home, agent), pin);
+  writeCommandPin(enginePinPath(home, agent), pin);
   // Removed only while it still holds what was pinned: a start refused meanwhile for another command keeps its own.
   if (pendingWake(home, agent).pending?.hash === hash) fs.rmSync(enginePendingPath(home, agent), { force: true });
   return pin;

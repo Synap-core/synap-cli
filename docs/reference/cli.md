@@ -4,7 +4,7 @@
 
 Synap CLI — connect AI agents to your data pod
 
-268 commands. Hidden commands and hidden options are omitted here (5 hidden commands); `cli.json` lists them with `"hidden": true`.
+269 commands. Hidden commands and hidden options are omitted here (5 hidden commands); `cli.json` lists them with `"hidden": true`.
 
 Every command also accepts `-h, --help`.
 
@@ -123,6 +123,7 @@ Every command also accepts `-h, --help`.
   - [`synap session get`](#synap-session-get) — Show details for a specific focus session (works for project-scoped sessions)
   - [`synap session update`](#synap-session-update) — Update a focus session's progress, status, stage or goal
   - [`synap session close`](#synap-session-close) — End a focus session (proposal pack) and optionally attach a recap
+  - [`synap session reopen`](#synap-session-reopen) — Reopen an AI conversation in this terminal, the way its agent template on the pod says; a new command is run only once you accept it
   - [`synap session attach`](#synap-session-attach) — Attach a session to this terminal — all hub calls tag X-Session-Id until detached
   - [`synap session detach`](#synap-session-detach) — Remove the active session from this terminal
   - [`synap session current`](#synap-session-current) — Show the active session for this terminal (SYNAP_SESSION_ID, Claude-session lens, or .synap/lens.json)
@@ -1950,7 +1951,7 @@ synap session [options] [command]
 
 Manage focus sessions (goal-bound AI work rooms)
 
-Subcommands: [`start`](#synap-session-start), [`list`](#synap-session-list), [`get`](#synap-session-get), [`update`](#synap-session-update), [`close`](#synap-session-close), [`attach`](#synap-session-attach), [`detach`](#synap-session-detach), [`current`](#synap-session-current), [`evidence`](#synap-session-evidence), [`evaluate`](#synap-session-evaluate), [`wait`](#synap-session-wait), [`wait-on`](#synap-session-wait-on), [`post`](#synap-session-post)
+Subcommands: [`start`](#synap-session-start), [`list`](#synap-session-list), [`get`](#synap-session-get), [`update`](#synap-session-update), [`close`](#synap-session-close), [`reopen`](#synap-session-reopen), [`attach`](#synap-session-attach), [`detach`](#synap-session-detach), [`current`](#synap-session-current), [`evidence`](#synap-session-evidence), [`evaluate`](#synap-session-evaluate), [`wait`](#synap-session-wait), [`wait-on`](#synap-session-wait-on), [`post`](#synap-session-post)
 
 ## `synap session start`
 
@@ -2059,6 +2060,22 @@ End a focus session (proposal pack) and optionally attach a recap
 | `--json` | Output full pack (or close result) as JSON |  |
 | `--pod-url <url>` | Pod URL override |  |
 | `--api-key <key>` | API key override |  |
+
+## `synap session reopen`
+
+```
+synap session reopen [options]
+```
+
+Reopen an AI conversation in this terminal, the way its agent template on the pod says; a new command is run only once you accept it
+
+| Option | Description | Default |
+|---|---|---|
+| `--harness <type>` | The AI program's type on the pod (claude-code, codex, ...) (required) |  |
+| `--conversation <id>` | The conversation's id in that program (required) |  |
+| `--folder <path>` | The folder it ran in, on this computer (required) |  |
+| `--json` | Only say what would run: {ok, command, argv, folder, fingerprint, accepted} or {ok: false, refusal, line}. Runs and records nothing |  |
+| `--expect <fingerprint>` | Accept and run only the command with this fingerprint |  |
 
 ## `synap session attach`
 
