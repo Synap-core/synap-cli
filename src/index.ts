@@ -51,6 +51,7 @@ program
   .option("--as <duty>", "Give the agent this computer adds a duty of the pod's catalog, by slug or name (e.g. --as reviewer); one engine. List them: synap agents duties")
   .option("--duty <duty>", "The same as --as")
   .option("--json", "Print a JSON summary on stdout: {podUrl, connected, notApproved, failed, pairLink, exitCode}")
+  .option("--events", "For a program that runs this with no terminal: each step is one JSON line on stdout, and the person approves in a browser")
   .option("--no-waker", "Do not install the waker service (it wakes this computer's agents and adds the agents you add in pod admin)")
   .addHelpText("after", INIT_EXIT_HELP)
   .action(async (opts) => {
@@ -449,7 +450,13 @@ program
   .command("login")
   .description("Connect your Synap account (private templates) + your pods")
   .option("--reconnect [name]", "Re-authenticate a saved pod without re-entering its URL")
-  .action(async (opts: { reconnect?: string | boolean }) => {
+  .option("--events", "For a program that runs this with no terminal: sign in, then say the account's state and pods, one JSON line per step on stdout")
+  .action(async (opts: { reconnect?: string | boolean; events?: boolean }) => {
+    if (opts.events) {
+      const { loginEvents } = await import("./commands/login-events.js");
+      process.exitCode = await loginEvents();
+      return;
+    }
     const chalk = (await import("chalk")).default;
     const { listPodProfiles } = await import("./lib/pod.js");
 
@@ -1535,7 +1542,7 @@ waker
 
 waker
   .command("status")
-  .description("Show the waker service and what the pod says for this computer")
+  .description("Show the waker service, what the pod says for this computer, and whether each agent's program is found")
   .option("--json", "Output as JSON")
   .action(async (opts: { json?: boolean }) => {
     const { wakerStatusCommand } = await import("./commands/waker.js");
@@ -1696,6 +1703,19 @@ session
   .action(async (id: string, opts) => {
     const { closeSession } = await import("./commands/sessions.js");
     await closeSession(id, opts);
+  });
+
+session
+  .command("reopen")
+  .description("Reopen an AI conversation in this terminal, the way its agent template on the pod says; a new command is run only once you accept it")
+  .requiredOption("--harness <type>", "The AI program's type on the pod (claude-code, codex, ...)")
+  .requiredOption("--conversation <id>", "The conversation's id in that program")
+  .requiredOption("--folder <path>", "The folder it ran in, on this computer")
+  .option("--json", "Only say what would run: {ok, command, argv, folder, fingerprint, accepted} or {ok: false, refusal, line}. Runs and records nothing")
+  .option("--expect <fingerprint>", "Accept and run only the command with this fingerprint")
+  .action(async (opts) => {
+    const { reopenCommand } = await import("./commands/session-reopen.js");
+    process.exitCode = await reopenCommand(opts);
   });
 
 session

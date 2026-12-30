@@ -30,6 +30,7 @@ import fs from "node:fs";
 import path from "node:path";
 import YAML from "yaml";
 import { stripJsonc } from "./atomic-file.js";
+import { cliConfigFile } from "./cli-config.js";
 
 export type KeyRole = "person" | "agent";
 
@@ -264,7 +265,7 @@ export function collectKeyInventory(input: CollectInput): KeyInventory {
   const pod = norm(input.podUrl);
   const out: KeyLocation[] = [];
   const unchecked: UncheckedLocation[] = [];
-  const configFile = path.join(home, ".synap", "config.json");
+  const configFile = cliConfigFile(home);
   const cfgLabel = tildify(configFile, home);
   const cfgRead = readJsonObject(configFile);
   if (!cfgRead.ok) unchecked.push({ tool: "Synap CLI", file: cfgLabel, reason: cfgRead.reason });

@@ -1035,7 +1035,8 @@ export function wakerNotSupportedMessage(platform: string, spec: Pick<import("./
   );
 }
 
-async function computerOfThisPod(): Promise<{ podUrl: string; computerKey: string }> {
+/** This computer on its pod, with its own key. THROWS when it is not enrolled. */
+export async function computerOfThisPod(): Promise<{ podUrl: string; computerKey: string }> {
   const { resolveHubConfig } = await import("../lib/hub-client.js");
   const { ensureComputerEnrolled } = await import("../lib/device-connect.js");
   const cfg = await resolveHubConfig();
@@ -1212,6 +1213,43 @@ export function unitExecStart(unit: string): string[] {
   return [...line.matchAll(/"((?:[^"\\]|\\.)*)"|(\S+)/g)].map((m) =>
     (m[1] ?? m[2]).replace(/\\(.)/g, "$1").replace(/%%/g, "%").replace(/\$\$/g, "$")
   );
+}
+
+/** The value of one `Environment=` name of a unit, unquoted the way `systemdWord` quotes it (no `$` there), or undefined. */
+export function unitEnvironment(unit: string, name: string): string | undefined {
+  for (const m of unit.matchAll(/^Environment=(?:"((?:[^"\\]|\\.)*)"|(\S+))\s*$/gm)) {
+    const pair = (m[1] ?? m[2]!).replace(/\\(.)/g, "$1").replace(/%%/g, "%");
+    if (pair.startsWith(`${name}=`)) return pair.slice(name.length + 1);
+  }
+  return undefined;
+}
+
+/**
+ * Where the waker looks for its agents' programs: the PATH its installed
+ * service runs with, or, with no service here, the one an install from this
+ * terminal would give it. THROWS when the service file cannot be read.
+ */
+export async function wakerSearchPath(home: string, platform: NodeJS.Platform, env: NodeJS.ProcessEnv = process.env): Promise<string> {
+  const file = wakerServiceFile(home, platform);
+  if (file) {
+    const text = fs.readFileSync(file, "utf8");
+    const { parsePlist } = await import("./worker-service.js");
+    const own = platform === "darwin" ? parsePlist(text).searchPath : unitEnvironment(text, "PATH");
+    if (own) return own;
+  }
+  return buildWakerServiceSpec({}, { home, nodePath: process.execPath, synapPath: "", searchPath: env.PATH }).environment.PATH!;
+}
+
+/** The agents saved here for this pod, each with its program type (a client's key is saved under its type). */
+async function agentsSavedFor(podUrl: string): Promise<import("../lib/agent-programs.js").SavedAgent[]> {
+  const { getAgent } = await import("../lib/agents-config.js");
+  const { getSurfaceAgentKey } = await import("../lib/pod.js");
+  const norm = (u: string) => u.replace(/\/+$/, "");
+  return [...savedAgentsById().values()].flatMap((name) => {
+    const named = getAgent(name);
+    if (named) return named.podUrl && norm(named.podUrl) !== norm(podUrl) ? [] : [{ name, type: named.agentType ?? null }];
+    return getSurfaceAgentKey(name as import("../lib/pod.js").SurfaceName, podUrl) ? [{ name, type: name }] : [];
+  });
 }
 
 /** The waker's service file when it is installed here (launchd plist, systemd unit), else null. */
@@ -1608,12 +1646,23 @@ export async function wakerStatusCommand(opts: { json?: boolean }): Promise<void
         : null;
   const serviceName = deps.platform === "linux" ? WAKER_UNIT : WAKER_LABEL;
   let pod: { wakesAgents: boolean; agents: number; computer: string | null } | { error: string };
+  // Each agent saved here and whether its program is found; the reason when it could not be looked at.
+  let programs: import("../lib/agent-programs.js").AgentProgram[] | { error: string };
   try {
     const { podUrl, computerKey } = await computerOfThisPod();
     const list = await fetchWakeList(podUrl, computerKey);
     pod = { wakesAgents: list.wakesAgents, agents: list.agents.length, computer: list.computer.name };
+    try {
+      const { agentPrograms } = await import("../lib/agent-programs.js");
+      const { fetchAgentTemplateList } = await import("../lib/host/agent-add.js");
+      const templates = await fetchAgentTemplateList({ podUrl, computerKey, fetchImpl: fetch });
+      programs = agentPrograms(await agentsSavedFor(podUrl), templates, await wakerSearchPath(deps.home, deps.platform));
+    } catch (err) {
+      programs = { error: (err as Error).message };
+    }
   } catch (err) {
     pod = { error: (err as Error).message };
+    programs = pod;
   }
   // The running waker wrote its version at start; the installed one is read from the service's own synap, now.
   const runningVersion = state ? readWakerRunningVersion(deps.home) : null;
@@ -1626,7 +1675,7 @@ export async function wakerStatusCommand(opts: { json?: boolean }): Promise<void
   } catch {
   }
   const stale = runningVersion ? staleWakerLine(runningVersion, installedVersion) : null;
-  const out = { service: state ? { state: state.state ?? "loaded", pid: state.pid ?? null } : null, runningVersion, installedVersion, stale: stale !== null, pod };
+  const out = { service: state ? { state: state.state ?? "loaded", pid: state.pid ?? null } : null, runningVersion, installedVersion, stale: stale !== null, pod, programs };
   if (opts.json) return void console.log(JSON.stringify(out, null, 2));
   console.log(state ? `Service: ${serviceName} ${state.state ?? "loaded"}${state.pid ? ` (pid ${state.pid})` : ""}` : "Service: not installed (`synap waker install`)");
   if (stale) console.log(`Version: ${stale}`);
@@ -1636,6 +1685,8 @@ export async function wakerStatusCommand(opts: { json?: boolean }): Promise<void
       ? `Pod: could not be read: ${pod.error}`
       : `Pod: "Wakes agents" ${pod.wakesAgents ? "on" : "off"} for ${pod.computer ?? "this computer"}; ${pod.agents} agent(s) to wake now`
   );
+  if (!("error" in programs)) for (const p of programs) console.log(`Agent ${p.agent}: ${p.line}`);
+  else if (!("error" in pod)) console.log(`Agents: their programs could not be checked: ${programs.error}`);
 }
 
 export async function wakerUninstallCommand(): Promise<void> {
