@@ -4,11 +4,11 @@
  * Subcommands: rotate
  */
 
-import { writeFileAtomic, writeSecretFile, ensureSecretDir } from "../lib/atomic-file.js";
+import { writeSecretFile, ensureSecretDir } from "../lib/atomic-file.js";
+import { cliConfigFile, updateCliConfig } from "../lib/cli-config.js";
 import { redactKey } from "../lib/mcp-snippets.js";
 import chalk from "chalk";
 import ora from "ora";
-import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { resolveHubConfig, hubPost, HubError, renderHubError } from "../lib/hub-client.js";
@@ -26,21 +26,15 @@ interface RotateCliResponse {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-const CONFIG_FILE = path.join(os.homedir(), ".synap", "config.json");
+const CONFIG_FILE = cliConfigFile();
 
 function updateConfigKey(newApiKey: string): void {
-  const raw = fs.readFileSync(CONFIG_FILE, "utf-8");
-  const config = JSON.parse(raw) as Record<string, unknown>;
-
-  const activePod = config.activePod as string | undefined;
-  const pods = config.pods as Record<string, Record<string, unknown>> | undefined;
-
-  if (activePod && pods && pods[activePod]) {
-    pods[activePod].hubApiKey = newApiKey;
-    config.pods = pods;
-  }
-
-  writeFileAtomic(CONFIG_FILE, JSON.stringify(config, null, 2), { mode: 0o600 });
+  updateCliConfig<{ activePod?: string; pods?: Record<string, { hubApiKey?: string }> }>((config) => {
+    const pod = config.activePod ? config.pods?.[config.activePod] : undefined;
+    // The old key is already revoked: say so, and the caller keeps the new one in a file.
+    if (!pod) throw new Error(`no active pod profile in ${CONFIG_FILE}`);
+    pod.hubApiKey = newApiKey;
+  }, CONFIG_FILE);
 }
 
 // ── Public: keysRotate ────────────────────────────────────────────────────────

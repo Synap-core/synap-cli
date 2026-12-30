@@ -16,6 +16,7 @@ import { log } from "../utils/logger.js";
 import { listPodProfiles } from "../lib/pod.js";
 import { TARGETS } from "../lib/targets.js";
 import { hubGet, resolveHubConfig } from "../lib/hub-client.js";
+import { cliConfigFile } from "../lib/cli-config.js";
 
 
 
@@ -211,7 +212,7 @@ function detectGrok(urlToProfile: Record<string, string>): SurfaceStatus {
 // override (surfaces.raycast); falls back to activePod if not set.
 function detectRaycast(urlToProfile: Record<string, string>): SurfaceStatus {
   try {
-    const configPath = path.join(os.homedir(), ".synap", "config.json");
+    const configPath = cliConfigFile();
     if (!fs.existsSync(configPath)) return { label: "Raycast", configured: false };
     const raw = JSON.parse(fs.readFileSync(configPath, "utf-8")) as {
       activePod?: string;
