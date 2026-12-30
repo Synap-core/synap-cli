@@ -31,7 +31,7 @@ You build the surfaces the user sees: views over their data, bento dashboards, f
 
 ## Apps are views of pod state
 
-Model first, UI second. An app built on the pod never hard-codes a status, a status order, a stage or step list, or a status colour: it reads them from `flow.of` (tRPC `flow.of`, Hub `GET /api/hub/flow`, MCP `synap_get_flow`): the kind's lifecycle in order, the playbook stage that owns each status, the things in each with who works them and their next step. A thing's own status and what holds it up come from `statusOf` (`GET /api/hub/orient?statusOf=<id>`). Moving work is a pod write (status move, session or playbook action), never app-local state. For any new use case, consolidate the operation first (workspace, kinds, lifecycles, relations, linked playbooks), then draw the UI as a representation of it. Load `rules/apps-are-views-of-pod-state` (founder, 6 Nov 2026).
+Model first, UI second. An app built on the pod never hard-codes a status, a status order, a stage or step list, or a status colour: it reads them from `flow.of` (tRPC `flow.of`, Hub `GET /api/hub/flow`, MCP `synap_get_flow`): the kind's lifecycle in order, the playbook stage that owns each status, the things in each with who works them and their next step. A thing's own status and what holds it up come from `statusOf` (`GET /api/hub/orient?statusOf=<id>`). Moving work is a pod write (status move, session or playbook action), never app-local state. For any new use case, consolidate the operation first (workspace, kinds, lifecycles, relations, linked playbooks), then draw the UI as a representation of it.
 
 ## Before you build anything
 
@@ -60,9 +60,9 @@ The cell catalog (`synap_list_cells`) is the source of truth for which cells are
 
 "Build me an app for my lead pipeline", "a UI for this process", "a dashboard for Win a deal": when the work is a playbook over a kind, call **`synap_propose_app_from_playbook { playbookId }`** (group `build`) before composing anything by hand.
 
-- It reads the facts (the playbook, the kind it works, the kind's declared lifecycle, the states its stages own) and files **ONE proposal** holding: the kind's `pipeline` view, a bento over the same kind, a generated board cell that reads `flow.of` (columns = states in declared order, headed by the stage that owns each; moves are governed `update_entity` writes), and that cell on the playbook's own page (`detail`). Nothing is created until the person approves it: `proposed` is success, pass on `reviewUrl`.
+- It reads the facts (the playbook, the kind it works, the kind's declared lifecycle, the states its stages own) and files **ONE proposal** holding: the kind's `pipeline` view, a bento over the same kind, a generated board cell that reads `flow.of` (columns = states in declared order, headed by the stage that owns each; moves are governed `update_entity` writes), that cell on the playbook's own page (`detail`), and the app's record (kind `app`, born `live`: it shows under pod admin › Apps › Made on your pod). Nothing is created until the person approves it: `proposed` is success, pass on `reviewUrl`.
 - Run it again any time: a part that exists is skipped (`alreadyExists`), a page that already shows something is never replaced (`leftOut`, with the call to do it by hand), and while the proposal is pending the same one comes back (`status: "duplicate"`).
-- Refused with the next step when a fact is missing: the playbook works no kind (`synap_update_playbook` its `subjectProfile`), or the kind declares no lifecycle (`synap_declare_lifecycle` first). Model first, UI second (`rules/apps-are-views-of-pod-state`).
+- Refused with the next step when a fact is missing: the playbook works no kind (`synap_update_playbook` its `subjectProfile`), or the kind declares no lifecycle (`synap_declare_lifecycle` first). Model first, UI second.
 
 Compose by hand only when the verb does not fit (no playbook, a kind's own card or dashboard, a view the bundle does not hold): `synap_create_view` (a `pipeline` needs `config.profileSlug`), `synap_update_view` (a bento's blocks), `synap_create_cell` + `synap_promote_cell_to_renderer` (the recipe in `system/surfaces/cell-authoring`), `synap_set_start_page`.
 
@@ -126,9 +126,9 @@ The `config` shape varies by view type — kanban needs `groupByField` (a proper
 
 - Create a view → `synap_create_view`.
 - A kind's lifecycle as a board → `synap_create_view` with `type: "pipeline"` and `config: { profileSlug }`. The columns are the kind's declared statuses, never config: a kind with no lifecycle is refused, so declare it first (`synap_declare_lifecycle`).
-- Change a view after create (rename it, a bento's `config.blocks`, a kanban's grouping) → `synap_update_view` with the whole new config. Each bento block is stored as `{ id, kind: "widget", widgetType, config, pos: { x, y, w, h } }` (a recipe's `{ key, config, x, y, w, h }` is `widgetType: key`, `pos: { x, y, w, h }`). Every cell you add or change is checked against the cell catalog before anything is filed (blocks kept unchanged are not); an agent's edit is a proposal.
+- Change a view after create (rename it, a bento's `config.blocks`, a kanban's grouping) → `synap_update_view` with the whole new config. Write each bento block as `{ id, kind: "cell", cellKey, props, pos: { x, y, w, h } }` (a recipe's `{ key, config, x, y, w, h }` is `cellKey: key`, `props: config`, `pos: { x, y, w, h }`); blocks stored in the older `{ kind: "widget", widgetType, config }` spelling still read. Every cell you add or change is checked against the cell catalog before anything is filed (blocks kept unchanged are not); an agent's edit is a proposal.
 - Whiteboard shapes → `synap_update_view_content`.
-- What a space opens on → `synap_set_start_page`: a cell `synap_list_cells` lists for that space, or a website `url` (with `podAppClientId` for a pod app).
+- What a space, a project or a goal opens on → `synap_set_start_page`: a view, a document (`documentId`), a cell `synap_list_cells` lists for that space, or a website `url` (with `podAppClientId` for a pod app; a space only).
 
 The Hub REST twins: `POST /views`, `PATCH /views/:viewId`, `POST /views/:viewId/arrange`.
 
@@ -151,12 +151,12 @@ POST /api/hub/views            // a bento is just a view with type="bento"
         "pos": { "x": 0, "y": 0, "w": 8, "h": 4 } },
       { "id": "b2", "kind": "entity", "entityId":   "<entityId>",
         "pos": { "x": 8, "y": 0, "w": 4, "h": 4 } },
-      { "id": "b3", "kind": "widget", "widgetType": "quick-access",
+      { "id": "b3", "kind": "cell", "cellKey": "quick-access",
         "pos": { "x": 0, "y": 4, "w": 6, "h": 2 },
-        "config": {} },
-      { "id": "b4", "kind": "widget", "widgetType": "stat-card",
+        "props": {} },
+      { "id": "b4", "kind": "cell", "cellKey": "stat-card",
         "pos": { "x": 6, "y": 4, "w": 6, "h": 2 },
-        "config": { "profileSlug": "note", "label": "Notes this week", "timePeriod": "week" } }
+        "props": { "profileSlug": "note", "label": "Notes this week", "timePeriod": "week" } }
     ]
   }
 }
@@ -166,7 +166,7 @@ Block kinds:
 
 - `view` — embeds a saved view by `viewId`
 - `entity` — renders an entity card for a specific `entityId`
-- `widget` — renders a catalog cell by `widgetType` (a key from `synap_list_cells`) with `config`; `pos` places every block
+- `cell` — renders a catalog cell by `cellKey` (a key from `synap_list_cells`) with `props`; `pos` places every block. The older spelling `{kind: "widget", widgetType, config}` still reads and renders (`readLegacyBlock`, `packages/types/src/blocks/index.ts`; `BentoBlockSchema` accepts both), and stored bentos hold it, so keep it when you edit a block that has it.
 
 Full cell catalog in **`widget-catalog.md`**. Layout patterns in **`bento-recipes.md`**.
 
@@ -226,11 +226,7 @@ The canonical flow:
 
 Before proposing a new workspace, ask: does one of the user's existing workspaces fit? A "Content" workspace and a "Writing" workspace are the same lens. Adding a view to the existing workspace is almost always better than creating a new one.
 
-Create new when:
-
-- The user explicitly asks for it ("new workspace for…")
-- The data and access patterns are genuinely orthogonal to existing workspaces
-- A different team/collaborator set makes sense
+Propose one only when the space test holds (`workspace-design`). When the person asks for one that fails it, say which space already fits, and why.
 
 Otherwise: add a view, add a bento block, add properties — don't multiply workspaces.
 
