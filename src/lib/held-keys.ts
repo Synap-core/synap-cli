@@ -13,9 +13,8 @@
  * ignores `held` anyway). A key is only ever sent to the pod it was saved for.
  */
 
-import os from "node:os";
-import path from "node:path";
 import { readJsonStrict } from "./atomic-file.js";
+import { cliConfigFile } from "./cli-config.js";
 
 export interface HeldKey {
   keyId: string;
@@ -120,7 +119,7 @@ export async function collectHeldKeys(
 ): Promise<HeldKey[]> {
   let cfg: RawConfig | null;
   try {
-    cfg = (deps.readConfig ?? (() => readJsonStrict<RawConfig>(path.join(os.homedir(), ".synap", "config.json"))))();
+    cfg = (deps.readConfig ?? (() => readJsonStrict<RawConfig>(cliConfigFile())))();
   } catch {
     return [];
   }
