@@ -148,6 +148,8 @@ export interface AgentTemplateWake {
   wake: AgentWakeSpec | null;
   /** Where its program reads MCP servers (`spec.mcp`); absent/`null` = it declares none. */
   mcp?: AgentMcpSpec | null;
+  /** `spec.run` as served, not checked yet (`parseRunSpec`, where the engine is resolved); absent = none. */
+  run?: unknown;
 }
 
 /**
@@ -164,7 +166,7 @@ export function readAgentTemplateWake(
   if (!dir || !fs.existsSync(dir)) return null;
   for (const file of fs.readdirSync(dir).sort()) {
     if (!/\.agent\.ya?ml$/.test(file)) continue;
-    let doc: AgentManifest & { spec?: { wake?: unknown; mcp?: unknown } };
+    let doc: AgentManifest & { spec?: { wake?: unknown; mcp?: unknown; run?: unknown } };
     try {
       doc = parseYaml(fs.readFileSync(path.join(dir, file), "utf8")) as typeof doc;
     } catch {
@@ -185,7 +187,7 @@ export function readAgentTemplateWake(
     const params =
       raw.params && typeof raw.params === "object" ? (raw.params as AgentWakeSpec["params"]) : {};
     const strip = Array.isArray(raw.env?.strip) ? raw.env!.strip.filter((s): s is string => typeof s === "string") : [];
-    return { slug, harness, wake: { program: raw.program, args: args as string[], params, envStrip: strip }, mcp };
+    return { slug, harness, wake: { program: raw.program, args: args as string[], params, envStrip: strip }, mcp, ...(doc.spec?.run == null ? {} : { run: doc.spec.run }) };
   }
   return null;
 }

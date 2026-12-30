@@ -58,6 +58,8 @@ export interface ServedAgentTemplate {
   mcp: unknown;
   requires: { login?: { program: string; args: string[]; okExit: number } } | null;
   wake: { program?: string } | null;
+  /** How long one run of its wake may last (`runTimeLimitMs`). */
+  timeoutSeconds?: unknown;
   launch?: { program?: string } | null;
 }
 
