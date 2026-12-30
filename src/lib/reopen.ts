@@ -14,7 +14,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { commandHash, compareCommandPin, officialOnPod, writeCommandPin, type CommandPin } from "./command-pin.js";
+import { commandHash, compareCommandPin, writeCommandPin, type CommandPin } from "./command-pin.js";
 import { findOnPath } from "./find-on-path.js";
 import type { ServedAgentTemplate } from "./host/agent-add.js";
 
@@ -162,7 +162,8 @@ export function planReopen(t: ServedAgentTemplate, input: ReopenInput, c: Reopen
     pinnedAt: new Date().toISOString(),
   };
   const pin = readPin(reopenPinPath(c.home, t.slug));
-  const recorded = pin && compareCommandPin(pin, want, () => officialOnPod({ source: "pod", version: t.version, official: t.official }));
+  // No template update answers for the person: they are at the screen, so any change asks (a wake has its own rule).
+  const recorded = pin && compareCommandPin(pin, want);
   const accepted = recorded !== null && recorded !== "changed";
   const argv = [programPath, ...recipe.args.map((a) => a.replace(/\{id\}/g, () => input.conversation))];
   return {

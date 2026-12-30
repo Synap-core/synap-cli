@@ -174,13 +174,13 @@ describe("planReopen: a yes is for one recipe", () => {
     expect(plan({}, {}, `${path.join(home, "planted")}:${bin}`).plan).toMatchObject({ accepted: false, argv: [path.join(home, "planted", "ai"), "--resume", ID] });
   });
 
-  it("new arguments follow only an official template's own update, and never another program", () => {
+  it("asks again even when an official template's own update changes it; a new version alone does not", () => {
     const more = { idPattern: UUID, args: ["resume", "{id}"] };
     accept();
-    expect(plan({ reopen: more, version: "1.1.0" }).plan.accepted).toBe(true);
-    expect(plan({ reopen: more }).plan.accepted).toBe(false); // edited on the pod: no new version
-    expect(plan({ reopen: more, version: "1.1.0", official: false }).plan.accepted).toBe(false);
+    for (const over of [{ version: "1.1.0", official: true }, { version: "1.1.0", official: false }, {}])
+      expect(plan({ reopen: more, ...over }).plan).toMatchObject({ accepted: false, was: `${path.join(bin, "ai")} --resume {id}` });
     expect(plan({ launch: { program: "sh" }, version: "1.1.0" }).plan.accepted).toBe(false);
+    expect(plan({ version: "1.1.0" }).plan.accepted).toBe(true);
   });
 
   it("a yes for a wake is not a yes for a reopen, nor the other way round", () => {

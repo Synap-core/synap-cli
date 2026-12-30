@@ -62,7 +62,6 @@ export interface ServedAgentTemplate {
   /** How its program reopens a conversation (`lib/reopen.ts` checks it; never trusted as it comes). */
   reopen?: unknown;
   version?: string | null;
-  official?: boolean;
 }
 
 /** What an `agent_add` needs on this computer (`liveAgentAddContext`; fakes in tests). */
