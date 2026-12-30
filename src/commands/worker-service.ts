@@ -249,6 +249,8 @@ export interface ParsedPlist {
   programArguments: string[];
   agent?: string;
   logPath?: string;
+  /** The PATH the service runs with. */
+  searchPath?: string;
 }
 
 /** Reads what this command needs from a worker plist, ours or one made by hand. */
@@ -262,7 +264,7 @@ export function parsePlist(text: string): ParsedPlist {
   const i = programArguments.indexOf("--agent");
   const inline = programArguments.find((a) => a.startsWith("--agent="));
   const agent = i >= 0 ? programArguments[i + 1] : inline?.slice("--agent=".length);
-  return { label: keyString("Label"), programArguments, agent, logPath: keyString("StandardOutPath") };
+  return { label: keyString("Label"), programArguments, agent, logPath: keyString("StandardOutPath"), searchPath: keyString("PATH") };
 }
 
 // ─── launchctl ────────────────────────────────────────────────────────────────

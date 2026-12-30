@@ -3642,7 +3642,7 @@
             "path": "synap waker status",
             "name": "status",
             "usage": "[options]",
-            "description": "Show the waker service and what the pod says for this computer",
+            "description": "Show the waker service, what the pod says for this computer, and whether each agent's program is found",
             "hidden": false,
             "arguments": [],
             "options": [

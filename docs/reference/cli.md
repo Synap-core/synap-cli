@@ -111,7 +111,7 @@ Every command also accepts `-h, --help`.
   - [`synap worker uninstall`](#synap-worker-uninstall) — Remove the agent's login service from this Mac (needs --agent)
 - [`synap waker`](#synap-waker) — Start this computer's agents when work is handed to them (the pod's "Wakes agents")
   - [`synap waker install`](#synap-waker-install) — Run the waker as a service (launchd on a Mac, systemd on Linux); opens pod admin when "Wakes agents" is off
-  - [`synap waker status`](#synap-waker-status) — Show the waker service and what the pod says for this computer
+  - [`synap waker status`](#synap-waker-status) — Show the waker service, what the pod says for this computer, and whether each agent's program is found
   - [`synap waker restart`](#synap-waker-restart) — Restart the waker's service on the synap installed now (waits for work it started; --now restarts anyway)
   - [`synap waker uninstall`](#synap-waker-uninstall) — Remove the waker's service from this computer
 - [`synap box`](#synap-box) — Run scripts in fresh isolated boxes on this computer (run box provisioner)
@@ -1881,7 +1881,7 @@ Run the waker as a service (launchd on a Mac, systemd on Linux); opens pod admin
 synap waker status [options]
 ```
 
-Show the waker service and what the pod says for this computer
+Show the waker service, what the pod says for this computer, and whether each agent's program is found
 
 | Option | Description | Default |
 |---|---|---|

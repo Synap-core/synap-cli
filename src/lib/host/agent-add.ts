@@ -123,6 +123,16 @@ export async function fetchAgentTemplate(
   return body.template;
 }
 
+/** The fields of a lean template this CLI reads: what names the agent types, and the program. */
+export interface ServedAgentTemplateLean {
+  slug: string;
+  name: string;
+  harness: string;
+  aliases: string[];
+  detect: { bins?: string[] } | null;
+  wake: { program?: string } | null;
+}
+
 /**
  * The installed templates, lean, read with the same key (`GET /api/hub/agent-templates`):
  * slug, harness and aliases are what names the agent types. THROWS when it cannot be read
@@ -130,7 +140,7 @@ export async function fetchAgentTemplate(
  */
 export async function fetchAgentTemplateList(
   c: Pick<AgentAddContext, "podUrl" | "computerKey" | "fetchImpl">
-): Promise<Array<{ slug: string; harness: string; aliases: string[] }>> {
+): Promise<ServedAgentTemplateLean[]> {
   const res = await c.fetchImpl(`${podBase(c.podUrl)}/api/hub/agent-templates`, {
     method: "GET",
     headers: { Authorization: `Bearer ${c.computerKey}` },
@@ -146,10 +156,21 @@ export async function fetchAgentTemplateList(
     throw new Error("the pod's answer is not JSON");
   }
   if (!Array.isArray(body.templates)) throw new Error("the pod's answer carries no templates");
-  return body.templates.flatMap((t: { slug?: unknown; harness?: unknown; aliases?: unknown }) =>
-    typeof t?.slug === "string" && typeof t.harness === "string"
-      ? [{ slug: t.slug, harness: t.harness, aliases: Array.isArray(t.aliases) ? t.aliases.filter((a): a is string => typeof a === "string") : [] }]
-      : []
+  const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((a): a is string => typeof a === "string") : []);
+  return body.templates.flatMap(
+    (t: { slug?: unknown; name?: unknown; harness?: unknown; aliases?: unknown; detect?: { bins?: unknown } | null; wake?: { program?: unknown } | null }) =>
+      typeof t?.slug === "string" && typeof t.harness === "string"
+        ? [
+            {
+              slug: t.slug,
+              name: typeof t.name === "string" && t.name ? t.name : t.slug,
+              harness: t.harness,
+              aliases: strings(t.aliases),
+              detect: t.detect ? { bins: strings(t.detect.bins) } : null,
+              wake: typeof t.wake?.program === "string" ? { program: t.wake.program } : null,
+            },
+          ]
+        : []
   );
 }
 
