@@ -443,7 +443,7 @@ export interface ResolveCellCodeFilesResult {
  *
  * A cell declaring `rendererType: "mcp-app"` is built `--self-contained`
  * instead, whatever `bundleDeps` says: its `code` is the complete HTML document
- * a foreign MCP-Apps host loads verbatim (React, CSS and brand fonts inlined),
+ * a foreign MCP-Apps host loads verbatim (React and CSS inlined),
  * and its `deps` is `{}` — that host's CSP admits no esm.sh, so an author
  * `deps` on such a cell is refused rather than shipped inert.
  */

@@ -6,9 +6,9 @@
  *
  * Fixtures are written to a tmpdir (not `test/fixtures/`): they need a
  * `node_modules/react` the CLI does not depend on, and `*.js` is gitignored
- * here. The stub-React tests always run; the real-React and real-fonts tests
- * resolve the sibling synap-app checkout and are skipped (never vacuously
- * green) when it is absent — the `it.runIf` shape of
+ * here. The stub-React tests always run; the real-React tests resolve the
+ * sibling synap-app checkout and are skipped (never vacuously green) when it
+ * is absent — the `it.runIf` shape of
  * `frame-import-map-parity.test.ts`.
  *
  * What this does NOT cover: that a host actually renders the document (no
@@ -37,9 +37,7 @@ const REAL_REACT_DOM = join(
   SYNAP_APP,
   "node_modules/.pnpm/react-dom@19.2.3_react@19.2.3/node_modules/react-dom",
 );
-const REAL_TOKENS = join(SYNAP_APP, "packages/core/design-tokens");
 const hasRealReact = existsSync(REAL_REACT) && existsSync(REAL_REACT_DOM);
-const hasRealTokens = existsSync(join(REAL_TOKENS, "src/generated/fonts-css.ts"));
 
 const CSS_MARKER = "synap-probe-card";
 const REACT_STUB_MARKER = "__react_stub_marker__";
@@ -50,7 +48,7 @@ function write(path: string, content: string) {
 }
 
 /** A cell project: an entry importing a stylesheet and React. */
-function project(opts: { realReact?: boolean; realTokens?: boolean } = {}) {
+function project(opts: { realReact?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "synap-self-contained-"));
   write(join(dir, "package.json"), JSON.stringify({ name: "probe-cell", private: true }));
   write(
@@ -84,10 +82,6 @@ import { createElement } from "react";
 export default function Card() { return createElement("div", { className: "${CSS_MARKER}" }); }
 `,
     );
-  }
-  if (opts.realTokens) {
-    mkdirSync(join(nm, "@synap-core"), { recursive: true });
-    symlinkSync(REAL_TOKENS, join(nm, "@synap-core/design-tokens"));
   }
   return { dir, entry: join(dir, "entry.tsx") };
 }
@@ -140,15 +134,6 @@ describe("cell build --self-contained (stub React)", () => {
     expect(externalReferences(sample).length).toBe(5);
   });
 
-  it("omits the brand faces when design-tokens does not resolve, and --fonts makes that an error", async () => {
-    const { entry } = project();
-    const html = (await buildCellFromSource(entry, { selfContained: true })).code;
-    expect(html).not.toContain("@font-face");
-    await expect(
-      buildCellFromSource(entry, { selfContained: true, fonts: true }),
-    ).rejects.toThrow(/@synap-core\/design-tokens\/fonts does not resolve/);
-  });
-
   it("refuses --deps (nothing resolves via esm.sh in this mode)", async () => {
     const { entry } = project();
     await expect(
@@ -160,8 +145,7 @@ describe("cell build --self-contained (stub React)", () => {
 describe("wrapSelfContainedHtml", () => {
   // esbuild already escapes `</style` / `</script` inside the strings it emits
   // (so the end-to-end test above cannot tell whether the wrapper does); this
-  // pins the wrapper's own escape for text esbuild did not produce — e.g. the
-  // prepended font CSS.
+  // pins the wrapper's own escape for text esbuild did not produce.
   it("escapes raw closing tags so inlined text cannot end its element early", () => {
     const html = wrapSelfContainedHtml({
       css: 'a::after{content:"</style><b>"}',
@@ -185,26 +169,6 @@ describe.runIf(hasRealReact)("cell build --self-contained (real React 19 from sy
     // react-dom carries `</script>`-shaped strings; only the closing tag may remain
     expect(html.match(/<\/script/gi)).toHaveLength(1);
     expect(externalReferences(html)).toEqual([]);
-  });
-});
-
-describe.runIf(hasRealTokens)("cell build --self-contained (real @synap-core/design-tokens/fonts)", () => {
-  it("prepends the inlined brand faces before the cell's own CSS", async () => {
-    const { entry } = project({ realTokens: true });
-    const html = (await buildCellFromSource(entry, { selfContained: true })).code;
-    const style = styleOf(html);
-    expect(style).toMatch(/font-family:\s*"Fraunces"/);
-    expect(style).toMatch(/font-family:\s*"DM Sans"/);
-    expect(style).toContain("data:font/woff2;base64,");
-    expect(style).not.toMatch(/googleapis|gstatic/);
-    expect(style.indexOf("@font-face")).toBeLessThan(style.indexOf(CSS_MARKER));
-    expect(externalReferences(html)).toEqual([]);
-  });
-
-  it("fonts:false skips them", async () => {
-    const { entry } = project({ realTokens: true });
-    const html = (await buildCellFromSource(entry, { selfContained: true, fonts: false })).code;
-    expect(html).not.toContain("@font-face");
   });
 });
 

@@ -54,18 +54,16 @@
  *   - `--self-contained` mode (an `rendererType: "mcp-app"` cell — a foreign
  *     MCP-Apps host loads ONE sandboxed HTML document whose CSP admits no
  *     esm.sh, no Google Fonts, no host-supplied React): NOTHING is external —
- *     React included. Imported CSS is collected and inlined in `<style>`, the
- *     brand faces (`@synap-core/design-tokens/fonts`, base64 woff2) are
- *     prepended when they resolve from the entry's package, and the result is
- *     wrapped into a complete HTML document whose inline `<script
- *     type="module">` is the bundle. The output (the cell `code`) IS that
+ *     React included. Imported CSS is collected and inlined in `<style>`, and
+ *     the result is wrapped into a complete HTML document whose inline `<script
+ *     type="module">` is the bundle. No fonts are added: the design tokens
+ *     name system fonts. The output (the cell `code`) IS that
  *     document; `deps` is always `{}`. The entry is the document's only script,
  *     so it must mount itself (a `#root` element is provided).
  */
 
 import { readFileSync, writeFileSync, existsSync } from "fs";
 import { dirname, resolve, basename } from "path";
-import { runInNewContext } from "vm";
 import { log } from "../utils/logger.js";
 import {
   resolveHubConfig,
@@ -149,8 +147,6 @@ export interface CellBuildOpts {
   bundleDeps?: boolean;
   /** One complete HTML document, nothing external (an `mcp-app` cell). */
   selfContained?: boolean;
-  /** `--self-contained` only: `false` skips the brand faces; `true` requires them. */
-  fonts?: boolean;
   name?: string;
   typeKey?: string;
   deps?: string;
@@ -447,41 +443,6 @@ export async function bundleWithEsbuild(
   return { code, externals: Array.from(externalSet).sort(), css: "" };
 }
 
-/** The `@synap-core/design-tokens` export that carries the inlined brand faces. */
-export const FONTS_MODULE = "@synap-core/design-tokens/fonts";
-
-/**
- * `SYNAP_FONT_FACE_CSS`, resolved from `fromDir` the way the entry's own
- * imports resolve — or `null` when the package is not reachable from there.
- * The module is TypeScript source (the package ships `src/`), so it is run
- * through esbuild and evaluated in an empty VM context rather than imported.
- */
-export async function resolveFontFaceCss(fromDir: string): Promise<string | null> {
-  const esbuild = await loadEsbuild();
-  let text: string;
-  try {
-    const r = await esbuild.build({
-      stdin: {
-        contents: `export { SYNAP_FONT_FACE_CSS } from ${JSON.stringify(FONTS_MODULE)};`,
-        resolveDir: fromDir,
-        loader: "ts",
-      },
-      bundle: true,
-      format: "cjs",
-      platform: "neutral",
-      write: false,
-      logLevel: "silent",
-    });
-    text = r.outputFiles[0]?.text ?? "";
-  } catch {
-    return null;
-  }
-  const mod: { exports: Record<string, unknown> } = { exports: {} };
-  runInNewContext(text, { module: mod, exports: mod.exports });
-  const css = mod.exports.SYNAP_FONT_FACE_CSS;
-  return typeof css === "string" && css.length > 0 ? css : null;
-}
-
 /**
  * Wrap a self-contained bundle into the complete HTML document an MCP-Apps
  * host loads verbatim. `</style` / `</script` are escaped so inlined text can
@@ -530,7 +491,6 @@ export async function buildCellFromSource(
     bundleDeps?: boolean;
     deps?: string;
     selfContained?: boolean;
-    fonts?: boolean;
   } = {}
 ): Promise<BuiltCell> {
   // Bundling is the default: it is the only shape the frame accepts.
@@ -544,20 +504,7 @@ export async function buildCellFromSource(
       );
     }
     const { code: js, css } = await bundleWithEsbuild(entry, { selfContained: true });
-    let fontCss = "";
-    if (opts.fonts !== false) {
-      const resolved = await resolveFontFaceCss(dirname(entry));
-      if (resolved) fontCss = resolved;
-      else if (opts.fonts === true) {
-        throw new CellBundleError(
-          `--fonts: ${FONTS_MODULE} does not resolve from ${dirname(entry)} — add @synap-core/design-tokens to the cell's package.`
-        );
-      }
-    }
-    const code = wrapSelfContainedHtml({
-      js,
-      css: [fontCss, css].filter(Boolean).join("\n"),
-    });
+    const code = wrapSelfContainedHtml({ js, css });
     return { code, deps: {}, externals: [] };
   }
 
@@ -738,7 +685,6 @@ export async function cellBuild(
       bundleDeps: opts.bundleDeps !== false,
       deps: opts.deps,
       selfContained: opts.selfContained,
-      fonts: opts.fonts,
     });
 
     // Write output file
