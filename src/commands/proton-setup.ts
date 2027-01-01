@@ -75,6 +75,7 @@ import {
   type GovernancePreset,
 } from "../lib/targets.js";
 import { log, banner } from "../utils/logger.js";
+import { sayGuidesOff } from "../lib/guides-off.js";
 
 export interface ProtonSetupOpts {
   /** Saved pod profile to connect the bridge to (separate from the global CLI pod). */
@@ -562,6 +563,7 @@ async function applyBridgeCapability(
     spinner.succeed(
       `Capability provisioned: ${res.capabilityKey ?? "?"} (${vaultRef ? "vault + " : ""}${tools} tool, ${skills} skill)`
     );
+    sayGuidesOff(res, cfg);
     return { vaultRef, secretId };
   } catch (err) {
     const msg = (err as Error).message;

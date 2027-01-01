@@ -49,6 +49,7 @@ import {
   type MergeCatalogResult,
 } from "@synap-core/workspace-templates";
 import { log, banner } from "../utils/logger.js";
+import { readGuidesOff, sayGuidesOff } from "../lib/guides-off.js";
 import {
   resolveHubConfig,
   hubPost,
@@ -775,6 +776,7 @@ export async function launch(opts: {
     onto?: string;
     proposalId?: string;
     error?: string;
+    guidesOff?: unknown;
   }> = [];
 
   // Authed detail fetches (private CP-only templates) need the Bearer token.
@@ -842,19 +844,21 @@ export async function launch(opts: {
       const ws = res.workspace as
         | { status?: string; workspaceId?: string; onto?: string }
         | undefined;
+      const guidesOff = readGuidesOff(res).length > 0 ? { guidesOff: res.guidesOff } : {};
       if (ws?.status === "composed") {
         const onto = ws.onto ? String(ws.onto) : undefined;
         s.succeed(`${name} — layered onto its base workspace`);
-        results.push({ slug, name, outcome: "composed", source, workspaceId: ws.workspaceId, onto });
+        results.push({ slug, name, outcome: "composed", source, workspaceId: ws.workspaceId, onto, ...guidesOff });
       } else if (ws?.status === "created") {
         s.succeed(`${name} ready`);
-        results.push({ slug, name, outcome: "created", source, workspaceId: ws.workspaceId });
+        results.push({ slug, name, outcome: "created", source, workspaceId: ws.workspaceId, ...guidesOff });
       } else {
         // No workspace in the response and not proposed — report it, don't
         // silently count it as a success.
         s.fail(`${name} — pod returned no workspace`);
         results.push({ slug, name, outcome: "failed", source, error: "no workspace in response" });
       }
+      if (!opts.json) sayGuidesOff(res, cfg);
     } catch (e) {
       s.stop();
       log.error(`${name} failed`);

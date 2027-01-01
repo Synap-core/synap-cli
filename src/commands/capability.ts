@@ -24,6 +24,7 @@ import { askPodToInstall, directInstallAllowed } from "../lib/install-request.js
 import { unwrapList } from "../lib/unwrapList.js";
 import { asCredentialProposal, printCredentialProposal } from "../lib/credential-proposal.js";
 import { log } from "../utils/logger.js";
+import { sayGuidesOff } from "../lib/guides-off.js";
 import { matchByName, type NameFields, type NameMatch } from "../lib/name-match.js";
 import { isInteractiveTerminal, pickByName, type PickOptions } from "../lib/name-pick.js";
 
@@ -935,6 +936,7 @@ async function applyTemplateWithParams(
       }
     }
     spinner.succeed(chalk.green(`${verb === "Adding" ? "Added" : "Connected"} ${chalk.bold(card.name)}.`));
+    sayGuidesOff(res, cfg);
     return true;
   } catch (err) {
     if (onGrantDenied && grantDenialOf(err)) {
@@ -1112,8 +1114,9 @@ export async function capabilityAdd(
   } else {
     const addSpinner = ora({ text: `Adding ${chalk.bold(card.name)}…`, color: "cyan" }).start();
     try {
-      await hubPost("/capabilities/apply", { templateKey: card.key, workspaceId }, cfg);
+      const res = await hubPost("/capabilities/apply", { templateKey: card.key, workspaceId }, cfg);
       addSpinner.succeed(chalk.green(`Added ${chalk.bold(card.name)}.`));
+      sayGuidesOff(res, cfg);
     } catch (err) {
       if (grantDenialOf(err)) {
         addSpinner.stop();
@@ -2165,6 +2168,7 @@ export async function capabilityCreate(
   if (proposals.length > 0) {
     log.dim(`${proposals.length} part(s) await approval (proposals).`);
   }
+  sayGuidesOff(res, cfg);
   log.dim(`Enable it:  synap cap enable "${name}"`);
 }
 
