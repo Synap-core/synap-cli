@@ -51,6 +51,7 @@ program
   .option("--as <duty>", "Give the agent this computer adds a duty of the pod's catalog, by slug or name (e.g. --as reviewer); one engine. List them: synap agents duties")
   .option("--duty <duty>", "The same as --as")
   .option("--json", "Print a JSON summary on stdout: {podUrl, connected, notApproved, failed, pairLink, exitCode}")
+  .option("--events", "For a program that runs this with no terminal: each step is one JSON line on stdout, and the person approves in a browser")
   .option("--no-waker", "Do not install the waker service (it wakes this computer's agents and adds the agents you add in pod admin)")
   .addHelpText("after", INIT_EXIT_HELP)
   .action(async (opts) => {
@@ -449,7 +450,13 @@ program
   .command("login")
   .description("Connect your Synap account (private templates) + your pods")
   .option("--reconnect [name]", "Re-authenticate a saved pod without re-entering its URL")
-  .action(async (opts: { reconnect?: string | boolean }) => {
+  .option("--events", "For a program that runs this with no terminal: sign in, then say the account's state and pods, one JSON line per step on stdout")
+  .action(async (opts: { reconnect?: string | boolean; events?: boolean }) => {
+    if (opts.events) {
+      const { loginEvents } = await import("./commands/login-events.js");
+      process.exitCode = await loginEvents();
+      return;
+    }
     const chalk = (await import("chalk")).default;
     const { listPodProfiles } = await import("./lib/pod.js");
 
@@ -821,6 +828,10 @@ program
   .option(
     "--no-ai",
     "Read each file as one note, nothing drawn out of it (default: the AI structures the notes into records, documents and links)"
+  )
+  .option(
+    "--engine <draw|units>",
+    "How the AI draws records out of the notes: draw (the pod's default) or units (each note is cut into passages first, then the AI labels each one)"
   )
   .option(
     "--remove",
@@ -1531,7 +1542,7 @@ waker
 
 waker
   .command("status")
-  .description("Show the waker service and what the pod says for this computer")
+  .description("Show the waker service, what the pod says for this computer, and whether each agent's program is found")
   .option("--json", "Output as JSON")
   .action(async (opts: { json?: boolean }) => {
     const { wakerStatusCommand } = await import("./commands/waker.js");
@@ -1692,6 +1703,19 @@ session
   .action(async (id: string, opts) => {
     const { closeSession } = await import("./commands/sessions.js");
     await closeSession(id, opts);
+  });
+
+session
+  .command("reopen")
+  .description("Reopen an AI conversation in this terminal, the way its agent template on the pod says; a new command is run only once you accept it")
+  .requiredOption("--harness <type>", "The AI program's type on the pod (claude-code, codex, ...)")
+  .requiredOption("--conversation <id>", "The conversation's id in that program")
+  .requiredOption("--folder <path>", "The folder it ran in, on this computer")
+  .option("--json", "Only say what would run: {ok, command, argv, folder, fingerprint, accepted} or {ok: false, refusal, line}. Runs and records nothing")
+  .option("--expect <fingerprint>", "Accept and run only the command with this fingerprint")
+  .action(async (opts) => {
+    const { reopenCommand } = await import("./commands/session-reopen.js");
+    process.exitCode = await reopenCommand(opts);
   });
 
 session
@@ -2861,9 +2885,12 @@ Examples:
 
 doc
   .command("update <documentId>")
-  .description("Update a document's content: the whole body, or one section (--section). Governed: an agent's edit is proposed.")
-  .option("--content <text>", "New markdown content (inline)")
-  .option("--file <path>", "Read new content from a file")
+  .description("Update a document: one passage (--replace), one section (--section), one block of an HTML page (--block), or the whole body. Passage, section and block edits apply at once when your rules allow; an agent rewriting more than half of the text is reviewed.")
+  .option("--content <text>", "New content (inline): the whole body, or the section or block")
+  .option("--file <path>", "Read the new content from a file. Without --section or --block it rewrites the whole document")
+  .option("--replace <old>", "Replace this exact passage (must occur once); repeat with --with for more", (v: string, all: string[] = []) => [...all, v])
+  .option("--with <new>", "The text that replaces the --replace passage", (v: string, all: string[] = []) => [...all, v])
+  .option("--block <id>", "Write ONE block of an HTML page by its data-block-id (content = the element's outer HTML)")
   .option("--section <id>", "Write ONE section by id (content = the section body) instead of the whole document")
   .option("--section-title <title>", "The section heading (required with --section)")
   .option("--base-revision <n>", "The revision you read; refused if the document changed since")
@@ -2873,10 +2900,11 @@ doc
   .option("--api-key <key>", "API key override")
   .addHelpText("after", `
 Examples:
-  synap doc update <id> --content "# Updated"
-  synap doc update <id> --file ./notes.md
-  cat notes.md | synap doc update <id>
+  synap doc update <id> --replace "ships Friday" --with "ships Monday"
   synap doc update <id> --section risks --section-title "Risks" --file ./risks.md
+  synap doc update <id> --block summary --file ./summary.html
+  synap doc update <id> --file ./notes.md        # whole rewrite
+  cat notes.md | synap doc update <id>           # whole rewrite
   `)
   .action(async (documentId: string, opts) => {
     const { docUpdate } = await import("./commands/doc.js");

@@ -203,6 +203,8 @@ interface DeviceAuthorization {
 }
 
 export interface DeviceConnectDeps {
+  /** Shows the code and the link in place of this terminal. */
+  onCode?: (c: { userCode: string; url: string; expiresIn: number }) => void;
   /** Terminal QR renderer; default the one Relay pairing uses. */
   renderQr?: (text: string) => Promise<string>;
   /** Shared poll loop; injectable so a test can shrink the clock. */
@@ -220,6 +222,30 @@ const podHost = (podUrl: string): string => {
     return podUrl;
   }
 };
+
+/**
+ * The instruction comes FIRST and stays on screen: on a headless box (SSH)
+ * there is no browser to open — the person uses their phone or laptop.
+ */
+async function showDeviceCode(auth: DeviceAuthorization, host: string, deps: DeviceConnectDeps): Promise<void> {
+  log.blank();
+  console.log(
+    `  Open ${chalk.cyan.bold(auth.verification_uri)} on any device and enter ${chalk.bold(auth.user_code)}`
+  );
+  if (auth.verification_uri_complete) {
+    log.dim(`Or open: ${auth.verification_uri_complete}`);
+    try {
+      const qr = await (deps.renderQr ?? (await import("./pair-link.js")).renderTerminalQr)(
+        auth.verification_uri_complete
+      );
+      console.log("\n" + qr);
+    } catch {
+      // The link above is enough; a QR is a convenience.
+    }
+  }
+  const minutes = Math.max(1, Math.round(auth.expires_in / 60));
+  log.dim(`Waiting for you to approve this computer on ${host} (the code lasts ${minutes} min)…`);
+}
 
 /**
  * Ask the pod to connect this computer, show the person where to approve it,
@@ -286,25 +312,9 @@ export async function deviceConnect(
   }
   const auth = (await res.json()) as DeviceAuthorization;
 
-  // The instruction comes FIRST and stays on screen: on a headless box (SSH)
-  // there is no browser to open — the person uses their phone or laptop.
-  log.blank();
-  console.log(
-    `  Open ${chalk.cyan.bold(auth.verification_uri)} on any device and enter ${chalk.bold(auth.user_code)}`
-  );
-  if (auth.verification_uri_complete) {
-    log.dim(`Or open: ${auth.verification_uri_complete}`);
-    try {
-      const qr = await (deps.renderQr ?? (await import("./pair-link.js")).renderTerminalQr)(
-        auth.verification_uri_complete
-      );
-      console.log("\n" + qr);
-    } catch {
-      // The link above is enough; a QR is a convenience.
-    }
-  }
-  const minutes = Math.max(1, Math.round(auth.expires_in / 60));
-  log.dim(`Waiting for you to approve this computer on ${host} (the code lasts ${minutes} min)…`);
+  if (deps.onCode) {
+    deps.onCode({ userCode: auth.user_code, url: auth.verification_uri_complete ?? auth.verification_uri, expiresIn: auth.expires_in });
+  } else await showDeviceCode(auth, host, deps);
 
   const poll = deps.poll ?? (await import("./approval-poll.js")).pollForApproval;
   let lastError: string | undefined;

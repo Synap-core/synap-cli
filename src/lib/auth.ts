@@ -275,8 +275,14 @@ async function activePodLabel(): Promise<string> {
   return "";
 }
 
+export interface LoginDeps {
+  /** Shows the code and the link in place of this terminal (and opens no browser). */
+  onCode?: (c: { userCode: string; url: string; expiresIn: number }) => void;
+}
+
 /** Print the link and the code: THE instruction (works from any device). */
-function showSignIn(approveUrl: string, userCode: string): void {
+function showSignIn(approveUrl: string, userCode: string, expiresIn: number, deps: LoginDeps): void {
+  if (deps.onCode) return deps.onCode({ userCode, url: approveUrl, expiresIn });
   console.log(`\n  Open this link on any device and enter the code:\n`);
   console.log(`      ${approveUrl}`);
   console.log(`      Code: ${userCode}\n`);
@@ -296,9 +302,9 @@ function showSignIn(approveUrl: string, userCode: string): void {
  * Returns null on timeout / denied / failure (callers print their own
  * guidance).
  */
-export async function login(): Promise<StoredCredentials | null> {
+export async function login(deps: LoginDeps = {}): Promise<StoredCredentials | null> {
   const started = await startDeviceLogin();
-  if (started === "unsupported") return legacyLogin();
+  if (started === "unsupported") return legacyLogin(deps);
   if (!started) return null;
 
   const podLabel = await activePodLabel();
@@ -306,7 +312,7 @@ export async function login(): Promise<StoredCredentials | null> {
     ? `${LANDING_URL}/cli?request=${encodeURIComponent(started.request_id)}` +
       (podLabel ? `&pod=${encodeURIComponent(podLabel)}` : "")
     : started.verification_uri ?? `${LANDING_URL}/cli`;
-  showSignIn(approveUrl, started.user_code);
+  showSignIn(approveUrl, started.user_code, started.expires_in ?? CLI_LOGIN_REQUEST_TTL_MS / 1000, deps);
 
   const { pollForApproval } = await import("./approval-poll.js");
   try {
@@ -352,7 +358,7 @@ export async function login(): Promise<StoredCredentials | null> {
  * (`POST /auth/cli-request` + `GET /auth/cli-request/<id>`). Kept for one
  * minor version, like the CP's aliases; remove both together.
  */
-async function legacyLogin(): Promise<StoredCredentials | null> {
+async function legacyLogin(deps: LoginDeps): Promise<StoredCredentials | null> {
   const { pollForApproval } = await import("./approval-poll.js");
 
   // 1. Create the login request on the CP (unauthenticated).
@@ -381,7 +387,7 @@ async function legacyLogin(): Promise<StoredCredentials | null> {
   const approveUrl =
     `${LANDING_URL}/cli?request=${encodeURIComponent(requestId)}` +
     (podLabel ? `&pod=${encodeURIComponent(podLabel)}` : "");
-  showSignIn(approveUrl, userCode);
+  showSignIn(approveUrl, userCode, waitMs / 1000, deps);
 
   // 3. Poll for approval — the payload IS the StoredCredentials.
   try {

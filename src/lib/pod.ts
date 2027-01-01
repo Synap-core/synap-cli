@@ -2,7 +2,8 @@
  * Synap pod connection and management utilities.
  */
 
-import { readJsonStrict, writeFileAtomic, ensureSecretDir } from "./atomic-file.js";
+import { readJsonStrict, ensureSecretDir } from "./atomic-file.js";
+import { cliConfigFile, updateCliConfig } from "./cli-config.js";
 import { PodMovedError, podFetch } from "./pod-moved.js";
 import { classifyFetchError, classifyHttpStatus, type ReachFailure } from "./pod-reach.js";
 import fs from "node:fs";
@@ -12,7 +13,7 @@ import os from "node:os";
 
 // ─── Local CLI config (persists pod connections) ──────────────────────────────
 const CONFIG_DIR = path.join(os.homedir(), ".synap");
-const CONFIG_FILE = path.join(CONFIG_DIR, "config.json");
+const CONFIG_FILE = cliConfigFile();
 const LEGACY_CONFIG_FILE = path.join(CONFIG_DIR, "pod-config.json");
 
 export interface LocalPodConfig {
@@ -155,41 +156,45 @@ function ensureConfigDir(): void {
   ensureSecretDir(CONFIG_DIR);
 }
 
-function readMultiConfig(): MultiPodConfig {
-  // Read new format. A file that exists but does not parse THROWS
-  // (`ConfigUnreadableError`): read as "no pods", the next write would have
-  // persisted that and wiped every profile.
-  {
-    const parsed = readJsonStrict<Partial<MultiPodConfig>>(CONFIG_FILE);
-    if (parsed) {
-      if (parsed.pods) return { activePod: parsed.activePod ?? "", pods: parsed.pods, activeWorkspaceId: parsed.activeWorkspaceId, activeWorkspace: parsed.activeWorkspace, activeProjectId: parsed.activeProjectId, activeProject: parsed.activeProject, surfaces: parsed.surfaces, agentKeys: parsed.agentKeys, agentKeysByPod: parsed.agentKeysByPod, pendingAgentKeys: parsed.pendingAgentKeys, agentWorkspaceRouting: parsed.agentWorkspaceRouting };
-      // File exists but has old/unrecognized shape — fall through to migration
-    }
-  }
-
-  // Migrate from legacy flat format
+/** The single pod of the old flat file, if that file is still the only record. */
+function readLegacyPod(): LocalPodConfig | null {
   try {
-    if (fs.existsSync(LEGACY_CONFIG_FILE)) {
-      const legacy = JSON.parse(fs.readFileSync(LEGACY_CONFIG_FILE, "utf-8")) as LocalPodConfig;
-      if (legacy.podUrl) {
-        const migrated: MultiPodConfig = { activePod: "default", pods: { default: legacy } };
-        writeMultiConfig(migrated);
-        return migrated;
-      }
-    }
-  } catch { /* fall through */ }
-
-  return { activePod: "", pods: {} };
+    if (!fs.existsSync(LEGACY_CONFIG_FILE)) return null;
+    const legacy = JSON.parse(fs.readFileSync(LEGACY_CONFIG_FILE, "utf-8")) as LocalPodConfig;
+    return legacy.podUrl ? legacy : null;
+  } catch {
+    // empty-ok: a broken pod-config.json from before the current format is not a pod; config.json is what counts.
+    return null;
+  }
 }
 
-function writeMultiConfig(config: MultiPodConfig): void {
+/** The file's content with its pod map filled in (from the old flat file when it has none). */
+function withPods(config: Partial<MultiPodConfig>): MultiPodConfig {
+  if (!config.pods) {
+    const legacy = readLegacyPod();
+    config.pods = legacy ? { default: legacy } : {};
+    if (legacy) config.activePod = "default";
+  }
+  config.activePod ??= "";
+  return config as MultiPodConfig;
+}
+
+function readMultiConfig(): MultiPodConfig {
+  // A file that exists but does not parse THROWS (`ConfigUnreadableError`):
+  // read as "no pods", the next write would persist that and wipe every profile.
+  const parsed = readJsonStrict<Partial<MultiPodConfig>>(CONFIG_FILE) ?? {};
+  // Save the migration from the old flat file the first time it is read.
+  if (!parsed.pods && readLegacyPod()) return updatePodConfig(() => {});
+  return withPods(parsed);
+}
+
+/**
+ * The one way this module writes: `change` gets the file as it is NOW, under its
+ * lock. Fields other modules own (`agents`) are carried through untouched.
+ */
+function updatePodConfig(change: (config: MultiPodConfig) => void): MultiPodConfig {
   ensureConfigDir();
-  // Merge with existing file so fields managed by other modules (e.g. `agents`)
-  // are preserved when pod.ts only updates its own subset.
-  // An unreadable file throws here — never "start fresh" over someone's profiles.
-  const existing = readJsonStrict(CONFIG_FILE) ?? {};
-  // temp + fsync + rename: a crash mid-write never leaves a truncated config.
-  writeFileAtomic(CONFIG_FILE, JSON.stringify({ ...existing, ...config }, null, 2), { mode: 0o600 });
+  return updateCliConfig<Partial<MultiPodConfig>>((config) => change(withPods(config)), CONFIG_FILE) as MultiPodConfig;
 }
 
 // ─── Public API ───────────────────────────────────────────────────────────────
@@ -202,14 +207,14 @@ function writeMultiConfig(config: MultiPodConfig): void {
  * this — a bare `not found` leaves the user with no next move, and the known-pods
  * list is usually the whole answer (a typo).
  */
-export function podNotFoundMessage(name: string): string {
-  const known = Object.keys(readMultiConfig().pods).join(", ") || "(none configured)";
+export function podNotFoundMessage(name: string, pods: MultiPodConfig["pods"] = readMultiConfig().pods): string {
+  const known = Object.keys(pods).join(", ") || "(none configured)";
   return `Pod profile '${name}' not found. Known pods: ${known}. Add one with: synap pods add`;
 }
 
 /** Throwing form of {@link podNotFoundMessage}. */
-export function podNotFoundError(name: string): Error {
-  return new Error(podNotFoundMessage(name));
+export function podNotFoundError(name: string, pods?: MultiPodConfig["pods"]): Error {
+  return new Error(podNotFoundMessage(name, pods));
 }
 
 /** Get the pod config for a specific surface, falling back to the global activePod. */
@@ -228,12 +233,11 @@ export function getSurfacePodName(surface: SurfaceName): string | null {
 
 /** Assign a pod to a specific surface without changing the global activePod. */
 export function setSurfacePod(surface: SurfaceName, podName: string): LocalPodConfig {
-  const config = readMultiConfig();
-  if (!config.pods[podName]) throw podNotFoundError(podName);
-  config.surfaces = config.surfaces ?? {};
-  config.surfaces[surface] = podName;
-  writeMultiConfig(config);
-  return config.pods[podName];
+  return updatePodConfig((config) => {
+    if (!config.pods[podName]) throw podNotFoundError(podName, config.pods);
+    config.surfaces = config.surfaces ?? {};
+    config.surfaces[surface] = podName;
+  }).pods[podName];
 }
 
 export function getActivePodConfig(surface?: SurfaceName): LocalPodConfig | null {
@@ -316,18 +320,17 @@ export function bootstrapPodOverride(argv: string[]): void {
 }
 
 export function addPodProfile(name: string, podConfig: LocalPodConfig): void {
-  const config = readMultiConfig();
-  config.pods[name] = podConfig;
-  if (!config.activePod) config.activePod = name;
-  writeMultiConfig(config);
+  updatePodConfig((config) => {
+    config.pods[name] = podConfig;
+    if (!config.activePod) config.activePod = name;
+  });
 }
 
 export function setActivePod(name: string): LocalPodConfig {
-  const config = readMultiConfig();
-  if (!config.pods[name]) throw podNotFoundError(name);
-  config.activePod = name;
-  writeMultiConfig(config);
-  return config.pods[name];
+  return updatePodConfig((config) => {
+    if (!config.pods[name]) throw podNotFoundError(name, config.pods);
+    config.activePod = name;
+  }).pods[name];
 }
 
 /** The active pod's profile NAME (not its config), or undefined if none is set. */
@@ -443,15 +446,15 @@ export function getActiveWorkspaceId(): string | undefined {
  * later cross-pod resolution can tell whether the override applies.
  */
 export function setActiveWorkspaceId(workspaceId: string, podName?: string): void {
-  const config = readMultiConfig();
-  config.activeWorkspaceId = workspaceId;
-  const boundPod = podName ?? config.activePod;
-  if (boundPod && config.pods[boundPod]) {
-    config.activeWorkspace = { workspaceId, podName: boundPod };
-  } else {
-    delete config.activeWorkspace;
-  }
-  writeMultiConfig(config);
+  updatePodConfig((config) => {
+    config.activeWorkspaceId = workspaceId;
+    const boundPod = podName ?? config.activePod;
+    if (boundPod && config.pods[boundPod]) {
+      config.activeWorkspace = { workspaceId, podName: boundPod };
+    } else {
+      delete config.activeWorkspace;
+    }
+  });
 }
 
 /** Get the active project ID: durable override set by `synap project use`. */
@@ -467,15 +470,15 @@ export function getActiveProjectId(): string | undefined {
  * Peer of {@link setActiveWorkspaceId}.
  */
 export function setActiveProjectId(projectId: string, podName?: string): void {
-  const config = readMultiConfig();
-  config.activeProjectId = projectId;
-  const boundPod = podName ?? config.activePod;
-  if (boundPod && config.pods[boundPod]) {
-    config.activeProject = { projectId, podName: boundPod };
-  } else {
-    delete config.activeProject;
-  }
-  writeMultiConfig(config);
+  updatePodConfig((config) => {
+    config.activeProjectId = projectId;
+    const boundPod = podName ?? config.activePod;
+    if (boundPod && config.pods[boundPod]) {
+      config.activeProject = { projectId, podName: boundPod };
+    } else {
+      delete config.activeProject;
+    }
+  });
 }
 
 /**
@@ -484,10 +487,10 @@ export function setActiveProjectId(projectId: string, podName?: string): void {
  * pinned project's pod) can warn.
  */
 export function setActiveProjectBinding(binding: ActiveProjectBinding): void {
-  const config = readMultiConfig();
-  config.activeProjectId = binding.projectId;
-  config.activeProject = binding;
-  writeMultiConfig(config);
+  updatePodConfig((config) => {
+    config.activeProjectId = binding.projectId;
+    config.activeProject = binding;
+  });
 }
 
 /** The pod-aware active-project binding, when set by cross-pod `project use`. */
@@ -497,10 +500,10 @@ export function getActiveProjectBinding(): ActiveProjectBinding | undefined {
 
 /** Remove the active project override — subsequent commands see all projects. */
 export function clearActiveProjectId(): void {
-  const config = readMultiConfig();
-  delete config.activeProjectId;
-  delete config.activeProject;
-  writeMultiConfig(config);
+  updatePodConfig((config) => {
+    delete config.activeProjectId;
+    delete config.activeProject;
+  });
 }
 
 // ─── Surface agent keys ───────────────────────────────────────────────────────
@@ -523,23 +526,23 @@ function normalizePodUrl(url: string): string {
  * test pod's connect moved the bridge's deploy checks onto the test pod).
  */
 export function setSurfaceAgentKey(surface: SurfaceName, key: SurfaceAgentKey): void {
-  const config = readMultiConfig();
-  config.agentKeys = config.agentKeys ?? {};
-  const held = config.agentKeys[surface];
-  const defaultName = config.surfaces?.[surface] ?? config.activePod;
-  const defaultUrl = defaultName ? config.pods[defaultName]?.podUrl : undefined;
-  const isThisPod = (url: string | undefined) =>
-    !!url && !!key.podUrl && normalizePodUrl(url) === normalizePodUrl(key.podUrl);
-  if (!held || !held.podUrl || !key.podUrl || isThisPod(held.podUrl) || isThisPod(defaultUrl)) {
-    config.agentKeys[surface] = key;
-  }
-  if (key.podUrl) {
-    config.agentKeysByPod = config.agentKeysByPod ?? {};
-    const bySurface = config.agentKeysByPod[surface] ?? {};
-    bySurface[normalizePodUrl(key.podUrl)] = key;
-    config.agentKeysByPod[surface] = bySurface;
-  }
-  writeMultiConfig(config);
+  updatePodConfig((config) => {
+    config.agentKeys = config.agentKeys ?? {};
+    const held = config.agentKeys[surface];
+    const defaultName = config.surfaces?.[surface] ?? config.activePod;
+    const defaultUrl = defaultName ? config.pods[defaultName]?.podUrl : undefined;
+    const isThisPod = (url: string | undefined) =>
+      !!url && !!key.podUrl && normalizePodUrl(url) === normalizePodUrl(key.podUrl);
+    if (!held || !held.podUrl || !key.podUrl || isThisPod(held.podUrl) || isThisPod(defaultUrl)) {
+      config.agentKeys[surface] = key;
+    }
+    if (key.podUrl) {
+      config.agentKeysByPod = config.agentKeysByPod ?? {};
+      const bySurface = config.agentKeysByPod[surface] ?? {};
+      bySurface[normalizePodUrl(key.podUrl)] = key;
+      config.agentKeysByPod[surface] = bySurface;
+    }
+  });
 }
 
 /**
@@ -579,30 +582,28 @@ export function getPendingAgentKey(surface: string, podUrl: string): PendingAgen
 }
 
 export function setPendingAgentKey(surface: string, key: PendingAgentKey): void {
-  const config = readMultiConfig();
-  config.pendingAgentKeys = config.pendingAgentKeys ?? {};
-  const bySurface = config.pendingAgentKeys[surface] ?? {};
-  bySurface[normalizePodUrl(key.podUrl)] = key;
-  config.pendingAgentKeys[surface] = bySurface;
-  writeMultiConfig(config);
+  updatePodConfig((config) => {
+    config.pendingAgentKeys = config.pendingAgentKeys ?? {};
+    const bySurface = config.pendingAgentKeys[surface] ?? {};
+    bySurface[normalizePodUrl(key.podUrl)] = key;
+    config.pendingAgentKeys[surface] = bySurface;
+  });
 }
 
 export function clearPendingAgentKey(surface: string, podUrl: string): void {
-  const config = readMultiConfig();
-  const bySurface = config.pendingAgentKeys?.[surface];
-  if (!bySurface || !(normalizePodUrl(podUrl) in bySurface)) return;
-  delete bySurface[normalizePodUrl(podUrl)];
-  if (Object.keys(bySurface).length === 0) delete config.pendingAgentKeys![surface];
-  // writeMultiConfig MERGES over the file, so an emptied map must be written
-  // as an empty object, never dropped (a dropped key would keep the old value).
-  config.pendingAgentKeys = config.pendingAgentKeys ?? {};
-  writeMultiConfig(config);
+  if (!getPendingAgentKey(surface, podUrl)) return;
+  updatePodConfig((config) => {
+    const bySurface = config.pendingAgentKeys?.[surface];
+    if (!bySurface) return;
+    delete bySurface[normalizePodUrl(podUrl)];
+    if (Object.keys(bySurface).length === 0) delete config.pendingAgentKeys![surface];
+  });
 }
 
 export function setAgentWorkspaceRouting(routing: AgentWorkspaceRouting): void {
-  const config = readMultiConfig();
-  config.agentWorkspaceRouting = routing;
-  writeMultiConfig(config);
+  updatePodConfig((config) => {
+    config.agentWorkspaceRouting = routing;
+  });
 }
 
 export function getAgentWorkspaceRouting(): AgentWorkspaceRouting | undefined {
@@ -611,21 +612,21 @@ export function getAgentWorkspaceRouting(): AgentWorkspaceRouting | undefined {
 
 /** Remove the active workspace override — subsequent commands see all workspaces. */
 export function clearActiveWorkspaceId(): void {
-  const config = readMultiConfig();
-  delete config.activeWorkspaceId;
-  delete config.activeWorkspace;
-  writeMultiConfig(config);
+  updatePodConfig((config) => {
+    delete config.activeWorkspaceId;
+    delete config.activeWorkspace;
+  });
 }
 
 export function removePodProfile(name: string): void {
-  const config = readMultiConfig();
-  if (!config.pods[name]) throw podNotFoundError(name);
-  delete config.pods[name];
-  if (config.activePod === name) {
-    const remaining = Object.keys(config.pods);
-    config.activePod = remaining[0] ?? "";
-  }
-  writeMultiConfig(config);
+  updatePodConfig((config) => {
+    if (!config.pods[name]) throw podNotFoundError(name, config.pods);
+    delete config.pods[name];
+    if (config.activePod === name) {
+      const remaining = Object.keys(config.pods);
+      config.activePod = remaining[0] ?? "";
+    }
+  });
 }
 
 export interface PodStatus {

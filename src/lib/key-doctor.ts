@@ -25,6 +25,7 @@ import { diagnoseKeys, type Diagnosis } from "./key-diagnosis.js";
 import { fetchKeyState, assertKeyWritable, type FetchLike, type KeyState } from "./key-state.js";
 import { machineInstanceId, thisComputerInstanceIds } from "./machine-instance.js";
 import { computerIdOf, hostOf, readKeyPrincipal, thisComputerOn, type AgentHost, type EnrolledComputer } from "./agent-binding.js";
+import { cliConfigFile } from "./cli-config.js";
 
 /** Per-key wait for `/auth/key-state` — an unknown key costs the pod ~12s of bcrypt. */
 export const KEY_STATE_TIMEOUT_MS = 30_000;
@@ -299,7 +300,7 @@ export async function rewriteSurfaceKey(
   const pod = await import("./pod.js");
   // A blank agent id saved next to a key breaks every later lookup — ask, or stop.
   const agentId = agentUserId || (await agentOfKey(report.podUrl, key, deps.fetch ?? fetch));
-  const configFile = path.join(deps.home ?? os.homedir(), ".synap", "config.json");
+  const configFile = cliConfigFile(deps.home);
   const mine = report.locations.filter((l) => l.surface === surface);
   const done = mine.filter((l) => l.key === key && l.kind !== "pending").map((l) => l.label);
   const failed: string[] = [];

@@ -19,6 +19,7 @@ import prompts from "prompts";
 import { resolveHubConfig, hubGet, hubPost, hubPatch, hubDelete, renderHubError } from "../lib/hub-client.js";
 import { unwrapList } from "../lib/unwrapList.js";
 import { log } from "../utils/logger.js";
+import { asCredentialProposal, printCredentialProposal } from "../lib/credential-proposal.js";
 import { matchByName } from "../lib/name-match.js";
 import { pickByName } from "../lib/name-pick.js";
 
@@ -200,6 +201,16 @@ export async function capabilityConnectionsAdd(
     process.exit(1);
   }
 
+  const proposal = asCredentialProposal(res);
+  if (proposal) {
+    printCredentialProposal(proposal, {
+      asked: `Asked to add connection ${chalk.bold(label)}.`,
+      keySent: value !== undefined,
+      podUrl: cfg.podUrl,
+    });
+    return;
+  }
+
   const created = (res.connection ?? res) as Record<string, unknown>;
   const newId = String(created.id ?? "");
   log.success(`Added connection ${chalk.bold(label)}.`);
@@ -246,7 +257,17 @@ export async function capabilityConnectionsUpdate(
 
   const spinner = ora({ text: `Updating connection…`, color: "cyan" }).start();
   try {
-    await hubPatch(`/capabilities/${capId}/credentials/${connectionId}`, body, cfg);
+    const res = await hubPatch(`/capabilities/${capId}/credentials/${connectionId}`, body, cfg);
+    const proposal = asCredentialProposal(res);
+    if (proposal) {
+      spinner.stop();
+      printCredentialProposal(proposal, {
+        asked: `Asked to change connection ${chalk.cyan(connectionId)}.`,
+        keySent: value !== undefined,
+        podUrl: cfg.podUrl,
+      });
+      return;
+    }
     spinner.succeed(chalk.green(`Updated connection ${chalk.cyan(connectionId)}.`));
   } catch (err) {
     spinner.fail(chalk.red("Failed to update connection"));
@@ -278,7 +299,17 @@ export async function capabilityConnectionsRemove(
 
   const spinner = ora({ text: `Removing connection…`, color: "cyan" }).start();
   try {
-    await hubDelete(`/capabilities/${capId}/credentials/${connectionId}`, cfg);
+    const res = await hubDelete(`/capabilities/${capId}/credentials/${connectionId}`, cfg);
+    const proposal = asCredentialProposal(res);
+    if (proposal) {
+      spinner.stop();
+      printCredentialProposal(proposal, {
+        asked: `Asked to remove connection ${chalk.cyan(connectionId)}.`,
+        keySent: false,
+        podUrl: cfg.podUrl,
+      });
+      return;
+    }
     spinner.succeed(chalk.green(`Removed connection ${chalk.cyan(connectionId)}.`));
   } catch (err) {
     spinner.fail(chalk.red("Failed to remove connection"));

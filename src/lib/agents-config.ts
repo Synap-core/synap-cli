@@ -1,8 +1,7 @@
-import { readJsonStrict, writeFileAtomic } from "./atomic-file.js";
-import path from "node:path";
-import os from "node:os";
+import { readJsonStrict } from "./atomic-file.js";
+import { cliConfigFile, updateCliConfig } from "./cli-config.js";
 
-const CONFIG_FILE = path.join(os.homedir(), ".synap", "config.json");
+const CONFIG_FILE = cliConfigFile();
 
 export interface AgentProfile {
   podName: string;      // which pod profile to use (maps to pods.<name>)
@@ -39,10 +38,6 @@ function readConfig(): ConfigWithAgents {
   return readJsonStrict<ConfigWithAgents>(CONFIG_FILE) ?? {};
 }
 
-function writeConfig(cfg: ConfigWithAgents): void {
-  writeFileAtomic(CONFIG_FILE, JSON.stringify(cfg, null, 2), { mode: 0o600 });
-}
-
 /**
  * The agents saved on this computer, by their pod id: what `synap worker
  * --agent <name>` can run here. Both stores (named agents and the keys a
@@ -72,17 +67,17 @@ export function getAgent(name: string): AgentProfile | null {
 }
 
 export function addAgent(name: string, profile: AgentProfile): void {
-  const cfg = readConfig();
-  cfg.agents = cfg.agents ?? {};
-  cfg.agents[name] = profile;
-  writeConfig(cfg);
+  updateCliConfig<ConfigWithAgents>((cfg) => {
+    cfg.agents = cfg.agents ?? {};
+    cfg.agents[name] = profile;
+  }, CONFIG_FILE);
 }
 
 export function removeAgent(name: string): void {
-  const cfg = readConfig();
-  if (!cfg.agents?.[name]) throw new Error(`Agent '${name}' not found`);
-  delete cfg.agents[name];
-  writeConfig(cfg);
+  updateCliConfig<ConfigWithAgents>((cfg) => {
+    if (!cfg.agents?.[name]) throw new Error(`Agent '${name}' not found`);
+    delete cfg.agents[name];
+  }, CONFIG_FILE);
 }
 
 /** Every agent name this machine has a key for: `synap agents create` plus connected surfaces. */

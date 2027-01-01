@@ -4,7 +4,7 @@
 
 Synap CLI — connect AI agents to your data pod
 
-268 commands. Hidden commands and hidden options are omitted here (5 hidden commands); `cli.json` lists them with `"hidden": true`.
+269 commands. Hidden commands and hidden options are omitted here (5 hidden commands); `cli.json` lists them with `"hidden": true`.
 
 Every command also accepts `-h, --help`.
 
@@ -111,7 +111,7 @@ Every command also accepts `-h, --help`.
   - [`synap worker uninstall`](#synap-worker-uninstall) — Remove the agent's login service from this Mac (needs --agent)
 - [`synap waker`](#synap-waker) — Start this computer's agents when work is handed to them (the pod's "Wakes agents")
   - [`synap waker install`](#synap-waker-install) — Run the waker as a service (launchd on a Mac, systemd on Linux); opens pod admin when "Wakes agents" is off
-  - [`synap waker status`](#synap-waker-status) — Show the waker service and what the pod says for this computer
+  - [`synap waker status`](#synap-waker-status) — Show the waker service, what the pod says for this computer, and whether each agent's program is found
   - [`synap waker restart`](#synap-waker-restart) — Restart the waker's service on the synap installed now (waits for work it started; --now restarts anyway)
   - [`synap waker uninstall`](#synap-waker-uninstall) — Remove the waker's service from this computer
 - [`synap box`](#synap-box) — Run scripts in fresh isolated boxes on this computer (run box provisioner)
@@ -123,6 +123,7 @@ Every command also accepts `-h, --help`.
   - [`synap session get`](#synap-session-get) — Show details for a specific focus session (works for project-scoped sessions)
   - [`synap session update`](#synap-session-update) — Update a focus session's progress, status, stage or goal
   - [`synap session close`](#synap-session-close) — End a focus session (proposal pack) and optionally attach a recap
+  - [`synap session reopen`](#synap-session-reopen) — Reopen an AI conversation in this terminal, the way its agent template on the pod says; a new command is run only once you accept it
   - [`synap session attach`](#synap-session-attach) — Attach a session to this terminal — all hub calls tag X-Session-Id until detached
   - [`synap session detach`](#synap-session-detach) — Remove the active session from this terminal
   - [`synap session current`](#synap-session-current) — Show the active session for this terminal (SYNAP_SESSION_ID, Claude-session lens, or .synap/lens.json)
@@ -211,7 +212,7 @@ Every command also accepts `-h, --help`.
 - [`synap surfaces`](#synap-surfaces) — Every surface one object carries: views, documents, bentos, cells and pages anchored to it
 - [`synap doc`](#synap-doc) — Create and update documents on the pod (markdown, or an html page)
   - [`synap doc create`](#synap-doc-create) — Create a new document: markdown, or an html page pod admin runs
-  - [`synap doc update`](#synap-doc-update) — Update a document's content: the whole body, or one section (--section). Governed: an agent's edit is proposed.
+  - [`synap doc update`](#synap-doc-update) — Update a document: one passage (--replace), one section (--section), one block of an HTML page (--block), or the whole body. Passage, section and block edits apply at once when your rules allow; an agent rewriting more than half of the text is reviewed.
   - [`synap doc reference`](#synap-doc-reference) — Create an external reference document (points at a URL — no bytes stored)
 - [`synap cell`](#synap-cell) — Define and bundle frame cells for the Synap runtime
   - [`synap cell define`](#synap-cell-define) — Create or update a frame cell on the pod from ESM source
@@ -309,6 +310,7 @@ Full setup: connect to a Synap pod and install the skill
 | `--as <duty>` | Give the agent this computer adds a duty of the pod's catalog, by slug or name (e.g. --as reviewer); one engine. List them: synap agents duties |  |
 | `--duty <duty>` | The same as --as |  |
 | `--json` | Print a JSON summary on stdout: {podUrl, connected, notApproved, failed, pairLink, exitCode} |  |
+| `--events` | For a program that runs this with no terminal: each step is one JSON line on stdout, and the person approves in a browser |  |
 | `--no-waker` | Do not install the waker service (it wakes this computer's agents and adds the agents you add in pod admin) |  |
 
 ```text
@@ -750,6 +752,7 @@ Connect your Synap account (private templates) + your pods
 | Option | Description | Default |
 |---|---|---|
 | `--reconnect [name]` | Re-authenticate a saved pod without re-entering its URL |  |
+| `--events` | For a program that runs this with no terminal: sign in, then say the account's state and pods, one JSON line per step on stdout |  |
 
 ## `synap orient`
 
@@ -1021,6 +1024,7 @@ Import files, folders, or URLs into the pod (AI capture pipeline, or Superwhispe
 | `--concurrency <n>` | Parallel unit uploads (1–4) |  |
 | `--no-resume` | Ignore local import ledger (re-import all) |  |
 | `--no-ai` | Read each file as one note, nothing drawn out of it (default: the AI structures the notes into records, documents and links) |  |
+| `--engine <draw\|units>` | How the AI draws records out of the notes: draw (the pod's default) or units (each note is cut into passages first, then the AI labels each one) |  |
 | `--remove` | Take back what an earlier import stored, listed by this computer's import ledger (only with --source superwhisper). Needs your own key and a typed confirmation; the notes are hidden, not erased. Add --dry-run to count first |  |
 | `--job-status <jobId>` | Re-poll a background import started by an earlier run (no waiting). Works for a Superwhisper job too: the job id is looked up on this computer |  |
 
@@ -1880,7 +1884,7 @@ Run the waker as a service (launchd on a Mac, systemd on Linux); opens pod admin
 synap waker status [options]
 ```
 
-Show the waker service and what the pod says for this computer
+Show the waker service, what the pod says for this computer, and whether each agent's program is found
 
 | Option | Description | Default |
 |---|---|---|
@@ -1949,7 +1953,7 @@ synap session [options] [command]
 
 Manage focus sessions (goal-bound AI work rooms)
 
-Subcommands: [`start`](#synap-session-start), [`list`](#synap-session-list), [`get`](#synap-session-get), [`update`](#synap-session-update), [`close`](#synap-session-close), [`attach`](#synap-session-attach), [`detach`](#synap-session-detach), [`current`](#synap-session-current), [`evidence`](#synap-session-evidence), [`evaluate`](#synap-session-evaluate), [`wait`](#synap-session-wait), [`wait-on`](#synap-session-wait-on), [`post`](#synap-session-post)
+Subcommands: [`start`](#synap-session-start), [`list`](#synap-session-list), [`get`](#synap-session-get), [`update`](#synap-session-update), [`close`](#synap-session-close), [`reopen`](#synap-session-reopen), [`attach`](#synap-session-attach), [`detach`](#synap-session-detach), [`current`](#synap-session-current), [`evidence`](#synap-session-evidence), [`evaluate`](#synap-session-evaluate), [`wait`](#synap-session-wait), [`wait-on`](#synap-session-wait-on), [`post`](#synap-session-post)
 
 ## `synap session start`
 
@@ -2058,6 +2062,22 @@ End a focus session (proposal pack) and optionally attach a recap
 | `--json` | Output full pack (or close result) as JSON |  |
 | `--pod-url <url>` | Pod URL override |  |
 | `--api-key <key>` | API key override |  |
+
+## `synap session reopen`
+
+```
+synap session reopen [options]
+```
+
+Reopen an AI conversation in this terminal, the way its agent template on the pod says; a new command is run only once you accept it
+
+| Option | Description | Default |
+|---|---|---|
+| `--harness <type>` | The AI program's type on the pod (claude-code, codex, ...) (required) |  |
+| `--conversation <id>` | The conversation's id in that program (required) |  |
+| `--folder <path>` | The folder it ran in, on this computer (required) |  |
+| `--json` | Only say what would run: {ok, command, argv, folder, fingerprint, accepted} or {ok: false, refusal, line}. Runs and records nothing |  |
+| `--expect <fingerprint>` | Accept and run only the command with this fingerprint |  |
 
 ## `synap session attach`
 
@@ -3574,7 +3594,7 @@ Examples:
 synap doc update [options] <documentId>
 ```
 
-Update a document's content: the whole body, or one section (--section). Governed: an agent's edit is proposed.
+Update a document: one passage (--replace), one section (--section), one block of an HTML page (--block), or the whole body. Passage, section and block edits apply at once when your rules allow; an agent rewriting more than half of the text is reviewed.
 
 | Argument | Required | Description |
 |---|---|---|
@@ -3582,8 +3602,11 @@ Update a document's content: the whole body, or one section (--section). Governe
 
 | Option | Description | Default |
 |---|---|---|
-| `--content <text>` | New markdown content (inline) |  |
-| `--file <path>` | Read new content from a file |  |
+| `--content <text>` | New content (inline): the whole body, or the section or block |  |
+| `--file <path>` | Read the new content from a file. Without --section or --block it rewrites the whole document |  |
+| `--replace <old>` | Replace this exact passage (must occur once); repeat with --with for more |  |
+| `--with <new>` | The text that replaces the --replace passage |  |
+| `--block <id>` | Write ONE block of an HTML page by its data-block-id (content = the element's outer HTML) |  |
 | `--section <id>` | Write ONE section by id (content = the section body) instead of the whole document |  |
 | `--section-title <title>` | The section heading (required with --section) |  |
 | `--base-revision <n>` | The revision you read; refused if the document changed since |  |
@@ -3594,10 +3617,11 @@ Update a document's content: the whole body, or one section (--section). Governe
 
 ```text
 Examples:
-  synap doc update <id> --content "# Updated"
-  synap doc update <id> --file ./notes.md
-  cat notes.md | synap doc update <id>
+  synap doc update <id> --replace "ships Friday" --with "ships Monday"
   synap doc update <id> --section risks --section-title "Risks" --file ./risks.md
+  synap doc update <id> --block summary --file ./summary.html
+  synap doc update <id> --file ./notes.md        # whole rewrite
+  cat notes.md | synap doc update <id>           # whole rewrite
 ```
 
 ## `synap doc reference`

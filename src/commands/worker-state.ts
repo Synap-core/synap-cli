@@ -55,6 +55,7 @@ export interface RunRecord {
   startedAt: string;
   finishedAt?: string;
   pid?: number;
+  /** The conversation a follow-up resumes: a Claude run's, or that of a program whose template can resume (`program` names it). */
   claudeSessionId?: string;
   exitCode?: number | null;
   /** The signal that stopped the latest launch's process, when one did (its exit code is then null). */
