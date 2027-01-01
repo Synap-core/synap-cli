@@ -2245,13 +2245,23 @@ export async function capabilityRemove(
   }
 
   let removed = 0;
+  let asked = 0;
   let tools = 0;
   let skills = 0;
   for (const { id, label } of targets) {
     try {
       const res = (await hubDelete(`/capabilities/containers/${id}`, cfg)) as {
         deleted?: { tools?: number; skills?: number };
+        status?: string;
+        proposalId?: string;
       };
+      if (res?.status === "proposed") {
+        log.info(
+          `  ${label} — proposed for review, nothing removed yet. Approve with: synap open proposal ${res.proposalId ?? ""}`.trimEnd()
+        );
+        asked++;
+        continue;
+      }
       tools += res?.deleted?.tools ?? 0;
       skills += res?.deleted?.skills ?? 0;
       log.dim(`  ${chalk.green("✓")} removed ${label}`);
@@ -2261,8 +2271,9 @@ export async function capabilityRemove(
       failed++;
     }
   }
+  if (asked && !removed && !failed) return;
   log.success(
-    `Removed ${removed} container(s)${failed ? chalk.red(`, ${failed} failed`) : ""}. ` +
+    `Removed ${removed} container(s)${asked ? `, ${asked} waiting for review` : ""}${failed ? chalk.red(`, ${failed} failed`) : ""}. ` +
       `Cleaned up ${tools} orphaned tool(s) + ${skills} skill(s) (shared members kept).`
   );
 }
