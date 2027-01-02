@@ -2995,9 +2995,7 @@ cell
     "--no-bundle-deps",
     "Keep third-party imports external and emit them as a deps map. The web and desktop frames refuse such a cell"
   )
-  .option("--self-contained", 'Build ONE complete HTML document (React, CSS, brand fonts inlined; nothing external) — the code of a rendererType "mcp-app" cell')
-  .option("--fonts", "With --self-contained: require the inlined brand fonts (default: include when @synap-core/design-tokens resolves)")
-  .option("--no-fonts", "With --self-contained: skip the inlined brand fonts")
+  .option("--self-contained", 'Build ONE complete HTML document (React and CSS inlined; nothing external) — the code of a rendererType "mcp-app" cell')
   .option("--define", "Chain into cell define after bundling (requires --name)")
   .option("--name <name>", "Cell name (required with --define)")
   .option("--type-key <key>", "Explicit typeKey (used with --define)")
