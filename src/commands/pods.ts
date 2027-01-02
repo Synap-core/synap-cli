@@ -320,7 +320,7 @@ export async function podsUse(name: string, opts: { surface?: SurfaceName; json?
     // Pod-wide: a workspace is a lens, not a container — don't weld the profile's
     // workspace into the MCP URL (matches the Desktop/Cursor entries above and
     // the `synap connect` default). Pins are set only via `synap connect --pin-*`.
-    await writeClaudeCodeEnv({ podUrl: podConfig.podUrl, apiKey: podConfig.hubApiKey, agentUserId: podConfig.agentUserId });
+    await writeClaudeCodeEnv({ podUrl: podConfig.podUrl, apiKey: podConfig.hubApiKey, agentUserId: podConfig.agentUserId }, { makeDefault: true });
     updated.push("Claude Code");
   }
 
@@ -441,7 +441,7 @@ async function applySurfaceConfig(
       if (fs.existsSync(p)) {
         // Pod-wide: don't weld the profile's workspace into the MCP URL (see note
         // in `podsUse` above and the `synap connect` default).
-        await writeClaudeCodeEnv({ podUrl: podConfig.podUrl, apiKey: podConfig.hubApiKey, agentUserId: podConfig.agentUserId });
+        await writeClaudeCodeEnv({ podUrl: podConfig.podUrl, apiKey: podConfig.hubApiKey, agentUserId: podConfig.agentUserId }, { makeDefault: true });
         log.success("Claude Code env updated (~/.claude/settings.json).");
       } else {
         log.dim("Claude Code settings not found — run `synap connect --target=claude-code` first.");
