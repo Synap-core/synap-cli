@@ -74,12 +74,14 @@ import { capabilityKeyOk } from "./tool-settings.js";
 import { isReadJob, RecipeFailure, runRecipe, type RecipeRunDeps } from "./recipe-run.js";
 import { checkComputerFilesJob, runComputerFiles } from "./computer-files.js";
 import { runAgentAddJob, type AgentAddContext } from "./agent-add.js";
+import { runScriptOnceJob, type ScriptOnceContext } from "./script-once.js";
 import { runCliUpdateJob, type CliUpdateContext } from "./cli-update.js";
 import {
   ABORT_LOST,
   ABORT_RUNNER_STOPPED,
   ABORT_STOPPED,
   AGENT_ADD_JOB_KIND,
+  SCRIPT_ONCE_JOB_KIND,
   CLI_UPDATE_JOB_KIND,
   COMPUTER_FILES_CAPABILITY,
   fitFinishBody,
@@ -128,6 +130,11 @@ export interface RunnerDeps {
    * in `jobKinds` (`serveHost`).
    */
   cliUpdate?: CliUpdateContext;
+  /**
+   * How a `script_once` runs here (`script-once.ts`): set only on the waker's
+   * runner. With it, each lease names `script_once` in `jobKinds` (`serveHost`).
+   */
+  scriptOnce?: ScriptOnceContext;
   runtime: ContainerRuntime;
   config: RunnerConfig;
   log: (line: string) => void;
@@ -202,7 +209,8 @@ export async function runJob(job: LeasedJob, deps: RunnerDeps): Promise<FinishBo
   const cleanedUp: string[] = [];
   const stop = new AbortController();
   // An `agent_add` runs from its first heartbeat on: its key is handed out only while the job runs. A `cli_update` too.
-  let phase: "setup" | "running" = job.kind === AGENT_ADD_JOB_KIND || job.kind === CLI_UPDATE_JOB_KIND ? "running" : "setup";
+  let phase: "setup" | "running" =
+    job.kind === AGENT_ADD_JOB_KIND || job.kind === CLI_UPDATE_JOB_KIND || job.kind === SCRIPT_ONCE_JOB_KIND ? "running" : "setup";
   let lost = false;
   let stopped = false;
   let logsRequested = false;
@@ -262,6 +270,19 @@ export async function runJob(job: LeasedJob, deps: RunnerDeps): Promise<FinishBo
     const timer = setInterval(() => void beat(), heartbeatEvery);
     try {
       return await runAgentAddJob(job, { ...deps, signal: stop.signal });
+    } finally {
+      clearInterval(timer);
+      deps.signal?.removeEventListener("abort", onAbort);
+    }
+  }
+  // A `script_once` has no installation either: its own short protocol (script-once.ts), its lease kept
+  // by this loop's heartbeat (a stop asked on the pod, or the lease lost, aborts `signal`).
+  if (job.kind === SCRIPT_ONCE_JOB_KIND) {
+    const onAbort = () => stop.abort(ABORT_RUNNER_STOPPED);
+    deps.signal?.addEventListener("abort", onAbort);
+    const timer = setInterval(() => void beat(), heartbeatEvery);
+    try {
+      return await runScriptOnceJob(job, { ...deps, signal: stop.signal });
     } finally {
       clearInterval(timer);
       deps.signal?.removeEventListener("abort", onAbort);
@@ -995,7 +1016,11 @@ export async function serveHost(deps: RunnerDeps, opts: ServeOptions): Promise<v
       const askedAt = Date.now();
       // A runner that adds agents says so: the pod hands an `agent_add` only to a lease that names it.
       // So does one that updates synap (the waker's): the pod hands a `cli_update` only to a lease that names it.
-      const jobKinds = [...(deps.agentAdd ? [AGENT_ADD_JOB_KIND] : []), ...(deps.cliUpdate ? [CLI_UPDATE_JOB_KIND] : [])];
+      const jobKinds = [
+        ...(deps.agentAdd ? [AGENT_ADD_JOB_KIND] : []),
+        ...(deps.cliUpdate ? [CLI_UPDATE_JOB_KIND] : []),
+        ...(deps.scriptOnce ? [SCRIPT_ONCE_JOB_KIND] : []),
+      ];
       const leaseOpts = { ...(waitSeconds > 0 ? { waitSeconds } : {}), ...(jobKinds.length ? { jobKinds } : {}) };
       job = Object.keys(leaseOpts).length ? await deps.hub.lease(undefined, leaseOpts) : await deps.hub.lease();
       // Held open for a good part of the wait: the pod long-polls, so ask again now.
@@ -1003,7 +1028,7 @@ export async function serveHost(deps: RunnerDeps, opts: ServeOptions): Promise<v
       if (closedSaid !== undefined) deps.log(HOST_DOOR_OPEN_AGAIN);
       closedSaid = undefined;
       if (job) {
-        deps.log(`leased job ${job.id} (${job.kind}${job.kind === AGENT_ADD_JOB_KIND ? `, ${job.spec.templateSlug}` : job.kind === CLI_UPDATE_JOB_KIND ? "" : `, ${job.installation.capabilityKey}`})`);
+        deps.log(`leased job ${job.id} (${job.kind}${job.kind === AGENT_ADD_JOB_KIND ? `, ${job.spec.templateSlug}` : job.kind === CLI_UPDATE_JOB_KIND || job.kind === SCRIPT_ONCE_JOB_KIND ? "" : `, ${job.installation.capabilityKey}`})`);
         await runJob(job, { ...deps, signal: opts.signal });
       }
     } catch (err) {

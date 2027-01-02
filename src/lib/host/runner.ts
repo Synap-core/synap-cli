@@ -11,6 +11,7 @@
 import os from "node:os";
 import path from "node:path";
 import { liveAgentAddContext } from "./agent-add.js";
+import { liveScriptOnceContext } from "./script-once.js";
 import { createDockerRuntime } from "./compose.js";
 import { thisComputerReadConfinement, type ConfinementProbe } from "./confine.js";
 import { readHostConfig } from "./config.js";
@@ -69,7 +70,7 @@ export function createHostRunner(o: HostRunnerOptions): RunnerDeps {
     log: o.log,
     secrets: [o.computerKey],
     ...(o.toolContext ? { toolContext: o.toolContext } : {}),
-    ...(o.addsAgents ? { agentAdd: liveAgentAddContext(o.podUrl, o.computerKey) } : {}),
+    ...(o.addsAgents ? { agentAdd: liveAgentAddContext(o.podUrl, o.computerKey), scriptOnce: liveScriptOnceContext(o.podUrl, o.computerKey) } : {}),
     ...(o.cliUpdate ? { cliUpdate: o.cliUpdate } : {}),
   };
 }
