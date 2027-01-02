@@ -2155,17 +2155,37 @@ export async function capabilityCreate(
     process.exit(1);
   }
 
-  const created = (res.created ?? {}) as Record<string, unknown>;
-  const tools = (created.tools ?? []) as unknown[];
-  const skills = (created.skills ?? []) as unknown[];
-  log.success(
-    `Created ${chalk.bold(name)} — ${tools.length} tool${tools.length === 1 ? "" : "s"}, ${skills.length} skill${skills.length === 1 ? "" : "s"}.`
-  );
-  const proposals = (res.proposals ?? []) as unknown[];
-  if (proposals.length > 0) {
-    log.dim(`${proposals.length} part(s) await approval (proposals).`);
+  // Each part comes back "created" or "proposed" (an AI's key asks first):
+  // count only what exists, and never say "Created" when nothing does.
+  const parts = (res.created ?? {}) as {
+    tools?: { status?: string }[];
+    skills?: { status?: string }[];
+  };
+  const tools = parts.tools ?? [];
+  const skills = parts.skills ?? [];
+  const isLive = (part: { status?: string }) => part.status !== "proposed";
+  const liveTools = tools.filter(isLive).length;
+  const liveSkills = skills.filter(isLive).length;
+  const counted = (t: number, s: number) =>
+    `${t} tool${t === 1 ? "" : "s"}, ${s} skill${s === 1 ? "" : "s"}`;
+  const proposals = ((res.proposals ?? []) as unknown[]).map(String);
+
+  if (proposals.length > 0 && liveTools + liveSkills === 0) {
+    log.info(
+      `Requested ${chalk.bold(name)} — ${counted(tools.length, skills.length)}, not in use until a person approves.`
+    );
+  } else {
+    log.success(`Created ${chalk.bold(name)} — ${counted(liveTools, liveSkills)}.`);
   }
-  log.dim(`Enable it:  synap cap enable "${name}"`);
+  if (proposals.length > 0) {
+    log.dim(
+      `${proposals.length} part${proposals.length === 1 ? " waits" : "s wait"} for approval:`
+    );
+    for (const id of proposals) log.dim(`  synap open proposal ${id}`);
+  }
+  if (liveTools + liveSkills > 0) {
+    log.dim(`Enable it:  synap cap enable "${name}"`);
+  }
 }
 
 // ── rm ──────────────────────────────────────────────────────────────────────
